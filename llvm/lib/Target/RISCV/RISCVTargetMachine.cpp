@@ -36,6 +36,7 @@
 #include "llvm/Option/LibraryOptions.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Target/TargetOptions.h"
+#include "llvm/Transforms/CFGuard.h"
 #include "llvm/Transforms/IPO.h"
 #include "llvm/Transforms/Scalar.h"
 #include <optional>
@@ -87,6 +88,10 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeRISCVTarget() {
 
 static Reloc::Model getEffectiveRelocModel(const Triple &TT,
                                            std::optional<Reloc::Model> RM) {
+  // Windows PE32+ binaries always use PC-relative addressing (ASLR / HVCI).
+  if (TT.isOSWindows() || TT.isOSBinFormatCOFF())
+    return Reloc::PIC_;
+
   return RM ? *RM : TT.getDefaultRelocModel();
 }
 
@@ -221,7 +226,7 @@ RISCVTargetMachine::getTargetTransformInfo(const Function &F) const {
 bool RISCVTargetMachine::isNoopAddrSpaceCast(const DataLayout &DL,
                                              unsigned SrcAS,
                                              unsigned DstAS) const {
-  return true;
+  return DL.getPointerSizeInBits(SrcAS) == DL.getPointerSizeInBits(DstAS);
 }
 
 ScheduleDAGInstrs *
@@ -427,6 +432,9 @@ void RISCVPassConfig::addIRPasses() {
 
   if (getOptLevel() == CodeGenOptLevel::Aggressive && CLOpts.select_opt)
     addPass(createSelectOptimizePass());
+
+  if (TM->getTargetTriple().isOSWindows())
+    addPass(createCFGuardPass());
 }
 
 bool RISCVPassConfig::addPreISel() {

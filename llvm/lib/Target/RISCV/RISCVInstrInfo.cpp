@@ -3897,6 +3897,9 @@ RISCVInstrInfo::getSerializableDirectMachineOperandTargetFlags() const {
       {MO_TLSDESC_ADD_LO, "riscv-tlsdesc-add-lo"},
       {MO_TLSDESC_CALL, "riscv-tlsdesc-call"},
       {MO_QC_ACCESS, "riscv-qc-access"},
+      {MO_SECREL_HI, "riscv-secrel-hi"},
+      {MO_SECREL_LO, "riscv-secrel-lo"},
+      {MO_DLLIMPORT_PCREL_HI, "riscv-dllimport-pcrel-hi"},
   };
   return ArrayRef(TargetFlags);
 }

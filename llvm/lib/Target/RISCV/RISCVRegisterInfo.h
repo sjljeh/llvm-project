@@ -134,6 +134,7 @@ struct RISCVRegisterInfo : public RISCVGenRegisterInfo {
                                bool IsSpill) const;
 
   Register getFrameRegister(const MachineFunction &MF) const override;
+  Register getBaseRegister() const;
 
   bool isArgumentRegister(const MachineFunction &MF,
                           MCRegister Reg) const override;

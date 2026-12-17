@@ -464,6 +464,8 @@ def GPRNoX31 : GPRRegisterClass<(sub GPR, X31)> {
   let DiagnosticString = "register must be a GPR excluding t6 (x31)";
 }
 
+def GPRX28 : GPRRegisterClass<(add X28)>;
+
 //===----------------------------------------------------------------------===//
 // Even-Odd GPR Pairs
 //===----------------------------------------------------------------------===//

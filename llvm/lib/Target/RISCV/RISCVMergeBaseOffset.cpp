@@ -88,7 +88,8 @@ static bool detectFoldable(MachineInstr &Hi, MachineInstr *&Lo,
   if (HiOp1.getTargetFlags() != ExpectedFlags)
     return false;
 
-  if (!(HiOp1.isGlobal() || HiOp1.isCPI() || HiOp1.isBlockAddress()) ||
+  if (!(HiOp1.isGlobal() || HiOp1.isCPI() || HiOp1.isBlockAddress() ||
+        (HiOpc == RISCV::AUIPC && HiOp1.isSymbol())) ||
       HiOp1.getOffset() != 0)
     return false;
 
@@ -146,6 +147,8 @@ static bool foldOffset(MachineInstr &Hi, MachineInstr &Lo, MachineInstr &Tail,
   // the global object. The object may be within 2GB of the PC, but addresses
   // outside of the object might not be.
   auto HiOpc = Hi.getOpcode();
+  if (HiOpc == RISCV::AUIPC && Hi.getOperand(1).isSymbol())
+    return false;
   if (HiOpc == RISCV::AUIPC && Hi.getOperand(1).isGlobal()) {
     const GlobalValue *GV = Hi.getOperand(1).getGlobal();
     Type *Ty = GV->getValueType();
@@ -569,6 +572,8 @@ static bool foldIntoMemoryOps(MachineInstr &Hi, MachineInstr &Lo,
   // We may have already folded some arithmetic so we need to add to any
   // existing offset.
   int64_t NewOffset = Hi.getOperand(1).getOffset() + *CommonOffset;
+  if (Hi.getOperand(1).isSymbol() && NewOffset != 0)
+    return false;
   // RV32 ignores the upper 32 bits.
   if (!ST->is64Bit())
     NewOffset = SignExtend64<32>(NewOffset);
@@ -580,7 +585,8 @@ static bool foldIntoMemoryOps(MachineInstr &Hi, MachineInstr &Lo,
   // no longer describe the same address.
   MRI->markUsesInDebugValueAsUndef(DestReg);
 
-  Hi.getOperand(1).setOffset(NewOffset);
+  if (!Hi.getOperand(1).isSymbol())
+    Hi.getOperand(1).setOffset(NewOffset);
   MachineOperand &ImmOp =
       Hi.getOpcode() == RISCV::QC_E_LI ? Lo.getOperand(1) : Lo.getOperand(2);
   auto HiOpc = Hi.getOpcode();

@@ -107,12 +107,14 @@ static void addByteCountSuffix(raw_ostream &OS, const Function *F,
       continue;
 
     // 'Dereference' type in case of byval or inalloca parameter attribute.
-    uint64_t AllocSize = A.hasPassPointeeByValueCopyAttr() ?
-      A.getPassPointeeByValueCopySize(DL) :
-      DL.getTypeAllocSize(A.getType());
+    TypeSize AllocSize = A.hasPassPointeeByValueCopyAttr()
+                             ? TypeSize::getFixed(
+                                   A.getPassPointeeByValueCopySize(DL))
+                             : DL.getTypeAllocSize(A.getType());
 
-    // Size should be aligned to pointer size.
-    ArgWords += alignTo(AllocSize, PtrSize);
+    // Size should be aligned to pointer size. Scalable vector arguments have
+    // no fixed byte size; use their known minimum size for the suffix.
+    ArgWords += alignTo(AllocSize.getKnownMinValue(), PtrSize);
   }
 
   OS << '@' << ArgWords;

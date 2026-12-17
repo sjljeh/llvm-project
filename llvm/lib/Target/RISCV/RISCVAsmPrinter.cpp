@@ -707,7 +707,7 @@ void RISCVAsmPrinter::emitEndOfAsmFile(Module &M) {
 
 void RISCVAsmPrinter::emitFunctionEntryLabel() {
   const auto *RMFI = MF->getInfo<RISCVMachineFunctionInfo>();
-  if (RMFI->isVectorCall()) {
+  if (RMFI->isVectorCall() && TM.getTargetTriple().isOSBinFormatELF()) {
     RISCVTargetStreamer &RTS = getTargetStreamer();
     RTS.emitDirectiveVariantCC(*CurrentFnSym);
   }
@@ -1155,6 +1155,15 @@ static MCOperand lowerSymbolOperand(const MachineOperand &MO, MCSymbol *Sym,
   case RISCVII::MO_QC_ACCESS:
     Kind = RISCV::S_QC_ACCESS;
     break;
+  case RISCVII::MO_SECREL_HI:
+    Kind = RISCV::S_SECREL_HI;
+    break;
+  case RISCVII::MO_SECREL_LO:
+    Kind = RISCV::S_SECREL_LO;
+    break;
+  case RISCVII::MO_DLLIMPORT_PCREL_HI:
+    Kind = RISCV::S_PCREL_HI;
+    break;
   }
 
   const MCExpr *ME = MCSymbolRefExpr::create(Sym, Ctx);
@@ -1188,9 +1197,13 @@ bool RISCVAsmPrinter::lowerOperand(const MachineOperand &MO,
   case MachineOperand::MO_MachineBasicBlock:
     MCOp = lowerSymbolOperand(MO, MO.getMBB()->getSymbol(), *this);
     break;
-  case MachineOperand::MO_GlobalAddress:
-    MCOp = lowerSymbolOperand(MO, getSymbolPreferLocal(*MO.getGlobal()), *this);
+  case MachineOperand::MO_GlobalAddress: {
+    MCSymbol *Sym = getSymbolPreferLocal(*MO.getGlobal());
+    if (MO.getTargetFlags() == RISCVII::MO_DLLIMPORT_PCREL_HI)
+      Sym = OutContext.getOrCreateSymbol(Twine("__imp_") + Sym->getName());
+    MCOp = lowerSymbolOperand(MO, Sym, *this);
     break;
+  }
   case MachineOperand::MO_BlockAddress:
     MCOp = lowerSymbolOperand(MO, GetBlockAddressSymbol(MO.getBlockAddress()),
                               *this);

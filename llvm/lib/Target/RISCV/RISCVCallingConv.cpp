@@ -400,6 +400,15 @@ static bool CC_RISCV_Impl(unsigned ValNo, MVT ValVT, MVT LocVT,
   unsigned XLen = Subtarget.getXLen();
   MVT XLenVT = Subtarget.getXLenVT();
 
+  if (ArgFlags.isCFGuardTarget() ||
+      (!IsRet && State.getCallingConv() == CallingConv::CFGuard_Check)) {
+    // Windows Control Flow Guard passes the target VA in t1 (x6).
+    if (MCRegister Reg = State.AllocateReg(RISCV::X6)) {
+      State.addLoc(CCValAssign::getReg(ValNo, ValVT, Reg, LocVT, LocInfo));
+      return false;
+    }
+  }
+
   if (ArgFlags.isNest()) {
     // Static chain parameter must not be passed in normal argument registers,
     // so we assign t2/t3 for it as done in GCC's
@@ -422,9 +431,15 @@ static bool CC_RISCV_Impl(unsigned ValNo, MVT ValVT, MVT LocVT,
   }
 
   // Any return value split in to more than two values can't be returned
-  // directly. Vectors are returned via the available vector registers.
+  // directly (except 1-4 element FP HFAs on Windows, returned in fa0..fa3).
+  // Vectors are returned via the available vector registers.
+  unsigned MaxRetVals =
+      (Subtarget.isTargetWindows() &&
+       (LocVT == MVT::f16 || LocVT == MVT::f32 || LocVT == MVT::f64))
+          ? 4
+          : 2;
   if ((!LocVT.isVector() || Subtarget.isPExtPackedType(LocVT)) && IsRet &&
-      ValNo > 1)
+      ValNo >= MaxRetVals)
     return true;
 
   // Double wide packed types require 2 GPRs so we can only return 1 of them.
@@ -445,6 +460,48 @@ static bool CC_RISCV_Impl(unsigned ValNo, MVT ValVT, MVT LocVT,
     AllowFPRForF16_F32 = !ArgFlags.isVarArg();
   if (IsDoubleFPABI)
     AllowFPRForF64 = !ArgFlags.isVarArg();
+
+  // Windows RISC-V64 HFA arguments ([1..4 x float/double], named non-variadic):
+  // allocate a consecutive block of fa* registers if enough remain; otherwise
+  // consume all remaining fa* registers (preventing later float/double
+  // backfilling) and place the entire HFA in a single contiguous 8-byte-aligned
+  // stack block without touching GPRs.
+  if (Subtarget.isTargetWindows() && !IsRet && !ArgFlags.isVarArg() &&
+      ArgFlags.isInConsecutiveRegs() &&
+      ((LocVT == MVT::f32 && AllowFPRForF16_F32) ||
+       (LocVT == MVT::f64 && AllowFPRForF64))) {
+    SmallVectorImpl<CCValAssign> &PendingLocs = State.getPendingLocs();
+    PendingLocs.push_back(
+        CCValAssign::getPending(ValNo, ValVT, LocVT, LocInfo));
+    if (!ArgFlags.isInConsecutiveRegsLast())
+      return false;
+
+    ArrayRef<MCPhysReg> RegList = LocVT == MVT::f32 ? ArrayRef(ArgFPR32s)
+                                                    : ArrayRef(ArgFPR64s);
+    ArrayRef<MCPhysReg> RegResult =
+        State.AllocateRegBlock(RegList, PendingLocs.size());
+    if (!RegResult.empty()) {
+      for (auto [Pending, Reg] : zip(PendingLocs, RegResult)) {
+        Pending.convertToReg(Reg);
+        State.addLoc(Pending);
+      }
+      PendingLocs.clear();
+      return false;
+    }
+
+    for (MCPhysReg Reg : RegList)
+      State.AllocateReg(Reg);
+
+    unsigned EltBytes = LocVT.getStoreSize();
+    unsigned BlockBytes = alignTo(PendingLocs.size() * EltBytes, 8);
+    int64_t BaseOff = State.AllocateStack(BlockBytes, Align(8));
+    for (auto [Idx, Pending] : enumerate(PendingLocs)) {
+      Pending.convertToMem(BaseOff + static_cast<int64_t>(Idx * EltBytes));
+      State.addLoc(Pending);
+    }
+    PendingLocs.clear();
+    return false;
+  }
 
   if ((LocVT == MVT::f16 || LocVT == MVT::bf16) && AllowFPRForF16_F32) {
     if (MCRegister Reg = State.AllocateReg(ArgFPR16s)) {
@@ -525,10 +582,14 @@ static bool CC_RISCV_Impl(unsigned ValNo, MVT ValVT, MVT LocVT,
   unsigned TwoXLenInBytes = (2 * XLen) / 8;
   Align ArgAlign = std::min(ArgFlags.getNonZeroOrigAlign(),
                             RISCVABI::getStackAlignment(ABI));
-  if (ArgFlags.isVarArg() && ArgAlign == TwoXLenInBytes &&
-      DL.getTypeAllocSize(OrigTy) == TwoXLenInBytes) {
+  bool NeedEvenPairAlign =
+      ArgFlags.isVarArg() || (Subtarget.isTargetWindows() && !IsRet);
+  if (NeedEvenPairAlign && !LocVT.isVector() && !LocVT.isRISCVVectorTuple() &&
+      State.getPendingLocs().empty() && ArgAlign == TwoXLenInBytes &&
+      DL.getTypeAllocSize(OrigTy) == TypeSize::getFixed(TwoXLenInBytes)) {
     unsigned RegIdx = State.getFirstUnallocated(ArgGPRs);
-    // Skip 'odd' register if necessary.
+    // Skip 'odd' register if necessary (consuming a7 if only a7 remains so
+    // the 16-byte-aligned pair spills cleanly to a 16-byte-aligned stack slot).
     if (RegIdx != std::size(ArgGPRs) && RegIdx % 2 == 1)
       State.AllocateReg(ArgGPRs);
   }

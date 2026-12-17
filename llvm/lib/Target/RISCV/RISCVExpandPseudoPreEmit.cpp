@@ -59,6 +59,9 @@ class RISCVExpandPseudoPreEmitImpl final : public RISCVExpandPseudoImplBase {
 
   bool expandPseudoClearFPR64(MachineBasicBlock &MBB,
                               MachineBasicBlock::iterator MBBI) const;
+
+  bool expandPseudoWinChkStk(MachineBasicBlock &MBB,
+                             MachineBasicBlock::iterator MBBI) const;
 };
 
 class RISCVExpandPseudoPreEmitLegacy : public MachineFunctionPass {
@@ -167,6 +170,8 @@ bool RISCVExpandPseudoPreEmitImpl::expandMI(
     return expandPseudoReadVLENBViaVSETVLIX0(MBB, MBBI);
   case RISCV::PseudoClearFPR64:
     return expandPseudoClearFPR64(MBB, MBBI);
+  case RISCV::PseudoWIN_CHKSTK:
+    return expandPseudoWinChkStk(MBB, MBBI);
   }
 
   return false;
@@ -484,34 +489,36 @@ bool RISCVExpandPseudoPreEmitImpl::expandRV32ZdinxStore(
   const RISCVRegisterInfo *TRI = STI->getRegisterInfo();
   auto [Lo, Hi] =
       TRI->getGPRPairSubRegs(MBBI->getOperand(0).getReg().asMCReg());
+  unsigned HalfBytes = STI->getXLen() / 8;
+  unsigned StoreOpc = STI->is64Bit() ? RISCV::SD : RISCV::SW;
 
-  auto MIBLo = BuildMI(MBB, MBBI, DL, TII->get(RISCV::SW))
+  auto MIBLo = BuildMI(MBB, MBBI, DL, TII->get(StoreOpc))
                    .addReg(Lo, getKillRegState(MBBI->getOperand(0).isKill()))
                    .addReg(MBBI->getOperand(1).getReg())
                    .add(MBBI->getOperand(2));
 
   MachineInstrBuilder MIBHi;
   if (MBBI->getOperand(2).isGlobal() || MBBI->getOperand(2).isCPI()) {
-    assert(MBBI->getOperand(2).getOffset() % 8 == 0);
-    MBBI->getOperand(2).setOffset(MBBI->getOperand(2).getOffset() + 4);
-    MIBHi = BuildMI(MBB, MBBI, DL, TII->get(RISCV::SW))
+    assert(MBBI->getOperand(2).getOffset() % (2 * HalfBytes) == 0);
+    MBBI->getOperand(2).setOffset(MBBI->getOperand(2).getOffset() + HalfBytes);
+    MIBHi = BuildMI(MBB, MBBI, DL, TII->get(StoreOpc))
                 .addReg(Hi, getKillRegState(MBBI->getOperand(0).isKill()))
                 .add(MBBI->getOperand(1))
                 .add(MBBI->getOperand(2));
   } else {
-    assert(isInt<12>(MBBI->getOperand(2).getImm() + 4));
-    MIBHi = BuildMI(MBB, MBBI, DL, TII->get(RISCV::SW))
+    assert(isInt<12>(MBBI->getOperand(2).getImm() + HalfBytes));
+    MIBHi = BuildMI(MBB, MBBI, DL, TII->get(StoreOpc))
                 .addReg(Hi, getKillRegState(MBBI->getOperand(0).isKill()))
                 .add(MBBI->getOperand(1))
-                .addImm(MBBI->getOperand(2).getImm() + 4);
+                .addImm(MBBI->getOperand(2).getImm() + HalfBytes);
   }
 
   MachineFunction *MF = MBB.getParent();
   SmallVector<MachineMemOperand *> NewLoMMOs;
   SmallVector<MachineMemOperand *> NewHiMMOs;
   for (const MachineMemOperand *MMO : MBBI->memoperands()) {
-    NewLoMMOs.push_back(MF->getMachineMemOperand(MMO, 0, 4));
-    NewHiMMOs.push_back(MF->getMachineMemOperand(MMO, 4, 4));
+    NewLoMMOs.push_back(MF->getMachineMemOperand(MMO, 0, HalfBytes));
+    NewHiMMOs.push_back(MF->getMachineMemOperand(MMO, HalfBytes, HalfBytes));
   }
   MIBLo.setMemRefs(NewLoMMOs);
   MIBHi.setMemRefs(NewHiMMOs);
@@ -521,14 +528,16 @@ bool RISCVExpandPseudoPreEmitImpl::expandRV32ZdinxStore(
 }
 
 // This function expands PseudoRV32ZdinxLoad for loading a double-precision
-// floating-point value from memory into an equivalent instruction sequence for
-// RV32.
+// floating-point value (or RV64 GPRPair) from memory into an equivalent
+// instruction sequence.
 bool RISCVExpandPseudoPreEmitImpl::expandRV32ZdinxLoad(
     MachineBasicBlock &MBB, MachineBasicBlock::iterator MBBI) const {
   DebugLoc DL = MBBI->getDebugLoc();
   const RISCVRegisterInfo *TRI = STI->getRegisterInfo();
   auto [Lo, Hi] =
       TRI->getGPRPairSubRegs(MBBI->getOperand(0).getReg().asMCReg());
+  unsigned HalfBytes = STI->getXLen() / 8;
+  unsigned LoadOpc = STI->is64Bit() ? RISCV::LD : RISCV::LW;
 
   MachineInstrBuilder MIBLo, MIBHi;
 
@@ -537,29 +546,29 @@ bool RISCVExpandPseudoPreEmitImpl::expandRV32ZdinxLoad(
   bool IsOp1EqualToLo = Lo == MBBI->getOperand(1).getReg();
   // Order: Lo, Hi
   if (!IsOp1EqualToLo) {
-    MIBLo = BuildMI(MBB, MBBI, DL, TII->get(RISCV::LW), Lo)
+    MIBLo = BuildMI(MBB, MBBI, DL, TII->get(LoadOpc), Lo)
                 .addReg(MBBI->getOperand(1).getReg())
                 .add(MBBI->getOperand(2));
   }
 
   if (MBBI->getOperand(2).isGlobal() || MBBI->getOperand(2).isCPI()) {
     auto Offset = MBBI->getOperand(2).getOffset();
-    assert(Offset % 8 == 0);
-    MBBI->getOperand(2).setOffset(Offset + 4);
-    MIBHi = BuildMI(MBB, MBBI, DL, TII->get(RISCV::LW), Hi)
+    assert(Offset % (2 * HalfBytes) == 0);
+    MBBI->getOperand(2).setOffset(Offset + HalfBytes);
+    MIBHi = BuildMI(MBB, MBBI, DL, TII->get(LoadOpc), Hi)
                 .addReg(MBBI->getOperand(1).getReg())
                 .add(MBBI->getOperand(2));
     MBBI->getOperand(2).setOffset(Offset);
   } else {
-    assert(isInt<12>(MBBI->getOperand(2).getImm() + 4));
-    MIBHi = BuildMI(MBB, MBBI, DL, TII->get(RISCV::LW), Hi)
+    assert(isInt<12>(MBBI->getOperand(2).getImm() + HalfBytes));
+    MIBHi = BuildMI(MBB, MBBI, DL, TII->get(LoadOpc), Hi)
                 .addReg(MBBI->getOperand(1).getReg())
-                .addImm(MBBI->getOperand(2).getImm() + 4);
+                .addImm(MBBI->getOperand(2).getImm() + HalfBytes);
   }
 
   // Order: Hi, Lo
   if (IsOp1EqualToLo) {
-    MIBLo = BuildMI(MBB, MBBI, DL, TII->get(RISCV::LW), Lo)
+    MIBLo = BuildMI(MBB, MBBI, DL, TII->get(LoadOpc), Lo)
                 .addReg(MBBI->getOperand(1).getReg())
                 .add(MBBI->getOperand(2));
   }
@@ -568,8 +577,8 @@ bool RISCVExpandPseudoPreEmitImpl::expandRV32ZdinxLoad(
   SmallVector<MachineMemOperand *> NewLoMMOs;
   SmallVector<MachineMemOperand *> NewHiMMOs;
   for (const MachineMemOperand *MMO : MBBI->memoperands()) {
-    NewLoMMOs.push_back(MF->getMachineMemOperand(MMO, 0, 4));
-    NewHiMMOs.push_back(MF->getMachineMemOperand(MMO, 4, 4));
+    NewLoMMOs.push_back(MF->getMachineMemOperand(MMO, 0, HalfBytes));
+    NewHiMMOs.push_back(MF->getMachineMemOperand(MMO, HalfBytes, HalfBytes));
   }
   MIBLo.setMemRefs(NewLoMMOs);
   MIBHi.setMemRefs(NewHiMMOs);
@@ -607,6 +616,31 @@ bool RISCVExpandPseudoPreEmitImpl::expandPseudoClearFPR64(
         .addReg(RISCV::X0)
         .addImm(RISCVFPRndMode::RNE);
   }
+
+  MBBI->eraseFromParent();
+  return true;
+}
+
+bool RISCVExpandPseudoPreEmitImpl::expandPseudoWinChkStk(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator MBBI) const {
+  const DebugLoc &DL = MBBI->getDebugLoc();
+
+  // Windows __chkstk ABI: byte count in t1 (x6), alternate link reg t0 (x5).
+  // __chkstk preserves sp, ra, t1, and all ABI argument/callee-saved regs.
+  MachineInstr *CallMI =
+      BuildMI(MBB, MBBI, DL, TII->get(RISCV::PseudoCALLReg))
+          .addReg(RISCV::X5, RegState::Define | RegState::Dead)
+          .addExternalSymbol("__chkstk", RISCVII::MO_CALL)
+          .addUse(RISCV::X2, RegState::Implicit)
+          .addUse(RISCV::X6, RegState::Implicit)
+          .addDef(RISCV::X7, RegState::ImplicitDefine | RegState::Dead)
+          .addDef(RISCV::X28, RegState::ImplicitDefine | RegState::Dead);
+  BuildMI(MBB, MBBI, DL, TII->get(RISCV::SUB), RISCV::X2)
+      .addReg(RISCV::X2)
+      .addReg(RISCV::X6);
+
+  if (MBBI->shouldUpdateAdditionalCallInfo())
+    MBB.getParent()->moveAdditionalCallInfo(&*MBBI, CallMI);
 
   MBBI->eraseFromParent();
   return true;

@@ -223,6 +223,8 @@ static CPUType mapArchToCVCPUType(Triple::ArchType Type, StringRef TargetCPU) {
     return CPUType::ARMNT;
   case Triple::ArchType::aarch64:
     return CPUType::ARM64;
+  case Triple::ArchType::riscv64:
+    return CPUType::RISCV64;
   case Triple::ArchType::ia64:
     if (TargetCPU.equals_insensitive("itanium") ||
         TargetCPU.equals_insensitive("itanium1") ||
@@ -1802,8 +1804,12 @@ void CodeViewDebug::beginFunctionImpl(const MachineFunction *MF) {
         // If there is an FP, parameters are always relative to it.
         CurFn->EncodedParamFramePtrReg = EncFP;
         if (CurFn->HasStackRealignment) {
-          // If the stack needs realignment, locals are relative to SP or VFRAME.
-          CurFn->EncodedLocalFramePtrReg = EncodedFramePtrReg::StackPtr;
+          // If the stack needs realignment, locals are relative to SP or VFRAME
+          // (or S1 BasePtr on RISC-V64 when variable-sized objects are present).
+          if (TheCPU == CPUType::RISCV64 && MFI.hasVarSizedObjects())
+            CurFn->EncodedLocalFramePtrReg = EncodedFramePtrReg::BasePtr;
+          else
+            CurFn->EncodedLocalFramePtrReg = EncodedFramePtrReg::StackPtr;
         } else {
           // Otherwise, locals are relative to the frame pointer, and we probably
           // have VLAs or other stack adjustments.

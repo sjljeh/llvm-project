@@ -401,6 +401,8 @@ public:
 
   bool isTargetAndroid() const { return getTargetTriple().isAndroid(); }
   bool isTargetFuchsia() const { return getTargetTriple().isOSFuchsia(); }
+  bool isTargetWindows() const { return getTargetTriple().isOSWindows(); }
+  bool isTargetCOFF() const { return getTargetTriple().isOSBinFormatCOFF(); }
 
   bool useConstantPoolForLargeInts() const;
 

@@ -288,6 +288,10 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i1, Expand);
 
   setOperationAction(ISD::EH_DWARF_CFA, MVT::i32, Custom);
+  setOperationAction(ISD::SPONENTRY, XLenVT, Custom);
+
+  if (Subtarget.is64Bit() && Subtarget.isTargetWindows())
+    setOperationAction(ISD::ADDRSPACECAST, {MVT::i32, MVT::i64}, Custom);
 
   if (!Subtarget.hasStdExtZbb() && !Subtarget.hasVendorXTHeadBb() &&
       !Subtarget.hasVendorXqcibm() && !Subtarget.hasVendorXAndesPerf() &&
@@ -907,7 +911,12 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
   }
 
   if (Subtarget.hasStdExtZalrsc()) {
-    setMaxAtomicSizeInBitsSupported(Subtarget.getXLen());
+    if (Subtarget.is64Bit() && Subtarget.hasStdExtZacas()) {
+      setMaxAtomicSizeInBitsSupported(128);
+      setOperationAction(ISD::ATOMIC_CMP_SWAP, MVT::i128, Custom);
+    } else {
+      setMaxAtomicSizeInBitsSupported(Subtarget.getXLen());
+    }
     if (Subtarget.hasStdExtZabha() && Subtarget.hasStdExtZacas())
       setMinCmpXchgSizeInBits(8);
     else
@@ -2062,8 +2071,27 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
   if (Subtarget.hasStdExtZvzip())
     setTargetDAGCombine({ISD::VECTOR_INTERLEAVE});
 
-  if (Subtarget.hasVendorXTHeadMemPair())
+  if (Subtarget.hasVendorXTHeadMemPair() ||
+      (Subtarget.isTargetWindows() && Subtarget.is64Bit()))
     setTargetDAGCombine({ISD::LOAD, ISD::STORE});
+  if (Subtarget.isTargetWindows() && Subtarget.is64Bit())
+    setTargetDAGCombine({
+        ISD::ATOMIC_LOAD,       ISD::ATOMIC_STORE,
+        ISD::ATOMIC_CMP_SWAP,   ISD::ATOMIC_CMP_SWAP_WITH_SUCCESS,
+        ISD::ATOMIC_SWAP,       ISD::ATOMIC_LOAD_ADD,
+        ISD::ATOMIC_LOAD_SUB,   ISD::ATOMIC_LOAD_AND,
+        ISD::ATOMIC_LOAD_CLR,   ISD::ATOMIC_LOAD_OR,
+        ISD::ATOMIC_LOAD_XOR,   ISD::ATOMIC_LOAD_NAND,
+        ISD::ATOMIC_LOAD_MIN,   ISD::ATOMIC_LOAD_MAX,
+        ISD::ATOMIC_LOAD_UMIN,  ISD::ATOMIC_LOAD_UMAX,
+        ISD::ATOMIC_LOAD_FADD,  ISD::ATOMIC_LOAD_FSUB,
+        ISD::ATOMIC_LOAD_FMAX,  ISD::ATOMIC_LOAD_FMIN,
+        ISD::ATOMIC_LOAD_FMAXIMUM,    ISD::ATOMIC_LOAD_FMINIMUM,
+        ISD::ATOMIC_LOAD_FMAXIMUMNUM, ISD::ATOMIC_LOAD_FMINIMUMNUM,
+        ISD::ATOMIC_LOAD_UINC_WRAP,   ISD::ATOMIC_LOAD_UDEC_WRAP,
+        ISD::ATOMIC_LOAD_USUB_COND,   ISD::ATOMIC_LOAD_USUB_SAT,
+        ISD::PREFETCH,
+    });
   if (Subtarget.useRVVForFixedLengthVectors() || Subtarget.hasStdExtP())
     setTargetDAGCombine(ISD::BITCAST);
   if (Subtarget.hasStdExtP() && Subtarget.is64Bit())
@@ -8639,6 +8667,8 @@ SDValue RISCVTargetLowering::LowerOperation(SDValue Op,
     return lowerFRAMEADDR(Op, DAG);
   case ISD::RETURNADDR:
     return lowerRETURNADDR(Op, DAG);
+  case ISD::ADDROFRETURNADDR:
+    return lowerADDROFRETURNADDR(Op, DAG);
   case ISD::SHL_PARTS:
     return lowerShiftLeftParts(Op, DAG);
   case ISD::SRA_PARTS:
@@ -10120,6 +10150,10 @@ SDValue RISCVTargetLowering::LowerOperation(SDValue Op,
   }
   case ISD::DYNAMIC_STACKALLOC:
     return lowerDYNAMIC_STACKALLOC(Op, DAG);
+  case ISD::SPONENTRY:
+    return lowerSPONENTRY(Op, DAG);
+  case ISD::ADDRSPACECAST:
+    return lowerADDRSPACECAST(Op, DAG);
   case ISD::INIT_TRAMPOLINE:
     return lowerINIT_TRAMPOLINE(Op, DAG);
   case ISD::ADJUST_TRAMPOLINE:
@@ -10468,6 +10502,14 @@ SDValue RISCVTargetLowering::getAddr(NodeTy *N, SelectionDAG &DAG,
   SDLoc DL(N);
   EVT Ty = getPointerTy(DAG.getDataLayout());
 
+  // On Windows COFF, always use PC-relative AUIPC+ADDI (IMAGE_REL_RISCV64_PCREL32_I
+  // or split PCREL_HI20/PCREL_LO12I+PAIR) and never ELF GOT or 32-bit absolute
+  // LUI+ADDI.
+  if (Subtarget.isTargetCOFF()) {
+    SDValue Addr = getTargetNode(N, DL, Ty, DAG, 0);
+    return DAG.getNode(RISCVISD::LLA, DL, Ty, Addr);
+  }
+
   // When HWASAN is used and tagging of global variables is enabled
   // they should be accessed via the GOT, since the tagged address of a global
   // is incompatible with existing code models. This also applies to non-pic
@@ -10554,6 +10596,21 @@ SDValue RISCVTargetLowering::lowerGlobalAddress(SDValue Op,
   GlobalAddressSDNode *N = cast<GlobalAddressSDNode>(Op);
   assert(N->getOffset() == 0 && "unexpected offset in global node");
   const GlobalValue *GV = N->getGlobal();
+  if (Subtarget.isTargetCOFF() && GV->hasDLLImportStorageClass()) {
+    SDLoc DL(N);
+    EVT Ty = getPointerTy(DAG.getDataLayout());
+    SDValue Addr = DAG.getTargetGlobalAddress(GV, DL, Ty, 0, 0);
+    SDValue Load =
+        SDValue(DAG.getMachineNode(RISCV::PseudoLD_DLLIMPORT, DL, Ty, Addr), 0);
+    MachineFunction &MF = DAG.getMachineFunction();
+    MachineMemOperand *MemOp = MF.getMachineMemOperand(
+        MachinePointerInfo::getGOT(MF),
+        MachineMemOperand::MOLoad | MachineMemOperand::MODereferenceable |
+            MachineMemOperand::MOInvariant,
+        LLT(Ty.getSimpleVT()), Align(Ty.getFixedSizeInBits() / 8));
+    DAG.setNodeMemRefs(cast<MachineSDNode>(Load.getNode()), {MemOp});
+    return Load;
+  }
   bool IsLocal = getTargetMachine().shouldAssumeDSOLocal(GV);
   return getAddr(N, DAG, IsLocal, GV->hasExternalWeakLinkage());
 }
@@ -10672,13 +10729,63 @@ SDValue RISCVTargetLowering::getTLSDescAddr(GlobalAddressSDNode *N,
   return SDValue(DAG.getMachineNode(RISCV::PseudoLA_TLSDESC, DL, Ty, Addr), 0);
 }
 
+SDValue RISCVTargetLowering::getWindowsTLSAddr(GlobalAddressSDNode *N,
+                                               SelectionDAG &DAG) const {
+  SDLoc DL(N);
+  EVT Ty = getPointerTy(DAG.getDataLayout());
+  MVT XLenVT = Subtarget.getXLenVT();
+  const GlobalValue *GV = N->getGlobal();
+
+  // Implicit Windows TLS sequence:
+  //   auipc  t0, %pcrel_hi(_tls_index)
+  //   lwu    t0, %pcrel_lo(_tls_index)(t0)
+  //   ld     t1, 0x58(tp)
+  //   sh3add t1, t0, t1
+  //   ld     t1, 0(t1)
+  //   lui    t0, %secrel_hi(tls_var)
+  //   add    t1, t1, t0
+  //   addi   a0, t1, %secrel_lo(tls_var)
+  SDValue TlsIndexSym = DAG.getTargetExternalSymbol("_tls_index", Ty, 0);
+  SDValue TlsIndexAddr = DAG.getNode(RISCVISD::LLA, DL, Ty, TlsIndexSym);
+  SDValue TlsIndex =
+      DAG.getExtLoad(ISD::ZEXTLOAD, DL, XLenVT, DAG.getEntryNode(),
+                     TlsIndexAddr, MachinePointerInfo(), MVT::i32, Align(4));
+
+  SDValue TPReg = DAG.getRegister(RISCV::X4, Ty);
+  SDValue TlsArrayPtrAddr =
+      DAG.getNode(ISD::ADD, DL, Ty, TPReg, DAG.getIntPtrConstant(0x58, DL));
+  SDValue TlsArrayPtr =
+      DAG.getLoad(Ty, DL, DAG.getEntryNode(), TlsArrayPtrAddr,
+                  MachinePointerInfo(), Align(8));
+
+  SDValue TlsIndexScaled =
+      DAG.getNode(ISD::SHL, DL, Ty, TlsIndex, DAG.getConstant(3, DL, XLenVT));
+  SDValue TlsSlotAddr =
+      DAG.getNode(ISD::ADD, DL, Ty, TlsArrayPtr, TlsIndexScaled);
+  SDValue TlsBlockBase =
+      DAG.getLoad(Ty, DL, DAG.getEntryNode(), TlsSlotAddr,
+                  MachinePointerInfo(), Align(8));
+
+  SDValue AddrHi = DAG.getTargetGlobalAddress(GV, DL, Ty, N->getOffset(),
+                                              RISCVII::MO_SECREL_HI);
+  SDValue AddrLo = DAG.getTargetGlobalAddress(GV, DL, Ty, N->getOffset(),
+                                              RISCVII::MO_SECREL_LO);
+  SDValue MNHi = DAG.getNode(RISCVISD::HI, DL, Ty, AddrHi);
+  SDValue MNAdd = DAG.getNode(ISD::ADD, DL, Ty, TlsBlockBase, MNHi);
+  return DAG.getNode(RISCVISD::ADD_LO, DL, Ty, MNAdd, AddrLo);
+}
+
 SDValue RISCVTargetLowering::lowerGlobalTLSAddress(SDValue Op,
                                                    SelectionDAG &DAG) const {
   GlobalAddressSDNode *N = cast<GlobalAddressSDNode>(Op);
-  assert(N->getOffset() == 0 && "unexpected offset in global node");
+  assert((Subtarget.isTargetWindows() || N->getOffset() == 0) &&
+         "unexpected offset in global node");
 
   if (DAG.getTarget().useEmulatedTLS())
     return LowerToTLSEmulatedModel(N, DAG);
+
+  if (Subtarget.isTargetWindows())
+    return getWindowsTLSAddr(N, DAG);
 
   TLSModel::Model Model = getTargetMachine().getTLSModel(N->getGlobal());
 
@@ -11324,7 +11431,7 @@ SDValue RISCVTargetLowering::lowerFRAMEADDR(SDValue Op,
   SDValue FrameAddr = DAG.getCopyFromReg(DAG.getEntryNode(), DL, FrameReg, VT);
   unsigned Depth = Op.getConstantOperandVal(0);
   while (Depth--) {
-    int Offset = -(XLenInBytes * 2);
+    int Offset = Subtarget.isTargetWindows() ? 0 : -(XLenInBytes * 2);
     SDValue Ptr = DAG.getNode(
         ISD::ADD, DL, VT, FrameAddr,
         DAG.getSignedConstant(Offset, DL, getPointerTy(DAG.getDataLayout())));
@@ -11347,7 +11454,7 @@ SDValue RISCVTargetLowering::lowerRETURNADDR(SDValue Op,
   SDLoc DL(Op);
   unsigned Depth = Op.getConstantOperandVal(0);
   if (Depth) {
-    int Off = -XLenInBytes;
+    int Off = Subtarget.isTargetWindows() ? XLenInBytes : -XLenInBytes;
     SDValue FrameAddr = lowerFRAMEADDR(Op, DAG);
     SDValue Offset = DAG.getSignedConstant(Off, DL, VT);
     return DAG.getLoad(VT, DL, DAG.getEntryNode(),
@@ -11359,6 +11466,58 @@ SDValue RISCVTargetLowering::lowerRETURNADDR(SDValue Op,
   // live-in.
   Register Reg = MF.addLiveIn(RI.getRARegister(), getRegClassFor(XLenVT));
   return DAG.getCopyFromReg(DAG.getEntryNode(), DL, Reg, XLenVT);
+}
+
+SDValue RISCVTargetLowering::lowerADDROFRETURNADDR(SDValue Op,
+                                                   SelectionDAG &DAG) const {
+  MachineFunction &MF = DAG.getMachineFunction();
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  MFI.setFrameAddressIsTaken(true);
+  MFI.setReturnAddressIsTaken(true);
+
+  EVT VT = Op.getValueType();
+  SDLoc DL(Op);
+  int XLenInBytes = Subtarget.getXLen() / 8;
+  // On Windows, fp points at the {PrevFp, SavedRa} frame record so SavedRa is
+  // at [fp + XLenInBytes]. On ELF, fp points at top of frame so SavedRa is at
+  // [fp - XLenInBytes].
+  int Off = Subtarget.isTargetWindows() ? XLenInBytes : -XLenInBytes;
+  Register FrameReg = Subtarget.getRegisterInfo()->getFrameRegister(MF);
+  SDValue FrameAddr = DAG.getCopyFromReg(DAG.getEntryNode(), DL, FrameReg, VT);
+  SDValue Offset = DAG.getSignedConstant(Off, DL, VT);
+  return DAG.getNode(ISD::ADD, DL, VT, FrameAddr, Offset);
+}
+
+SDValue RISCVTargetLowering::lowerSPONENTRY(SDValue Op,
+                                            SelectionDAG &DAG) const {
+  MachineFrameInfo &MFI = DAG.getMachineFunction().getFrameInfo();
+  EVT VT = getPointerTy(DAG.getDataLayout());
+  int FI = MFI.CreateFixedObject(Subtarget.getXLen() / 8, 0, false);
+  return DAG.getFrameIndex(FI, VT);
+}
+
+SDValue RISCVTargetLowering::lowerADDRSPACECAST(SDValue Op,
+                                                SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  SDValue Src = Op.getOperand(0);
+  MVT DestVT = Op.getSimpleValueType();
+  auto *N = cast<AddrSpaceCastSDNode>(Op.getNode());
+  unsigned SrcAS = N->getSrcAddressSpace();
+  unsigned DestAS = N->getDestAddressSpace();
+  assert(SrcAS != DestAS &&
+         "addrspacecast must be between different address spaces");
+
+  // Windows __ptr32 __sptr (270) sign-extends; __ptr32 __uptr (271)
+  // zero-extends; narrowing to 32-bit truncates.
+  if (SrcAS == 270 && DestVT == MVT::i64)
+    return DAG.getNode(ISD::SIGN_EXTEND, DL, DestVT, Src);
+  if (SrcAS == 271 && DestVT == MVT::i64)
+    return DAG.getNode(ISD::ZERO_EXTEND, DL, DestVT, Src);
+  if (DestAS == 270 || DestAS == 271) {
+    SDValue Ext = DAG.getAnyExtOrTrunc(Src, DL, DestVT);
+    return DAG.getZeroExtendInReg(Ext, DL, DestVT);
+  }
+  return Src;
 }
 
 SDValue RISCVTargetLowering::lowerShiftLeftParts(SDValue Op,
@@ -17592,6 +17751,61 @@ void RISCVTargetLowering::ReplaceNodeResults(SDNode *N,
   switch (N->getOpcode()) {
   default:
     llvm_unreachable("Don't know how to custom type legalize this operation!");
+  case ISD::ADDRSPACECAST: {
+    Results.push_back(lowerADDRSPACECAST(SDValue(N, 0), DAG));
+    return;
+  }
+  case ISD::ATOMIC_CMP_SWAP: {
+    assert(Subtarget.is64Bit() && Subtarget.hasStdExtZacas() &&
+           N->getValueType(0) == MVT::i128 &&
+           "Expected RV64 Zacas 128-bit atomic_cmp_swap");
+    auto *AN = cast<AtomicSDNode>(N);
+    MachineMemOperand *MemOp = AN->getMemOperand();
+    auto BuildPair = [&](SDValue Val) {
+      auto [Lo, Hi] = DAG.SplitScalar(Val, DL, MVT::i64, MVT::i64);
+      SDValue PairOps[] = {
+          DAG.getTargetConstant(RISCV::GPRPairNoX0RegClassID, DL, MVT::i32), Lo,
+          DAG.getTargetConstant(RISCV::sub_gpr_even, DL, MVT::i32), Hi,
+          DAG.getTargetConstant(RISCV::sub_gpr_odd, DL, MVT::i32)};
+      return SDValue(
+          DAG.getMachineNode(TargetOpcode::REG_SEQUENCE, DL, MVT::Untyped,
+                             PairOps),
+          0);
+    };
+    SDValue CmpPair = BuildPair(N->getOperand(2));
+    SDValue SwapPair = BuildPair(N->getOperand(3));
+    unsigned Opc = RISCV::AMOCAS_Q;
+    if (!Subtarget.hasStdExtZtso()) {
+      switch (MemOp->getMergedOrdering()) {
+      case AtomicOrdering::Monotonic:
+        Opc = RISCV::AMOCAS_Q;
+        break;
+      case AtomicOrdering::Acquire:
+        Opc = RISCV::AMOCAS_Q_AQ;
+        break;
+      case AtomicOrdering::Release:
+        Opc = RISCV::AMOCAS_Q_RL;
+        break;
+      case AtomicOrdering::AcquireRelease:
+      case AtomicOrdering::SequentiallyConsistent:
+        Opc = RISCV::AMOCAS_Q_AQRL;
+        break;
+      default:
+        llvm_unreachable("Unexpected atomic ordering");
+      }
+    }
+    SDValue Ops[] = {CmpPair, SwapPair, N->getOperand(1), N->getOperand(0)};
+    MachineSDNode *CAS = DAG.getMachineNode(
+        Opc, DL, DAG.getVTList(MVT::Untyped, MVT::Other), Ops);
+    DAG.setNodeMemRefs(CAS, {MemOp});
+    SDValue Lo = DAG.getTargetExtractSubreg(RISCV::sub_gpr_even, DL, MVT::i64,
+                                            SDValue(CAS, 0));
+    SDValue Hi = DAG.getTargetExtractSubreg(RISCV::sub_gpr_odd, DL, MVT::i64,
+                                            SDValue(CAS, 0));
+    Results.push_back(DAG.getNode(ISD::BUILD_PAIR, DL, MVT::i128, Lo, Hi));
+    Results.push_back(SDValue(CAS, 1));
+    return;
+  }
   case ISD::STRICT_FP_TO_SINT:
   case ISD::STRICT_FP_TO_UINT:
   case ISD::FP_TO_SINT:
@@ -26606,6 +26820,44 @@ SDValue RISCVTargetLowering::PerformDAGCombine(SDNode *N,
     break;
   }
   case ISD::ADD: {
+    // Fold constant simm32 offsets directly into Windows implicit TLS
+    // %secrel_hi/%secrel_lo pairs so MC emits IMAGE_REL_RISCV64_ADDEND.
+    if (Subtarget.isTargetWindows() && N->getValueType(0) == MVT::i64) {
+      SDValue LHS = N->getOperand(0);
+      SDValue RHS = N->getOperand(1);
+      if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+        if (LHS.getOpcode() == RISCVISD::ADD_LO && LHS.hasOneUse()) {
+          SDValue InnerAdd = LHS.getOperand(0);
+          auto *LoGA = dyn_cast<GlobalAddressSDNode>(LHS.getOperand(1));
+          if (LoGA && LoGA->getTargetFlags() == RISCVII::MO_SECREL_LO &&
+              InnerAdd.getOpcode() == ISD::ADD && InnerAdd.hasOneUse() &&
+              InnerAdd.getOperand(1).getOpcode() == RISCVISD::HI &&
+              InnerAdd.getOperand(1).hasOneUse()) {
+            auto *HiGA = dyn_cast<GlobalAddressSDNode>(
+                InnerAdd.getOperand(1).getOperand(0));
+            int64_t NewOff = 0;
+            bool Overflow =
+                AddOverflow(LoGA->getOffset(), CN->getSExtValue(), NewOff);
+            if (!Overflow && HiGA &&
+                HiGA->getTargetFlags() == RISCVII::MO_SECREL_HI &&
+                HiGA->getGlobal() == LoGA->getGlobal() &&
+                HiGA->getOffset() == LoGA->getOffset() && isInt<32>(NewOff)) {
+              SDLoc DL(N);
+              EVT Ty = N->getValueType(0);
+              SDValue NewHiGA = DAG.getTargetGlobalAddress(
+                  HiGA->getGlobal(), DL, Ty, NewOff, RISCVII::MO_SECREL_HI);
+              SDValue NewLoGA = DAG.getTargetGlobalAddress(
+                  LoGA->getGlobal(), DL, Ty, NewOff, RISCVII::MO_SECREL_LO);
+              SDValue NewHi = DAG.getNode(RISCVISD::HI, DL, Ty, NewHiGA);
+              SDValue NewInnerAdd = DAG.getNode(
+                  ISD::ADD, DL, Ty, InnerAdd.getOperand(0), NewHi);
+              return DAG.getNode(RISCVISD::ADD_LO, DL, Ty, NewInnerAdd,
+                                 NewLoGA);
+            }
+          }
+        }
+      }
+    }
     if (SDValue V = combineOp_VLToVWOp_VL(N, DCI, Subtarget))
       return V;
     if (SDValue V = combineToVWMACC(N, DAG, Subtarget))
@@ -27248,13 +27500,110 @@ SDValue RISCVTargetLowering::PerformDAGCombine(SDNode *N,
   case RISCVISD::VSEXT_VL:
   case RISCVISD::VZEXT_VL:
     return performVEXT_VLCombine(N, DCI, Subtarget);
+  case ISD::ATOMIC_LOAD:
+  case ISD::ATOMIC_STORE:
+  case ISD::ATOMIC_CMP_SWAP:
+  case ISD::ATOMIC_CMP_SWAP_WITH_SUCCESS:
+  case ISD::ATOMIC_SWAP:
+  case ISD::ATOMIC_LOAD_ADD:
+  case ISD::ATOMIC_LOAD_SUB:
+  case ISD::ATOMIC_LOAD_AND:
+  case ISD::ATOMIC_LOAD_CLR:
+  case ISD::ATOMIC_LOAD_OR:
+  case ISD::ATOMIC_LOAD_XOR:
+  case ISD::ATOMIC_LOAD_NAND:
+  case ISD::ATOMIC_LOAD_MIN:
+  case ISD::ATOMIC_LOAD_MAX:
+  case ISD::ATOMIC_LOAD_UMIN:
+  case ISD::ATOMIC_LOAD_UMAX:
+  case ISD::ATOMIC_LOAD_FADD:
+  case ISD::ATOMIC_LOAD_FSUB:
+  case ISD::ATOMIC_LOAD_FMAX:
+  case ISD::ATOMIC_LOAD_FMIN:
+  case ISD::ATOMIC_LOAD_FMAXIMUM:
+  case ISD::ATOMIC_LOAD_FMINIMUM:
+  case ISD::ATOMIC_LOAD_FMAXIMUMNUM:
+  case ISD::ATOMIC_LOAD_FMINIMUMNUM:
+  case ISD::ATOMIC_LOAD_UINC_WRAP:
+  case ISD::ATOMIC_LOAD_UDEC_WRAP:
+  case ISD::ATOMIC_LOAD_USUB_COND:
+  case ISD::ATOMIC_LOAD_USUB_SAT: {
+    if (Subtarget.is64Bit() && Subtarget.isTargetWindows()) {
+      auto *AN = cast<AtomicSDNode>(N);
+      unsigned AddrSpace = AN->getAddressSpace();
+      if (AddrSpace == 270 || AddrSpace == 271) {
+        MVT PtrVT = getPointerTy(DAG.getDataLayout());
+        if (AN->getBasePtr().getValueType() != PtrVT) {
+          SDLoc DL(N);
+          SDValue Cast = DAG.getAddrSpaceCast(DL, PtrVT, AN->getBasePtr(),
+                                              AddrSpace, 0);
+          SmallVector<SDValue, 4> Ops(N->ops());
+          unsigned PtrOpIdx = N->getOpcode() == ISD::ATOMIC_STORE ? 2 : 1;
+          Ops[PtrOpIdx] = Cast;
+          ISD::LoadExtType ExtTy = N->getOpcode() == ISD::ATOMIC_LOAD
+                                       ? AN->getExtensionType()
+                                       : ISD::NON_EXTLOAD;
+          return DAG.getAtomic(N->getOpcode(), DL, AN->getMemoryVT(),
+                               N->getVTList(), Ops, AN->getMemOperand(), ExtTy);
+        }
+      }
+    }
+    break;
+  }
+  case ISD::PREFETCH: {
+    if (Subtarget.is64Bit() && Subtarget.isTargetWindows()) {
+      auto *MN = cast<MemSDNode>(N);
+      unsigned AddrSpace = MN->getAddressSpace();
+      if (AddrSpace == 270 || AddrSpace == 271) {
+        MVT PtrVT = getPointerTy(DAG.getDataLayout());
+        if (N->getOperand(1).getValueType() != PtrVT) {
+          SDLoc DL(N);
+          SDValue Cast = DAG.getAddrSpaceCast(DL, PtrVT, N->getOperand(1),
+                                              AddrSpace, 0);
+          SDValue Ops[] = {N->getOperand(0), Cast, N->getOperand(2),
+                           N->getOperand(3), N->getOperand(4)};
+          return DAG.getMemIntrinsicNode(ISD::PREFETCH, DL, N->getVTList(), Ops,
+                                         MN->getMemoryVT(),
+                                         MN->getMemOperand());
+        }
+      }
+    }
+    break;
+  }
   case ISD::LOAD:
   case ISD::STORE: {
+    // On Windows RV64, cast 32-bit __ptr32 pointers (addrspace 270/271) to the
+    // default 64-bit address space before memory operations.
+    if (Subtarget.is64Bit() && Subtarget.isTargetWindows()) {
+      auto *Mem = cast<LSBaseSDNode>(N);
+      unsigned AddrSpace = Mem->getAddressSpace();
+      if (AddrSpace == 270 || AddrSpace == 271) {
+        MVT PtrVT = getPointerTy(DAG.getDataLayout());
+        if (Mem->getBasePtr().getValueType() != PtrVT) {
+          SDLoc DL(N);
+          SDValue Cast = DAG.getAddrSpaceCast(DL, PtrVT, Mem->getBasePtr(),
+                                              AddrSpace, 0);
+          if (auto *LD = dyn_cast<LoadSDNode>(N))
+            return DAG.getExtLoad(LD->getExtensionType(), DL,
+                                  LD->getValueType(0), LD->getChain(), Cast,
+                                  LD->getPointerInfo(), LD->getMemoryVT(),
+                                  LD->getBaseAlign(),
+                                  LD->getMemOperand()->getFlags());
+          auto *ST = cast<StoreSDNode>(N);
+          if (ST->isTruncatingStore())
+            return DAG.getTruncStore(ST->getChain(), DL, ST->getValue(), Cast,
+                                     ST->getMemoryVT(), ST->getMemOperand());
+          return DAG.getStore(ST->getChain(), DL, ST->getValue(), Cast,
+                              ST->getMemOperand());
+        }
+      }
+    }
+
     if (DCI.isAfterLegalizeDAG())
       if (SDValue V = performMemPairCombine(N, DCI))
         return V;
 
-    if (N->getOpcode() != ISD::STORE)
+    if (N->getOpcode() != ISD::STORE || !Subtarget.hasVInstructions())
       break;
 
     auto *Store = cast<StoreSDNode>(N);
@@ -29506,7 +29855,12 @@ SDValue RISCVTargetLowering::LowerFormalArguments(
   case CallingConv::Fast:
   case CallingConv::PreserveMost:
   case CallingConv::GRAAL:
+  case CallingConv::CFGuard_Check:
   case CallingConv::RISCV_VectorCall:
+  case CallingConv::X86_VectorCall:
+    if (CallConv == CallingConv::X86_VectorCall && !Subtarget.isTargetWindows())
+      reportFatalUsageError("Unsupported calling convention");
+    break;
 #define CC_VLS_CASE(ABI_VLEN) case CallingConv::RISCV_VLSCall_##ABI_VLEN:
     CC_VLS_CASE(32)
     CC_VLS_CASE(64)
@@ -29666,6 +30020,19 @@ SDValue RISCVTargetLowering::LowerFormalArguments(
              [](CCValAssign &VA) { return VA.getLocVT().isScalableVector(); }))
     MF.getInfo<RISCVMachineFunctionInfo>()->setIsVectorCall();
 
+  if (Subtarget.isTargetWindows()) {
+    for (unsigned I = 0, E = Ins.size(); I != E; ++I) {
+      if (Ins[I].Flags.isSRet()) {
+        Register Reg =
+            MF.getRegInfo().createVirtualRegister(getRegClassFor(XLenVT));
+        MF.getInfo<RISCVMachineFunctionInfo>()->setSRetReturnReg(Reg);
+        SDValue Copy = DAG.getCopyToReg(Chain, DL, Reg, InVals[I]);
+        Chain = DAG.getNode(ISD::TokenFactor, DL, MVT::Other, Copy, Chain);
+        break;
+      }
+    }
+  }
+
   if (IsVarArg) {
     ArrayRef<MCPhysReg> ArgRegs = RISCV::getArgGPRs(Subtarget);
     unsigned Idx = CCInfo.getFirstUnallocated(ArgRegs);
@@ -29674,50 +30041,83 @@ SDValue RISCVTargetLowering::LowerFormalArguments(
     MachineRegisterInfo &RegInfo = MF.getRegInfo();
     RISCVMachineFunctionInfo *RVFI = MF.getInfo<RISCVMachineFunctionInfo>();
 
-    // Size of the vararg save area. For now, the varargs save area is either
-    // zero or large enough to hold a0-a7.
-    int VarArgsSaveSize = XLenInBytes * (ArgRegs.size() - Idx);
-    int FI;
-
-    // If all registers are allocated, then all varargs must be passed on the
-    // stack and we don't need to save any argregs.
-    if (VarArgsSaveSize == 0) {
-      int VaArgOffset = CCInfo.getStackSize();
-      FI = MFI.CreateFixedObject(XLenInBytes, VaArgOffset, true);
-    } else {
-      int VaArgOffset = -VarArgsSaveSize;
-      FI = MFI.CreateFixedObject(VarArgsSaveSize, VaArgOffset, true);
-
-      // If saving an odd number of registers then create an extra stack slot to
-      // ensure that the frame pointer is 2*XLEN-aligned, which in turn ensures
-      // offsets to even-numbered registers remain 2*XLEN-aligned.
-      if (Idx % 2) {
-        MFI.CreateFixedObject(
-            XLenInBytes, VaArgOffset - static_cast<int>(XLenInBytes), true);
-        VarArgsSaveSize += XLenInBytes;
-      }
-
-      SDValue FIN = DAG.getFrameIndex(FI, PtrVT);
-
-      // Copy the integer registers that may have been used for passing varargs
-      // to the vararg save area.
+    if (MFI.hasMustTailInVarArgFunc()) {
+      auto &Forwards = RVFI->getForwardedMustTailRegParms();
       for (unsigned I = Idx; I < ArgRegs.size(); ++I) {
-        const Register Reg = RegInfo.createVirtualRegister(RC);
-        RegInfo.addLiveIn(ArgRegs[I], Reg);
-        SDValue ArgValue = DAG.getCopyFromReg(Chain, DL, Reg, XLenVT);
-        SDValue Store = DAG.getStore(
-            Chain, DL, ArgValue, FIN,
-            MachinePointerInfo::getFixedStack(MF, FI, (I - Idx) * XLenInBytes));
-        OutChains.push_back(Store);
-        FIN =
-            DAG.getMemBasePlusOffset(FIN, TypeSize::getFixed(XLenInBytes), DL);
+        Register VReg = MF.addLiveIn(ArgRegs[I], RC);
+        Forwards.emplace_back(VReg, ArgRegs[I], XLenVT);
+      }
+      RISCVABI::ABI ABI = Subtarget.getTargetABI();
+      if (RISCVABI::isDoubleFP(ABI) || RISCVABI::isSingleFP(ABI)) {
+        static const MCPhysReg ArgFPR64s[] = {
+            RISCV::F10_D, RISCV::F11_D, RISCV::F12_D, RISCV::F13_D,
+            RISCV::F14_D, RISCV::F15_D, RISCV::F16_D, RISCV::F17_D};
+        static const MCPhysReg ArgFPR32s[] = {
+            RISCV::F10_F, RISCV::F11_F, RISCV::F12_F, RISCV::F13_F,
+            RISCV::F14_F, RISCV::F15_F, RISCV::F16_F, RISCV::F17_F};
+        bool IsDouble = RISCVABI::isDoubleFP(ABI);
+        MVT FPVT = IsDouble ? MVT::f64 : MVT::f32;
+        const TargetRegisterClass *FPRC = getRegClassFor(FPVT);
+        ArrayRef<MCPhysReg> ABIArgFPRs =
+            IsDouble ? ArrayRef(ArgFPR64s) : ArrayRef(ArgFPR32s);
+        for (MCPhysReg FPReg : ABIArgFPRs) {
+          if (!CCInfo.isAllocated(FPReg)) {
+            Register VReg = MF.addLiveIn(FPReg, FPRC);
+            Forwards.emplace_back(VReg, FPReg, FPVT);
+          }
+        }
       }
     }
 
-    // Record the frame index of the first variable argument
-    // which is a value necessary to VASTART.
-    RVFI->setVarArgsFrameIndex(FI);
-    RVFI->setVarArgsSaveSize(VarArgsSaveSize);
+    // If this variadic function only forwards arguments via musttail (e.g.
+    // Microsoft C++ vcall thunks) and never calls va_start, avoid creating a
+    // varargs homing area so the thunk remains frameless.
+    if (!MFI.hasMustTailInVarArgFunc() || MFI.hasVAStart()) {
+      // Size of the vararg save area. For now, the varargs save area is either
+      // zero or large enough to hold a0-a7.
+      int VarArgsSaveSize = XLenInBytes * (ArgRegs.size() - Idx);
+      int FI;
+
+      // If all registers are allocated, then all varargs must be passed on the
+      // stack and we don't need to save any argregs.
+      if (VarArgsSaveSize == 0) {
+        int VaArgOffset = CCInfo.getStackSize();
+        FI = MFI.CreateFixedObject(XLenInBytes, VaArgOffset, true);
+      } else {
+        int VaArgOffset = -VarArgsSaveSize;
+        FI = MFI.CreateFixedObject(VarArgsSaveSize, VaArgOffset, true);
+
+        // If saving an odd number of registers then create an extra stack slot to
+        // ensure that the frame pointer is 2*XLEN-aligned, which in turn ensures
+        // offsets to even-numbered registers remain 2*XLEN-aligned.
+        if (Idx % 2) {
+          MFI.CreateFixedObject(
+              XLenInBytes, VaArgOffset - static_cast<int>(XLenInBytes), true);
+          VarArgsSaveSize += XLenInBytes;
+        }
+
+        SDValue FIN = DAG.getFrameIndex(FI, PtrVT);
+
+        // Copy the integer registers that may have been used for passing varargs
+        // to the vararg save area.
+        for (unsigned I = Idx; I < ArgRegs.size(); ++I) {
+          const Register Reg = RegInfo.createVirtualRegister(RC);
+          RegInfo.addLiveIn(ArgRegs[I], Reg);
+          SDValue ArgValue = DAG.getCopyFromReg(Chain, DL, Reg, XLenVT);
+          SDValue Store = DAG.getStore(
+              Chain, DL, ArgValue, FIN,
+              MachinePointerInfo::getFixedStack(MF, FI, (I - Idx) * XLenInBytes));
+          OutChains.push_back(Store);
+          FIN =
+              DAG.getMemBasePlusOffset(FIN, TypeSize::getFixed(XLenInBytes), DL);
+        }
+      }
+
+      // Record the frame index of the first variable argument
+      // which is a value necessary to VASTART.
+      RVFI->setVarArgsFrameIndex(FI);
+      RVFI->setVarArgsSaveSize(VarArgsSaveSize);
+    }
   }
 
   // All stores are grouped in one node to allow the matching between
@@ -29796,12 +30196,25 @@ bool RISCVTargetLowering::isEligibleForTailCallOptimization(
     if (!Caller.hasStructRetAttr() || !CLI.CB || CLI.CB->arg_empty())
       return false;
 
-    // RISC-V psABI passes the sret pointer as the first argument. The Microsoft
-    // C++ ABI may instead pass it as the second argument after `this`, but that
-    // ABI is rarely used on RISC-V and is not supported here.
-    assert(Caller.getArg(0)->hasStructRetAttr() && Outs[0].Flags.isSRet() &&
-           "sret pointer must be argument 0");
-    if (CLI.CB->getArgOperand(0) != Caller.getArg(0))
+    // Locate the sret parameter index in both caller and callee (arg 0 for
+    // free/psABI functions, or arg 1 after `this` in Microsoft C++ instance
+    // methods).
+    unsigned CalleeSRetIdx = 0;
+    for (unsigned I = 0, E = Outs.size(); I != E; ++I) {
+      if (Outs[I].Flags.isSRet()) {
+        CalleeSRetIdx = Outs[I].OrigArgIndex;
+        break;
+      }
+    }
+    const Argument *CallerSRetArg = nullptr;
+    for (const Argument &Arg : Caller.args()) {
+      if (Arg.hasStructRetAttr()) {
+        CallerSRetArg = &Arg;
+        break;
+      }
+    }
+    if (!CallerSRetArg || CalleeSRetIdx >= CLI.CB->arg_size() ||
+        CLI.CB->getArgOperand(CalleeSRetIdx) != CallerSRetArg)
       return false;
   }
 
@@ -29914,6 +30327,15 @@ SDValue RISCVTargetLowering::LowerCall(CallLoweringInfo &CLI,
   SmallVector<std::pair<Register, SDValue>, 8> RegsToPass;
   SmallVector<SDValue, 8> MemOpChains;
   SDValue StackPtr;
+
+  if (IsVarArg && CLI.CB && CLI.CB->isMustTailCall()) {
+    const auto &Forwards =
+        MF.getInfo<RISCVMachineFunctionInfo>()->getForwardedMustTailRegParms();
+    for (const auto &F : Forwards) {
+      SDValue Val = DAG.getCopyFromReg(Chain, DL, F.VReg, F.VT);
+      RegsToPass.emplace_back(F.PReg, Val);
+    }
+  }
   for (unsigned i = 0, j = 0, e = ArgLocs.size(), OutIdx = 0; i != e;
        ++i, ++OutIdx) {
     CCValAssign &VA = ArgLocs[i];
@@ -30223,9 +30645,35 @@ SDValue RISCVTargetLowering::LowerCall(CallLoweringInfo &CLI,
       Callee = getLargeExternalSymbol(S, DL, PtrVT, DAG);
   } else if (GlobalAddressSDNode *S = dyn_cast<GlobalAddressSDNode>(Callee)) {
     const GlobalValue *GV = S->getGlobal();
-    Callee = DAG.getTargetGlobalAddress(GV, DL, PtrVT, 0, RISCVII::MO_CALL);
+    if (Subtarget.isTargetCOFF() && GV->hasDLLImportStorageClass()) {
+      SDValue Addr = DAG.getTargetGlobalAddress(GV, DL, PtrVT, 0, 0);
+      SDValue Load = SDValue(
+          DAG.getMachineNode(RISCV::PseudoLD_DLLIMPORT, DL, PtrVT, Addr), 0);
+      MachineMemOperand *MemOp = MF.getMachineMemOperand(
+          MachinePointerInfo::getGOT(MF),
+          MachineMemOperand::MOLoad | MachineMemOperand::MODereferenceable |
+              MachineMemOperand::MOInvariant,
+          LLT(PtrVT.getSimpleVT()), Align(PtrVT.getFixedSizeInBits() / 8));
+      DAG.setNodeMemRefs(cast<MachineSDNode>(Load.getNode()), {MemOp});
+      Callee = Load;
+      IsDirectCall = false;
+    } else {
+      Callee = DAG.getTargetGlobalAddress(GV, DL, PtrVT, 0, RISCVII::MO_CALL);
+    }
   } else if (ExternalSymbolSDNode *S = dyn_cast<ExternalSymbolSDNode>(Callee)) {
     Callee = DAG.getTargetExternalSymbol(S->getSymbol(), PtrVT, RISCVII::MO_CALL);
+  }
+
+  // On Windows RV64, extend 32-bit __ptr32 function pointers (addrspace 270
+  // sign-extends, addrspace 271 zero-extends) before indirect/tail calls.
+  if (Subtarget.is64Bit() && Subtarget.isTargetWindows() &&
+      Callee.getValueType() == MVT::i32) {
+    unsigned AS =
+        CLI.CB
+            ? CLI.CB->getCalledOperand()->getType()->getPointerAddressSpace()
+            : 270;
+    Callee = DAG.getNode(AS == 271 ? ISD::ZERO_EXTEND : ISD::SIGN_EXTEND, DL,
+                         PtrVT, Callee);
   }
 
   // The first call operand is the chain and the second is the target address.
@@ -30288,10 +30736,19 @@ SDValue RISCVTargetLowering::LowerCall(CallLoweringInfo &CLI,
       CLI.CB && CLI.CB->hasFnAttr(Attribute::ReturnsTwice) &&
       MF.getInfo<RISCVMachineFunctionInfo>()->hasCFProtectionBranch();
 
+  bool IsCFGuardCall =
+      CallConv == CallingConv::CFGuard_Check ||
+      llvm::any_of(Outs, [](const ISD::OutputArg &Out) {
+        return Out.Flags.isCFGuardTarget();
+      });
+
   if (IsTailCall) {
     MF.getFrameInfo().setHasTailCall();
-    unsigned CallOpc =
-        NeedSWGuardedTail ? RISCVISD::SW_GUARDED_TAIL : RISCVISD::TAIL;
+    unsigned CallOpc;
+    if (IsCFGuardCall)
+      CallOpc = RISCVISD::TAIL_X28;
+    else
+      CallOpc = NeedSWGuardedTail ? RISCVISD::SW_GUARDED_TAIL : RISCVISD::TAIL;
     SDValue Ret = DAG.getNode(CallOpc, DL, NodeTys, Ops);
     if (CLI.CFIType)
       Ret.getNode()->setCFIType(CLI.CFIType->getZExtValue());
@@ -30303,7 +30760,9 @@ SDValue RISCVTargetLowering::LowerCall(CallLoweringInfo &CLI,
   unsigned CallOpc;
   // FIXME: Large Code Model + Zicfilp: SW_GUARDED_CALL takes priority over
   // LPAD_CALL for returns_twice calls, breaking LPAD alignment.
-  if (NeedSWGuardedCall)
+  if (IsCFGuardCall)
+    CallOpc = RISCVISD::CALL_X28;
+  else if (NeedSWGuardedCall)
     CallOpc = RISCVISD::SW_GUARDED_CALL;
   else if (NeedLpadCall && CLI.CB->isIndirectCall())
     CallOpc = RISCVISD::LPAD_CALL_INDIRECT;
@@ -30486,6 +30945,17 @@ RISCVTargetLowering::LowerReturn(SDValue Chain, CallingConv::ID CallConv,
       // Guarantee that all emitted copies are stuck together.
       Glue = Chain.getValue(1);
       RetOps.push_back(DAG.getRegister(VA.getLocReg(), VA.getLocVT()));
+    }
+  }
+
+  if (Subtarget.isTargetWindows() && Outs.empty()) {
+    if (Register SRetReg =
+            MF.getInfo<RISCVMachineFunctionInfo>()->getSRetReturnReg()) {
+      EVT PtrVT = getPointerTy(DAG.getDataLayout());
+      SDValue Val = DAG.getCopyFromReg(Chain, DL, SRetReg, PtrVT);
+      Chain = DAG.getCopyToReg(Chain, DL, RISCV::X10, Val, Glue);
+      Glue = Chain.getValue(1);
+      RetOps.push_back(DAG.getRegister(RISCV::X10, PtrVT));
     }
   }
 
@@ -31030,6 +31500,22 @@ Instruction *RISCVTargetLowering::emitTrailingFence(IRBuilderBase &Builder,
 }
 
 TargetLowering::AtomicExpansionKind
+RISCVTargetLowering::shouldExpandAtomicLoadInIR(const LoadInst *LI) const {
+  if (Subtarget.is64Bit() && Subtarget.hasStdExtZacas() &&
+      LI->getType()->getPrimitiveSizeInBits() == 128)
+    return AtomicExpansionKind::CmpXChg;
+  return AtomicExpansionKind::None;
+}
+
+TargetLowering::AtomicExpansionKind
+RISCVTargetLowering::shouldExpandAtomicStoreInIR(const StoreInst *SI) const {
+  if (Subtarget.is64Bit() && Subtarget.hasStdExtZacas() &&
+      SI->getValueOperand()->getType()->getPrimitiveSizeInBits() == 128)
+    return AtomicExpansionKind::Expand;
+  return AtomicExpansionKind::None;
+}
+
+TargetLowering::AtomicExpansionKind
 RISCVTargetLowering::shouldExpandAtomicRMWInIR(const AtomicRMWInst *AI) const {
   // atomicrmw {fadd,fsub} must be expanded to use compare-exchange, as floating
   // point operations can't be used in an lr/sc sequence without breaking the
@@ -31046,6 +31532,8 @@ RISCVTargetLowering::shouldExpandAtomicRMWInIR(const AtomicRMWInst *AI) const {
     return AtomicExpansionKind::None;
 
   unsigned Size = AI->getType()->getPrimitiveSizeInBits();
+  if (Size > Subtarget.getXLen())
+    return AtomicExpansionKind::CmpXChg;
   if (AI->getOperation() == AtomicRMWInst::Nand) {
     if (Subtarget.hasStdExtZacas() &&
         (Size >= 32 || Subtarget.hasStdExtZabha()))
@@ -31104,6 +31592,12 @@ Value *RISCVTargetLowering::emitMaskedAtomicRMWIntrinsic(
   }
 
   unsigned XLen = Subtarget.getXLen();
+  if (Subtarget.is64Bit() && Subtarget.isTargetWindows()) {
+    unsigned AS = AlignedAddr->getType()->getPointerAddressSpace();
+    if (AS == 270 || AS == 271)
+      AlignedAddr =
+          Builder.CreateAddrSpaceCast(AlignedAddr, Builder.getPtrTy(0));
+  }
   Value *Ordering =
       Builder.getIntN(XLen, static_cast<uint64_t>(AI->getOrdering()));
   Type *Tys[] = {Builder.getIntNTy(XLen), AlignedAddr->getType()};
@@ -31161,6 +31655,12 @@ Value *RISCVTargetLowering::emitMaskedAtomicCmpXchgIntrinsic(
     IRBuilderBase &Builder, AtomicCmpXchgInst *CI, Value *AlignedAddr,
     Value *CmpVal, Value *NewVal, Value *Mask, AtomicOrdering Ord) const {
   unsigned XLen = Subtarget.getXLen();
+  if (Subtarget.is64Bit() && Subtarget.isTargetWindows()) {
+    unsigned AS = AlignedAddr->getType()->getPointerAddressSpace();
+    if (AS == 270 || AS == 271)
+      AlignedAddr =
+          Builder.CreateAddrSpaceCast(AlignedAddr, Builder.getPtrTy(0));
+  }
   Value *Ordering = Builder.getIntN(XLen, static_cast<uint64_t>(Ord));
   Intrinsic::ID CmpXchgIntrID = Intrinsic::riscv_masked_cmpxchg;
   if (XLen == 64) {
@@ -31207,6 +31707,7 @@ unsigned RISCVTargetLowering::getJumpTableEncoding() const {
   // If we are using the small code model, we can reduce size of jump table
   // entry to 4 bytes.
   if (Subtarget.is64Bit() && !isPositionIndependent() &&
+      !Subtarget.isTargetCOFF() &&
       getTargetMachine().getCodeModel() == CodeModel::Small) {
     return MachineJumpTableInfo::EK_Custom32;
   }
@@ -31792,6 +32293,36 @@ Value *RISCVTargetLowering::getIRStackGuard(
   return TargetLowering::getIRStackGuard(IRB, Libcalls);
 }
 
+bool RISCVTargetLowering::useStackGuardMixFP() const {
+  return Subtarget.getTargetTriple().isOSMSVCRT();
+}
+
+SDValue RISCVTargetLowering::emitStackGuardMix(SelectionDAG &DAG, SDValue Val,
+                                               SDValue SlotPtr,
+                                               const SDLoc &DL) const {
+  (void)SlotPtr;
+  // Windows RISC-V64 establishes frames at incoming SP (sp_entry / CFA).
+  // XOR __security_cookie with sp_entry in prologue store and epilogue check,
+  // matching __GSHandlerCheck / __GSHandlerCheck_SEH / __GSHandlerCheck_EH4.
+  SDValue FrameAnchor = DAG.getNode(ISD::SPONENTRY, DL, Val.getValueType());
+  return DAG.getNode(ISD::XOR, DL, Val.getValueType(), Val, FrameAnchor);
+}
+
+bool RISCVTargetLowering::functionArgumentNeedsConsecutiveRegisters(
+    Type *Ty, CallingConv::ID CallConv, bool isVarArg,
+    const DataLayout &DL) const {
+  if (!Subtarget.isTargetWindows() || isVarArg)
+    return false;
+  auto *ATy = dyn_cast<ArrayType>(Ty);
+  if (!ATy)
+    return false;
+  unsigned NumElts = ATy->getNumElements();
+  if (NumElts < 1 || NumElts > 4)
+    return false;
+  Type *EltTy = ATy->getElementType();
+  return EltTy->isFloatTy() || EltTy->isDoubleTy();
+}
+
 bool RISCVTargetLowering::isLegalStridedLoadStore(EVT DataType,
                                                   Align Alignment) const {
   if (!Subtarget.hasVInstructions())
@@ -32127,6 +32658,38 @@ unsigned RISCVTargetLowering::getStackProbeSize(const MachineFunction &MF,
 SDValue RISCVTargetLowering::lowerDYNAMIC_STACKALLOC(SDValue Op,
                                                      SelectionDAG &DAG) const {
   MachineFunction &MF = DAG.getMachineFunction();
+  if (Subtarget.isTargetWindows() &&
+      !MF.getFunction().hasFnAttribute("no-stack-arg-probe")) {
+    SDLoc DL(Op);
+    MVT XLenVT = Subtarget.getXLenVT();
+    EVT VT = Op.getValueType();
+    SDValue Chain = Op.getOperand(0);
+    SDValue Size = Op.getOperand(1);
+    MaybeAlign Align =
+        cast<ConstantSDNode>(Op.getOperand(2))->getMaybeAlignValue();
+
+    SDValue AllocSize = Size;
+    if (Align && *Align > Subtarget.getFrameLowering()->getStackAlign()) {
+      SDValue SP = DAG.getCopyFromReg(Chain, DL, RISCV::X2, XLenVT);
+      Chain = SP.getValue(1);
+      SDValue NewSP = DAG.getNode(ISD::SUB, DL, XLenVT, SP, Size);
+      NewSP = DAG.getNode(ISD::AND, DL, VT, NewSP,
+                          DAG.getSignedConstant(-Align->value(), DL, VT));
+      AllocSize = DAG.getNode(ISD::SUB, DL, XLenVT, SP, NewSP);
+    }
+
+    // Windows __chkstk ABI: allocation byte count in t1 (x6); __chkstk probes
+    // via alternate link reg t0 (x5) preserving t1/sp/ra, then sub sp, sp, t1.
+    Chain = DAG.getCopyToReg(Chain, DL, RISCV::X6, AllocSize, SDValue());
+    SDValue Glue = Chain.getValue(1);
+    Chain = DAG.getNode(RISCVISD::WIN_CHKSTK, DL,
+                        DAG.getVTList(MVT::Other, MVT::Glue), Chain, Glue);
+    Glue = Chain.getValue(1);
+    SDValue NewSP = DAG.getCopyFromReg(Chain, DL, RISCV::X2, VT, Glue);
+    MF.getInfo<RISCVMachineFunctionInfo>()->setDynamicAllocation();
+    return DAG.getMergeValues({NewSP, NewSP.getValue(1)}, DL);
+  }
+
   if (!hasInlineStackProbe(MF))
     return SDValue();
 
