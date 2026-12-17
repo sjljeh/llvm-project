@@ -66,6 +66,9 @@ class GnuHashTableSection;
 class GotPltSection;
 class GotSection;
 class HashTableSection;
+class IA64GotSection;
+class IA64OpdSection;
+class IA64PltOffSection;
 class IgotPltSection;
 class InputSection;
 class IpltSection;
@@ -636,6 +639,9 @@ struct InStruct {
 
   std::unique_ptr<SyntheticSection> armCmseSGSection;
   std::unique_ptr<ARMExidxSyntheticSection> armExidx;
+  std::unique_ptr<IA64GotSection> ia64Got;
+  std::unique_ptr<IA64OpdSection> ia64Opd;
+  std::unique_ptr<IA64PltOffSection> ia64PltOff;
   std::unique_ptr<PPC64LongBranchTargetSection> ppc64LongBranchTarget;
   std::unique_ptr<SyntheticSection> mipsAbiFlags;
   std::unique_ptr<MipsGotSection> mipsGot;
@@ -709,6 +715,9 @@ struct Ctx : CommonLinkerContext {
 
     // _gp symbol for Alpha.
     Defined *alphaGp;
+
+    // __gp for IA-64. Centered over SHF_IA_64_SHORT sections.
+    Defined *ia64Gp;
 
     // __global_pointer$ for RISC-V.
     Defined *riscvGlobalPointer;
