@@ -950,9 +950,12 @@ void MCObjectFileInfo::initCOFFMCObjectFileInfo(const Triple &T) {
       Ctx->getCOFFSection(".gljmp$y", COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
                                           COFF::IMAGE_SCN_MEM_READ);
 
-  TLSDataSection = Ctx->getCOFFSection(
-      ".tls$", COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
-                   COFF::IMAGE_SCN_MEM_WRITE);
+  unsigned TLSCharacteristics = COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+                                COFF::IMAGE_SCN_MEM_READ |
+                                COFF::IMAGE_SCN_MEM_WRITE;
+  if (T.getArch() == Triple::ia64)
+    TLSCharacteristics |= COFF::IMAGE_SCN_GPREL;
+  TLSDataSection = Ctx->getCOFFSection(".tls$", TLSCharacteristics);
 
   StackMapSection = Ctx->getCOFFSection(".llvm_stackmaps",
                                         COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
