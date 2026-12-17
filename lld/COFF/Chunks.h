@@ -165,6 +165,13 @@ class NonSectionChunk : public Chunk {
 public:
   virtual ~NonSectionChunk() = default;
 
+  // Returns the absolute BeginAddress of a synthetic .pdata entry on targets
+  // whose .pdata holds absolute VAs (MIPS, PowerPC, Alpha64).
+  virtual std::optional<uint64_t>
+  getAbsolutePdataBegin(uint64_t imageBase) const {
+    return std::nullopt;
+  }
+
   // Returns the size of this chunk (even if this is a common or BSS.)
   virtual size_t getSize() const = 0;
 
@@ -318,6 +325,8 @@ public:
   ArrayRef<coff_relocation> getRelocs() const {
     return llvm::ArrayRef(relocsData, relocsSize);
   }
+
+  int64_t getMipsJmpAddrAddend(const coff_relocation &rel) const;
 
   // Reloc setter used by ARM range extension thunk insertion.
   void setRelocs(ArrayRef<coff_relocation> newRelocs) {
@@ -617,6 +626,20 @@ public:
   MachineTypes getMachine() const override { return ARMNT; }
 };
 
+class ImportThunkChunkMIPS : public ImportThunkChunk {
+public:
+  explicit ImportThunkChunkMIPS(COFFLinkerContext &ctx, Defined *s)
+      : ImportThunkChunk(ctx, s) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 16; }
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_R4000;
+  }
+};
+
 class ImportThunkChunkARM64 : public ImportThunkChunk {
 public:
   explicit ImportThunkChunkARM64(COFFLinkerContext &ctx, Defined *s,
@@ -668,6 +691,29 @@ public:
   size_t getSize() const override;
   void writeTo(uint8_t *buf) const override;
   MachineTypes getMachine() const override { return ARMNT; }
+
+  Defined *target;
+  int64_t addend;
+
+private:
+  COFFLinkerContext &ctx;
+};
+
+// A 32-bit MIPS range-extension thunk for JMPADDR relocations that cross a
+// 256 MB segment boundary (lui $at, hi; addiu $at, $at, lo; jr $at; nop).
+class RangeExtensionThunkMIPS : public NonSectionCodeChunk {
+public:
+  RangeExtensionThunkMIPS(COFFLinkerContext &ctx, Defined *target,
+                          int64_t addend = 0)
+      : target(target), addend(addend), ctx(ctx) {
+    setAlignment(4);
+  }
+  size_t getSize() const override;
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_R4000;
+  }
 
   Defined *target;
   int64_t addend;

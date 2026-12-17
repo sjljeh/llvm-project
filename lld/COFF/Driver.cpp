@@ -2980,9 +2980,13 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     config->largeAddressAware = true;
   }
 
+  bool isLegacyNT4 = config->machine == IMAGE_FILE_MACHINE_R4000;
+  bool isLegacyNT = isLegacyNT4;
+
   // link.exe defaults ARM and ARM64 images, and app containers, to OS and
   // subsystem version 6.02, and clamps explicit versions below 6.02 under
-  // /appcontainer with LNK4010.
+  // /appcontainer with LNK4010. Legacy RISC Windows NT targets default to
+  // 4.0 (MIPS).
   if (!config->mingw && !config->subsystemVersionSet &&
       (config->machine == ARMNT || isAnyArm64(config->machine) ||
        config->appContainer)) {
@@ -2991,6 +2995,14 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     if (!config->osVersionSet) {
       config->majorOSVersion = 6;
       config->minorOSVersion = 2;
+    }
+  } else if (!config->mingw && !config->subsystemVersionSet && isLegacyNT) {
+    uint32_t defaultMajor = isLegacyNT4 ? 4 : 5;
+    config->majorSubsystemVersion = defaultMajor;
+    config->minorSubsystemVersion = 0;
+    if (!config->osVersionSet) {
+      config->majorOSVersion = defaultMajor;
+      config->minorOSVersion = 0;
     }
   } else if (!config->mingw && config->appContainer &&
              (config->majorSubsystemVersion < 6 ||
@@ -3114,6 +3126,16 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   // Apply MSVC subsystem and /DRIVER defaults unless overridden explicitly.
   if (!config->mingw) {
+    if (isLegacyNT) {
+      if (!args.hasArg(OPT_dynamicbase, OPT_dynamicbase_no))
+        config->dynamicBase = false;
+      if (!args.hasArg(OPT_highentropyva, OPT_highentropyva_no))
+        config->highEntropyVA = false;
+      if (!args.hasArg(OPT_nxcompat, OPT_nxcompat_no))
+        config->nxCompat = false;
+      if (!args.hasArg(OPT_tsaware, OPT_tsaware_no))
+        config->terminalServerAware = false;
+    }
     if (isEFI || isBootApp) {
       if (!args.hasArg(OPT_dynamicbase, OPT_dynamicbase_no))
         config->dynamicBase = false;
@@ -3166,9 +3188,14 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     config->fileAlign = config->align;
 
   // link.exe makes a regular executable with /dynamicbase:no fixed unless
-  // /fixed:no is given, while keeping kernel drivers and EFI images relocatable.
+  // /fixed:no is given, while keeping kernel drivers, EFI images, and legacy
+  // NT targets (where /dynamicbase defaults to off) relocatable.
+  bool explicitDynamicBaseNo =
+      dynamicBaseArg &&
+      dynamicBaseArg->getOption().getID() == OPT_dynamicbase_no;
   if (!config->dll && !config->driver && !config->mingw &&
       !config->dynamicBase && !isEFI && !isBootApp &&
+      (!isLegacyNT || explicitDynamicBaseNo) &&
       !args.hasArg(OPT_fixed, OPT_fixed_no))
     config->relocatable = false;
 
@@ -3352,6 +3379,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   ctx.forEachSymtab([&](SymbolTable &symtab) {
     symtab.addSynthetic(symtab.mangle("__ImageBase"), nullptr);
+    if (symtab.machine == IMAGE_FILE_MACHINE_R4000)
+      symtab.addSynthetic("_gp", nullptr);
     if (symtab.machine == I386) {
       symtab.addAbsolute("___safe_se_handler_table", 0);
       symtab.addAbsolute("___safe_se_handler_count", 0);
