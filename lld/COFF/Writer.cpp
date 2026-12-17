@@ -557,6 +557,12 @@ bool Writer::isInRange(uint16_t relType, uint64_t s, uint64_t p, int margin,
     default:
       return true;
     }
+  } else if (isAnyAlpha(machine)) {
+    if (relType != IMAGE_REL_ALPHA_BRADDR)
+      return true;
+    int64_t diff = static_cast<int64_t>(s) - static_cast<int64_t>(p) - 4;
+    diff += diff < 0 ? -margin : margin;
+    return isInt<23>(diff);
   } else if (machine == IMAGE_FILE_MACHINE_R4000) {
     if (relType != IMAGE_REL_MIPS_JMPADDR)
       return true;
@@ -592,14 +598,19 @@ Writer::getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
   Defined *&lastThunk = lastThunks[{target->getRVA(), addend}];
   if (lastThunk) {
     uint64_t lastThunkRVA = lastThunk->getRVA();
-    if (machine == IMAGE_FILE_MACHINE_R4000 ||
+    if (isAnyAlpha(machine) ||
+        machine == IMAGE_FILE_MACHINE_R4000 ||
         machine == IMAGE_FILE_MACHINE_POWERPC || machine == ARMNT)
       lastThunkRVA = static_cast<uint32_t>(lastThunkRVA + addend);
     if (isInRange(type, lastThunkRVA, p, margin, machine))
       return {lastThunk, false};
   }
   Chunk *c;
-  if (machine == IMAGE_FILE_MACHINE_R4000) {
+  if (machine == IMAGE_FILE_MACHINE_ALPHA) {
+    c = make<RangeExtensionThunkAlpha>(ctx, target, addend);
+  } else if (machine == IMAGE_FILE_MACHINE_ALPHA64) {
+    c = make<RangeExtensionThunkAlpha64>(ctx, target, addend);
+  } else if (machine == IMAGE_FILE_MACHINE_R4000) {
     c = make<RangeExtensionThunkMIPS>(ctx, target, addend);
   } else if (machine == IMAGE_FILE_MACHINE_POWERPC) {
     c = make<RangeExtensionThunkPPC>(target, addend);
@@ -615,7 +626,8 @@ Writer::getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
       llvm_unreachable("Unexpected architecture");
     }
   }
-  bool hasEncodedAddend = machine == IMAGE_FILE_MACHINE_R4000 ||
+  bool hasEncodedAddend = isAnyAlpha(machine) ||
+                          machine == IMAGE_FILE_MACHINE_R4000 ||
                           machine == IMAGE_FILE_MACHINE_POWERPC;
   uint32_t symbolOffset = hasEncodedAddend ? uint32_t(-addend) : 0;
   Defined *d = make<DefinedSynthetic>("range_extension_thunk", c, symbolOffset);
@@ -693,6 +705,10 @@ bool Writer::createThunks(OutputSection *os, int margin) {
           rel.VirtualAddress + 4 <= sc->getContents().size()) {
         addend = getARMBranchAddend(
             rel.Type, sc->getContents().data() + rel.VirtualAddress);
+        s = static_cast<uint32_t>(s + addend);
+      } else if (isAnyAlpha(machine) &&
+                 rel.Type == IMAGE_REL_ALPHA_BRADDR) {
+        addend = sc->getAlphaBranchAddend(rel);
         s = static_cast<uint32_t>(s + addend);
       } else if (machine == IMAGE_FILE_MACHINE_R4000 &&
                  rel.Type == IMAGE_REL_MIPS_JMPADDR) {
@@ -875,6 +891,9 @@ bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
         s = static_cast<uint32_t>(
             s + getARMBranchAddend(rel.Type, sc->getContents().data() +
                                                  rel.VirtualAddress));
+      else if (isAnyAlpha(machine) &&
+               rel.Type == IMAGE_REL_ALPHA_BRADDR)
+        s = static_cast<uint32_t>(s + sc->getAlphaBranchAddend(rel));
       else if (machine == IMAGE_FILE_MACHINE_R4000 &&
                rel.Type == IMAGE_REL_MIPS_JMPADDR)
         s = static_cast<uint32_t>(s + sc->getMipsJmpAddrAddend(rel));
@@ -893,6 +912,7 @@ bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
 void Writer::finalizeAddresses() {
   assignAddresses();
   if (ctx.config.machine != ARMNT && !isAnyArm64(ctx.config.machine) &&
+      !isAnyAlpha(ctx.config.machine) &&
       ctx.config.machine != IMAGE_FILE_MACHINE_R4000 &&
       ctx.config.machine != IMAGE_FILE_MACHINE_POWERPC)
     return;
@@ -1044,7 +1064,29 @@ void Writer::run() {
     layoutSections();
     populateVolatileMetadata();
     finalizeAddresses();
-    if (ctx.config.machine == IMAGE_FILE_MACHINE_R4000) {
+    if (isAnyAlpha(ctx.config.machine)) {
+      for (OutputSection *sec : ctx.outputSections) {
+        if (sec->name != ".sdata" || sec->getVirtualSize() == 0)
+          continue;
+        uint32_t start = sec->getRVA();
+        uint32_t end = start + sec->getVirtualSize();
+        if (!ctx.alphaGlobalPointerRVA) {
+          ctx.alphaSmallDataStartRVA = start;
+          ctx.alphaSmallDataEndRVA = end;
+          ctx.alphaGlobalPointerRVA = 0;
+        } else {
+          ctx.alphaSmallDataStartRVA =
+              std::min(ctx.alphaSmallDataStartRVA, start);
+          ctx.alphaSmallDataEndRVA = std::max(ctx.alphaSmallDataEndRVA, end);
+        }
+      }
+      if (ctx.alphaGlobalPointerRVA)
+        ctx.alphaGlobalPointerRVA =
+            ((uint64_t(ctx.alphaSmallDataStartRVA) +
+              ctx.alphaSmallDataEndRVA) /
+             2) &
+            ~uint64_t(7);
+    } else if (ctx.config.machine == IMAGE_FILE_MACHINE_R4000) {
       if (auto *gp = dyn_cast_or_null<Defined>(ctx.symtab.find("_gp"))) {
         if (gp->getChunk() || isa<DefinedAbsolute>(gp))
           ctx.mipsGlobalPointerRVA = gp->getRVA();
@@ -2736,7 +2778,9 @@ template <typename PEHeaderTy> void Writer::writeHeader() {
     dir[DEBUG_DIRECTORY].RelativeVirtualAddress = debugDirectory->getRVA();
     dir[DEBUG_DIRECTORY].Size = debugDirectory->getSize();
   }
-  if (ctx.mipsGlobalPointerRVA)
+  if (ctx.alphaGlobalPointerRVA)
+    dir[GLOBAL_PTR].RelativeVirtualAddress = *ctx.alphaGlobalPointerRVA;
+  else if (ctx.mipsGlobalPointerRVA)
     dir[GLOBAL_PTR].RelativeVirtualAddress = *ctx.mipsGlobalPointerRVA;
   if (symtab.loadConfigSym) {
     dir[LOAD_CONFIG_TABLE].RelativeVirtualAddress =
@@ -3580,19 +3624,34 @@ void Writer::writeSections() {
     // chunks overwrite it anyway, but uninitialized data chunks
     // merged into a code section don't.
     if ((sec->header.Characteristics & IMAGE_SCN_CNT_CODE) &&
-        (ctx.config.machine == AMD64 || ctx.config.machine == I386)) {
+        (ctx.config.machine == AMD64 || ctx.config.machine == I386 ||
+         isAnyAlpha(ctx.config.machine))) {
       uint32_t prevEnd = 0;
       uint32_t rawSize = sec->getRawSize();
+      auto fillCodeGap = [&](uint32_t begin, uint32_t end) {
+        if (isAnyAlpha(ctx.config.machine)) {
+          uint32_t aligned = alignTo(begin, 4);
+          if (aligned > begin)
+            memset(secBuf + begin, 0, std::min(aligned, end) - begin);
+          uint32_t off = aligned;
+          for (; off + 4 <= end; off += 4)
+            write32le(secBuf + off, 0x2ffe0000); // unop
+          if (off < end)
+            memset(secBuf + off, 0, end - off);
+        } else {
+          memset(secBuf + begin, 0xCC, end - begin);
+        }
+      };
       for (Chunk *c : sec->chunks) {
         uint32_t off = c->getRVA() - sec->getRVA();
         // Chunks without data (e.g., .bss) have virtual addresses beyond
         // rawSize; stop filling when we reach the end of raw data.
         if (off >= rawSize)
           break;
-        memset(secBuf + prevEnd, 0xCC, off - prevEnd);
+        fillCodeGap(prevEnd, off);
         prevEnd = std::min(off + static_cast<uint32_t>(c->getSize()), rawSize);
       }
-      memset(secBuf + prevEnd, 0xCC, rawSize - prevEnd);
+      fillCodeGap(prevEnd, rawSize);
     }
 
     parallelForEach(sec->chunks, [&](Chunk *c) {
@@ -3773,10 +3832,79 @@ void Writer::sortExceptionTables() {
       return std::tie(begin, end, handler, handlerData, prologEnd);
     }
   };
+  struct EntryAlpha64 {
+    ulittle64_t begin, end, handler, handlerData, prologEnd;
+
+    auto sortKey() const {
+      return std::tie(begin, end, handler, handlerData, prologEnd);
+    }
+  };
+
+  auto sortAndRemapAlphaPdata = [&](auto *typeTag) {
+    using EntryT = std::remove_pointer_t<decltype(typeTag)>;
+    if (!pdata.first)
+      return;
+    OutputSection *os = ctx.getOutputSection(pdata.first);
+    auto *entries = reinterpret_cast<EntryT *>(
+        buffer->getBufferStart() + os->getFileOff() + pdata.first->getRVA() -
+        os->getRVA());
+    uint32_t beginRVA = pdata.first->getRVA();
+    uint32_t endRVA = pdata.last->getRVA() + pdata.last->getSize();
+    if ((endRVA - beginRVA) % sizeof(EntryT) != 0)
+      Fatal(ctx) << "unexpected .pdata size: " << (endRVA - beginRVA)
+                 << " is not a multiple of " << sizeof(EntryT);
+    size_t count = (endRVA - beginRVA) / sizeof(EntryT);
+    std::vector<EntryT> original(entries, entries + count);
+    std::vector<uint32_t> oldToNew(count);
+    if (!pdataOrder.empty()) {
+      assert(pdataOrder.size() == count);
+      for (size_t i = 0; i != count; ++i) {
+        entries[i] = original[pdataOrder[i]];
+        oldToNew[pdataOrder[i]] = static_cast<uint32_t>(i);
+      }
+    } else {
+      std::vector<uint32_t> order(count);
+      for (size_t i = 0; i != count; ++i)
+        order[i] = static_cast<uint32_t>(i);
+      llvm::stable_sort(order, [&](uint32_t a, uint32_t b) {
+        return original[a].sortKey() < original[b].sortKey();
+      });
+      for (size_t i = 0; i != count; ++i) {
+        entries[i] = original[order[i]];
+        oldToNew[order[i]] = static_cast<uint32_t>(i);
+      }
+    }
+    // Rewrite indirect intra-.pdata PrologEndAddress pointers (used by
+    // secondary RUNTIME_FUNCTION entries referring to their primary entry)
+    // to match the post-sort layout, preserving any low-order flag bits.
+    uint64_t pdataVA = ctx.config.imageBase + beginRVA;
+    uint64_t pdataSize = uint64_t(count) * sizeof(EntryT);
+    for (size_t i = 0; i != count; ++i) {
+      uint64_t va = entries[i].prologEnd;
+      if (va >= pdataVA && va < pdataVA + pdataSize) {
+        uint64_t offset = va - pdataVA;
+        uint32_t oldIdx = static_cast<uint32_t>(offset / sizeof(EntryT));
+        uint64_t subOff = offset % sizeof(EntryT);
+        uint64_t newVA =
+            pdataVA + uint64_t(oldToNew[oldIdx]) * sizeof(EntryT) + subOff;
+        entries[i].prologEnd =
+            static_cast<typename decltype(entries[i].prologEnd)::value_type>(
+                newVA);
+      }
+    }
+    ctx.pdataSortMaps.push_back(COFFLinkerContext::PdataSortMap{
+        beginRVA, sizeof(EntryT), std::move(oldToNew)});
+  };
 
   switch (ctx.config.machine) {
   case AMD64:
     sortExceptionTable<EntryX64>(pdata);
+    break;
+  case IMAGE_FILE_MACHINE_ALPHA64:
+    sortAndRemapAlphaPdata(static_cast<EntryAlpha64 *>(nullptr));
+    break;
+  case IMAGE_FILE_MACHINE_ALPHA:
+    sortAndRemapAlphaPdata(static_cast<EntryAbsolutePData32 *>(nullptr));
     break;
   case IMAGE_FILE_MACHINE_POWERPC:
   case IMAGE_FILE_MACHINE_R4000:
@@ -3879,13 +4007,15 @@ uint32_t Writer::getSizeOfUninitializedData() {
 }
 
 bool Writer::hasAbsolutePdata() const {
-  return ctx.config.machine == IMAGE_FILE_MACHINE_R4000 ||
+  return isAnyAlpha(ctx.config.machine) ||
+         ctx.config.machine == IMAGE_FILE_MACHINE_R4000 ||
          ctx.config.machine == IMAGE_FILE_MACHINE_POWERPC;
 }
 
 void Writer::orderAbsolutePdata(OutputSection *sec, std::vector<Baserel> &v) {
-  constexpr uint32_t entrySize = 20;
-  constexpr uint32_t addrSize = 4;
+  const bool isAlpha64 = ctx.config.machine == IMAGE_FILE_MACHINE_ALPHA64;
+  const uint32_t entrySize = isAlpha64 ? 40 : 20;
+  const uint32_t addrSize = isAlpha64 ? 8 : 4;
   uint32_t begin = pdata.first->getRVA();
   uint32_t end = pdata.last->getRVA() + pdata.last->getSize();
   if ((end - begin) % entrySize != 0)
@@ -3913,11 +4043,17 @@ void Writer::orderAbsolutePdata(OutputSection *sec, std::vector<Baserel> &v) {
                       "base relocations";
       for (uint32_t off = 0; off + entrySize <= contents.size();
            off += entrySize)
-        keys[base + off / entrySize].first = read32le(contents.data() + off);
+        keys[base + off / entrySize].first =
+            isAlpha64 ? read64le(contents.data() + off)
+                      : read32le(contents.data() + off);
       for (const coff_relocation &rel : sc->getRelocs()) {
         if (ctx.target->isMetadataRelocation(rel))
           continue;
         bool isAbsPdataReloc =
+            (sc->getMachine() == IMAGE_FILE_MACHINE_ALPHA &&
+             rel.Type == IMAGE_REL_ALPHA_REFLONG) ||
+            (sc->getMachine() == IMAGE_FILE_MACHINE_ALPHA64 &&
+             rel.Type == IMAGE_REL_ALPHA_REFQUAD) ||
             (sc->getMachine() == IMAGE_FILE_MACHINE_R4000 &&
              rel.Type == IMAGE_REL_MIPS_REFWORD) ||
             (sc->getMachine() == IMAGE_FILE_MACHINE_POWERPC &&
@@ -3931,9 +4067,12 @@ void Writer::orderAbsolutePdata(OutputSection *sec, std::vector<Baserel> &v) {
             dyn_cast_or_null<Defined>(sc->file->getSymbol(rel.SymbolTableIndex));
         if (!target || isa<DefinedAbsolute>(target))
           continue;
-        uint64_t addend = read32le(contents.data() + rel.VirtualAddress);
+        uint64_t addend = isAlpha64
+                              ? read64le(contents.data() + rel.VirtualAddress)
+                              : read32le(contents.data() + rel.VirtualAddress);
         uint64_t va = ctx.config.imageBase + target->getRVA() + addend;
-        keys[base + rel.VirtualAddress / entrySize].first = uint32_t(va);
+        keys[base + rel.VirtualAddress / entrySize].first =
+            isAlpha64 ? va : uint32_t(va);
       }
     } else if (auto *nsc = dyn_cast<NonSectionChunk>(c)) {
       std::optional<uint64_t> beginVA =
@@ -3941,7 +4080,7 @@ void Writer::orderAbsolutePdata(OutputSection *sec, std::vector<Baserel> &v) {
       if (!beginVA || c->getSize() != entrySize)
         Fatal(ctx) << "unsupported synthetic .pdata chunk; cannot synchronize "
                       "base relocations";
-      keys[base].first = uint32_t(*beginVA);
+      keys[base].first = isAlpha64 ? *beginVA : uint32_t(*beginVA);
     }
     if (c == pdata.last)
       break;

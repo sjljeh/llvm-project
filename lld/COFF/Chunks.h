@@ -326,6 +326,7 @@ public:
     return llvm::ArrayRef(relocsData, relocsSize);
   }
 
+  int64_t getAlphaBranchAddend(const coff_relocation &rel) const;
   int64_t getMipsJmpAddrAddend(const coff_relocation &rel) const;
   int64_t getPPCBranchAddend(const coff_relocation &rel) const;
 
@@ -530,14 +531,16 @@ private:
 // A chunk for common symbols. Common chunks don't have actual data.
 class CommonChunk : public NonSectionChunk {
 public:
-  CommonChunk(const COFFSymbolRef sym);
+  CommonChunk(COFFLinkerContext &ctx, const COFFSymbolRef sym);
   size_t getSize() const override { return sym.getValue(); }
   uint32_t getOutputCharacteristics() const override;
-  StringRef getSectionName() const override { return ".bss"; }
+  StringRef getSectionName() const override;
 
   bool live;
 
 private:
+  bool isAlphaSmallData() const;
+  COFFLinkerContext &ctx;
   const COFFSymbolRef sym;
 };
 
@@ -649,6 +652,36 @@ static const uint32_t importDescriptorThunkPPC[] = {
     0x7d8903a6, // mtctr r12
     0x804b0004, // lwz   r2, 4(r11)
     0x4e800420, // bctr
+};
+
+// Windows Alpha32 (32-bit) import thunk: ldah/ldl $27, __imp_sym; jmp ($27).
+class ImportThunkChunkAlpha : public ImportThunkChunk {
+public:
+  explicit ImportThunkChunkAlpha(COFFLinkerContext &ctx, Defined *s)
+      : ImportThunkChunk(ctx, s) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 12; }
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_ALPHA;
+  }
+};
+
+// Windows Alpha64 (64-bit) import thunk using a PC-relative 64-bit literal.
+class ImportThunkChunkAlpha64 : public ImportThunkChunk {
+public:
+  explicit ImportThunkChunkAlpha64(COFFLinkerContext &ctx, Defined *s)
+      : ImportThunkChunk(ctx, s) {
+    setAlignment(8);
+  }
+  size_t getSize() const override { return 24; }
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_ALPHA64;
+  }
 };
 
 class ImportThunkChunkMIPS : public ImportThunkChunk {
@@ -797,6 +830,51 @@ public:
   size_t getSize() const override;
   void writeTo(uint8_t *buf) const override;
   MachineTypes getMachine() const override { return ARMNT; }
+
+  Defined *target;
+  int64_t addend;
+
+private:
+  COFFLinkerContext &ctx;
+};
+
+// 32-bit Alpha range-extension thunk: ldah/lda $28, target; jmp ($28); unop.
+class RangeExtensionThunkAlpha : public NonSectionCodeChunk {
+public:
+  RangeExtensionThunkAlpha(COFFLinkerContext &ctx, Defined *target,
+                           int64_t addend = 0)
+      : target(target), addend(addend), ctx(ctx) {
+    setAlignment(16);
+  }
+  size_t getSize() const override { return 16; }
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_ALPHA;
+  }
+
+  Defined *target;
+  int64_t addend;
+
+private:
+  COFFLinkerContext &ctx;
+};
+
+// 64-bit Alpha (AXP64) range-extension thunk using a PC-relative 64-bit
+// literal slot with an IMAGE_REL_BASED_DIR64 base relocation.
+class RangeExtensionThunkAlpha64 : public NonSectionCodeChunk {
+public:
+  RangeExtensionThunkAlpha64(COFFLinkerContext &ctx, Defined *target,
+                             int64_t addend = 0)
+      : target(target), addend(addend), ctx(ctx) {
+    setAlignment(16);
+  }
+  size_t getSize() const override { return 24; }
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_ALPHA64;
+  }
 
   Defined *target;
   int64_t addend;

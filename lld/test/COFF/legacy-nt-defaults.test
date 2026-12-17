@@ -1,0 +1,174 @@
+# Verify default PE OS/Subsystem versions and DllCharacteristics for legacy
+# Windows NT RISC targets (MIPS, PowerPC, Alpha32 -> 4.0; Alpha64 -> 5.0),
+# while keeping base relocations enabled by default and honoring explicit
+# command-line overrides.
+
+# RUN: split-file %s %t.dir
+# RUN: yaml2obj %t.dir/mips.yaml -o %t.dir/mips.obj
+# RUN: yaml2obj %t.dir/ppc.yaml -o %t.dir/ppc.obj
+# RUN: yaml2obj %t.dir/alpha32.yaml -o %t.dir/alpha32.obj
+# RUN: yaml2obj %t.dir/alpha64.yaml -o %t.dir/alpha64.obj
+
+# RUN: lld-link /out:%t.dir/mips.exe /entry:main /subsystem:console %t.dir/mips.obj
+# RUN: llvm-readobj --file-headers --coff-basereloc %t.dir/mips.exe | FileCheck %s --check-prefix=NT4
+
+# RUN: lld-link /out:%t.dir/ppc.exe /entry:main /subsystem:console %t.dir/ppc.obj
+# RUN: llvm-readobj --file-headers --coff-basereloc %t.dir/ppc.exe | FileCheck %s --check-prefix=NT4
+
+# RUN: lld-link /out:%t.dir/alpha32.exe /entry:main /subsystem:console %t.dir/alpha32.obj
+# RUN: llvm-readobj --file-headers --coff-basereloc %t.dir/alpha32.exe | FileCheck %s --check-prefix=NT4
+
+# RUN: lld-link /out:%t.dir/alpha64.exe /entry:main /subsystem:console %t.dir/alpha64.obj
+# RUN: llvm-readobj --file-headers --coff-basereloc %t.dir/alpha64.exe | FileCheck %s --check-prefix=NT5
+
+# RUN: lld-link /out:%t.dir/mips-ovr.exe /entry:main /subsystem:console,5.1 /osversion:5.2 /dynamicbase /nxcompat /tsaware %t.dir/mips.obj
+# RUN: llvm-readobj --file-headers %t.dir/mips-ovr.exe | FileCheck %s --check-prefix=OVR
+
+# NT4:      MajorOperatingSystemVersion: 4
+# NT4-NEXT: MinorOperatingSystemVersion: 0
+# NT4:      MajorSubsystemVersion: 4
+# NT4-NEXT: MinorSubsystemVersion: 0
+# NT4:      Characteristics [ (0x0)
+# NT4-NEXT: ]
+# NT4:      BaseReloc [
+
+# NT5:      MajorOperatingSystemVersion: 5
+# NT5-NEXT: MinorOperatingSystemVersion: 0
+# NT5:      MajorSubsystemVersion: 5
+# NT5-NEXT: MinorSubsystemVersion: 0
+# NT5:      Characteristics [ (0x0)
+# NT5-NEXT: ]
+# NT5:      BaseReloc [
+
+# OVR:      MajorOperatingSystemVersion: 5
+# OVR-NEXT: MinorOperatingSystemVersion: 2
+# OVR:      MajorSubsystemVersion: 5
+# OVR-NEXT: MinorSubsystemVersion: 1
+# OVR:      Characteristics [ (0x8140)
+# OVR-NEXT:   IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE (0x40)
+# OVR-NEXT:   IMAGE_DLL_CHARACTERISTICS_NX_COMPAT (0x100)
+# OVR-NEXT:   IMAGE_DLL_CHARACTERISTICS_TERMINAL_SERVER_AWARE (0x8000)
+# OVR-NEXT: ]
+
+#--- mips.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_R4000
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     0800E00300000000
+  - Name:            .data
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    Alignment:       4
+    SectionData:     00000000
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      main
+        Type:            IMAGE_REL_MIPS_REFWORD
+symbols:
+  - Name:            main
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- ppc.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_POWERPC
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     2000804E
+  - Name:            .reldata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    Alignment:       4
+    SectionData:     0000000000000000
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      ..main
+        Type:            IMAGE_REL_PPC_ADDR32
+      - VirtualAddress:  4
+        SymbolName:      .toc
+        Type:            IMAGE_REL_PPC_ADDR32
+symbols:
+  - Name:            ..main
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            main
+    Value:           0
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            .toc
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- alpha32.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_ALPHA
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     0180FA6B
+  - Name:            .data
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    Alignment:       4
+    SectionData:     00000000
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      main
+        Type:            IMAGE_REL_ALPHA_REFLONG
+symbols:
+  - Name:            main
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- alpha64.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_ALPHA64
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     0180FA6B
+  - Name:            .data
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    Alignment:       8
+    SectionData:     0000000000000000
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      main
+        Type:            IMAGE_REL_ALPHA_REFQUAD
+symbols:
+  - Name:            main
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
