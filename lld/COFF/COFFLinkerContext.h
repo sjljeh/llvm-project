@@ -151,6 +151,12 @@ public:
 
   DynamicRelocsChunk *dynamicRelocs = nullptr;
 
+  // Final Alpha64 .sdata range and its quadword-aligned midpoint. Used by
+  // LITERAL/GPREL32/GPDISP relocations and PE's GLOBAL_PTR directory.
+  std::optional<uint32_t> alphaGlobalPointerRVA;
+  uint32_t alphaSmallDataStartRVA = 0;
+  uint32_t alphaSmallDataEndRVA = 0;
+
   // MIPS global pointer RVA (defined at StartOf(.sdata/.sbss) + 0x8000, or by
   // an explicit _gp symbol). Used by IMAGE_REL_MIPS_GPREL / LITERAL and PE's
   // GLOBAL_PTR directory.

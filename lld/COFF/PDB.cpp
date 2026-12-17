@@ -1428,6 +1428,9 @@ void PDBLinker::addNamedStreams() {
 
 static codeview::CPUType toCodeViewMachine(COFF::MachineTypes machine) {
   switch (machine) {
+  case COFF::IMAGE_FILE_MACHINE_ALPHA:
+  case COFF::IMAGE_FILE_MACHINE_ALPHA64:
+    return codeview::CPUType::Alpha;
   case COFF::IMAGE_FILE_MACHINE_AMD64:
     return codeview::CPUType::X64;
   case COFF::IMAGE_FILE_MACHINE_ARM:
@@ -1572,9 +1575,10 @@ static void addLinkerModuleCoffGroup(PartialSection *sec,
 }
 
 static void addLinkerModuleSectionSymbol(pdb::DbiModuleDescriptorBuilder &mod,
-                                         OutputSection &os, bool isMinGW) {
+                                         OutputSection &os, bool isMinGW,
+                                         uint8_t alignLog2) {
   SectionSym sym(SymbolRecordKind::SectionSym);
-  sym.Alignment = 12; // 2^12 = 4KB
+  sym.Alignment = alignLog2;
   sym.Characteristics = os.header.Characteristics;
   sym.Length = os.getVirtualSize();
   sym.Name = os.name;
@@ -1783,8 +1787,12 @@ void PDBLinker::addSections(ArrayRef<uint8_t> sectionTable) {
   addCommonLinkerModuleSymbols(nativePath, linkerModule);
 
   // Add section contributions. They must be ordered by ascending RVA.
+  uint8_t sectionAlignLog2 =
+      ctx.config.align ? static_cast<uint8_t>(llvm::Log2_64(ctx.config.align))
+                       : 12;
   for (OutputSection *os : ctx.outputSections) {
-    addLinkerModuleSectionSymbol(linkerModule, *os, ctx.config.mingw);
+    addLinkerModuleSectionSymbol(linkerModule, *os, ctx.config.mingw,
+                                 sectionAlignLog2);
     for (Chunk *c : os->chunks) {
       pdb::SectionContrib sc =
           createSectionContrib(ctx, c, linkerModule.getModuleIndex());
@@ -1823,6 +1831,11 @@ static bool isSecrelReloc(Triple::ArchType arch, uint16_t type) {
            type == COFF::IMAGE_REL_ARM64_SECREL_LOW12L;
   case Triple::thumb:
     return type == COFF::IMAGE_REL_ARM_SECREL;
+  case Triple::alpha:
+  case Triple::alpha32:
+    return type == COFF::IMAGE_REL_ALPHA_SECREL ||
+           type == COFF::IMAGE_REL_ALPHA_SECRELLO ||
+           type == COFF::IMAGE_REL_ALPHA_SECRELHI;
   case Triple::mipsel:
     return type == COFF::IMAGE_REL_MIPS_SECREL ||
            type == COFF::IMAGE_REL_MIPS_SECRELLO ||
@@ -1886,6 +1899,20 @@ static bool relocEmitsFixup(Triple::ArchType arch, uint16_t type) {
       return false;
     }
     break;
+  case Triple::alpha:
+  case Triple::alpha32:
+    switch (type) {
+    case COFF::IMAGE_REL_ALPHA_SECTION:
+    case COFF::IMAGE_REL_ALPHA_SECREL:
+    case COFF::IMAGE_REL_ALPHA_SECRELLO:
+    case COFF::IMAGE_REL_ALPHA_SECRELHI:
+    case COFF::IMAGE_REL_ALPHA_PAIR:
+    case COFF::IMAGE_REL_ALPHA_MATCH:
+    case COFF::IMAGE_REL_ALPHA_LITUSE:
+      return false;
+    default:
+      return true;
+    }
   case Triple::mipsel:
     switch (type) {
     case COFF::IMAGE_REL_MIPS_SECTION:
@@ -2200,6 +2227,9 @@ static uint32_t getSecrelReloc(Triple::ArchType arch) {
     return COFF::IMAGE_REL_I386_SECREL;
   case Triple::thumb:
     return COFF::IMAGE_REL_ARM_SECREL;
+  case Triple::alpha:
+  case Triple::alpha32:
+    return COFF::IMAGE_REL_ALPHA_SECREL;
   case Triple::mipsel:
     return COFF::IMAGE_REL_MIPS_SECREL;
   case Triple::ppcle:

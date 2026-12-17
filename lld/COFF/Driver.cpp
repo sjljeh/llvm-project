@@ -742,6 +742,10 @@ void LinkerDriver::parseDirectives(InputFile *file) {
     case OPT_incl:
       file->symtab.addGCRoot(arg->getValue());
       break;
+    case OPT_gpsize:
+      if (!ctx.config.alphaGpSizeSet)
+        parseNumbers(arg->getValue(), &ctx.config.alphaGpSize);
+      break;
     case OPT_manifestdependency:
       ctx.config.manifestDependencies.insert(arg->getValue());
       break;
@@ -924,6 +928,8 @@ void LinkerDriver::setMachine(MachineTypes machine) {
 
   ctx.config.machine = machine;
   ctx.target = createTargetInfo(ctx, machine);
+  if (isAnyAlpha(machine) && !ctx.config.alignSet)
+    ctx.config.align = 8192;
 
   if (!isArm64EC(machine)) {
     ctx.symtab.machine = machine;
@@ -2401,6 +2407,12 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       Err(ctx) << "/filealign: not a power of two: " << config->fileAlign;
   }
 
+  // Handle /gpsize
+  if (auto *arg = args.getLastArg(OPT_gpsize)) {
+    parseNumbers(arg->getValue(), &config->alphaGpSize);
+    config->alphaGpSizeSet = true;
+  }
+
   // Handle /stack
   if (auto *arg = args.getLastArg(OPT_stack))
     parseNumbers(arg->getValue(), &config->stackReserve, &config->stackCommit);
@@ -2629,6 +2641,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle /align
   if (auto *arg = args.getLastArg(OPT_align)) {
     parseNumbers(arg->getValue(), &config->align);
+    config->alignSet = true;
     if (!isPowerOf2_64(config->align))
       Err(ctx) << "/align: not a power of two: " << StringRef(arg->getValue());
     if (!config->driver)
@@ -3020,13 +3033,14 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   bool isLegacyNT4 = config->machine == IMAGE_FILE_MACHINE_R4000 ||
                      config->machine == IMAGE_FILE_MACHINE_POWERPC ||
-                     config->machine == IMAGE_FILE_MACHINE_POWERPCFP;
-  bool isLegacyNT = isLegacyNT4;
+                     config->machine == IMAGE_FILE_MACHINE_POWERPCFP ||
+                     config->machine == ALPHA;
+  bool isLegacyNT = isLegacyNT4 || config->machine == ALPHA64;
 
   // link.exe defaults ARM and ARM64 images, and app containers, to OS and
   // subsystem version 6.02, and clamps explicit versions below 6.02 under
   // /appcontainer with LNK4010. Legacy RISC Windows NT targets default to
-  // 4.0 (MIPS/PowerPC).
+  // 4.0 (MIPS/PowerPC/Alpha32) or 5.0 (Alpha64).
   if (!config->mingw && !config->subsystemVersionSet &&
       (config->machine == ARMNT || isAnyArm64(config->machine) ||
        config->appContainer)) {
@@ -3869,9 +3883,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         Warn(ctx, 4108) << "/section:" << kv.first << ",ALIGN=" << secAlign
                         << " specified without /driver; image may not run "
                            "[LNK4108]";
-      if (secAlign > 4096)
+      const uint32_t pageSize = isAnyAlpha(config->machine) ? 8192 : 4096;
+      if (secAlign > pageSize)
         Warn(ctx, 4226) << "/section:" << kv.first << ",ALIGN=" << secAlign
-                        << " exceeds 4096 [LNK4226]";
+                        << " exceeds " << pageSize << " [LNK4226]";
     }
   }
 

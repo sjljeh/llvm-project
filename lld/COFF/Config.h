@@ -45,6 +45,12 @@ static const auto ARM64EC = llvm::COFF::IMAGE_FILE_MACHINE_ARM64EC;
 static const auto ARM64X = llvm::COFF::IMAGE_FILE_MACHINE_ARM64X;
 static const auto ARMNT = llvm::COFF::IMAGE_FILE_MACHINE_ARMNT;
 static const auto I386 = llvm::COFF::IMAGE_FILE_MACHINE_I386;
+static const auto ALPHA = llvm::COFF::IMAGE_FILE_MACHINE_ALPHA;
+static const auto ALPHA64 = llvm::COFF::IMAGE_FILE_MACHINE_ALPHA64;
+
+inline bool isAnyAlpha(llvm::COFF::MachineTypes m) {
+  return m == ALPHA || m == ALPHA64;
+}
 
 enum class ExportSource {
   Unset,
@@ -358,8 +364,11 @@ struct Configuration {
   std::unique_ptr<llvm::vfs::FileSystem> vfs;
 
   uint64_t align = 4096;
+  bool alignSet = false;
   uint64_t imageBase = -1;
   uint64_t fileAlign = 512;
+  uint64_t alphaGpSize = 0;
+  bool alphaGpSizeSet = false;
   uint64_t stackReserve = 1024 * 1024;
   uint64_t stackCommit = 4096;
   uint64_t heapReserve = 1024 * 1024;
