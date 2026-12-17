@@ -94,6 +94,10 @@ enum TOF {
   // Helper operand used to generate R_MIPS_JALR
   MO_JALR,
 
+  // COFF section-relative hi/lo relocations (IMAGE_REL_MIPS_SECRELHI/LO).
+  MO_SECREL_HI,
+  MO_SECREL_LO,
+
   // On a symbol operand "FOO", this indicates that the
   // reference is actually to the "__imp_FOO" symbol.  This is used for
   // dllimport linkage on windows.

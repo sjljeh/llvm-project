@@ -78,6 +78,11 @@ void MipsTargetStreamer::emitDirectiveSetAtWithArg(unsigned RegNo) {
 void MipsTargetStreamer::emitDirectiveSetNoAt() { forbidModuleDirective(); }
 void MipsTargetStreamer::emitDirectiveEnd(StringRef Name) {}
 void MipsTargetStreamer::emitDirectiveEnt(const MCSymbol &Symbol) {}
+void MipsTargetStreamer::emitDirectiveAent(const MCSymbol &Symbol) {}
+void MipsTargetStreamer::emitDirectivePrologue(unsigned Flag) {}
+void MipsTargetStreamer::emitDirectiveEdata(unsigned Kind,
+                                            const MCSymbol *Handler,
+                                            const MCSymbol *HandlerData) {}
 void MipsTargetStreamer::emitDirectiveAbiCalls() {}
 void MipsTargetStreamer::emitDirectiveNaN2008() {}
 void MipsTargetStreamer::emitDirectiveNaNLegacy() {}
@@ -557,11 +562,42 @@ void MipsTargetAsmStreamer::emitDirectiveSetNoAt() {
 }
 
 void MipsTargetAsmStreamer::emitDirectiveEnd(StringRef Name) {
-  OS << "\t.end\t" << Name << '\n';
+  OS << "\t.end\t";
+  getContext().getOrCreateSymbol(Name)->print(OS, &getContext().getAsmInfo());
+  OS << '\n';
 }
 
 void MipsTargetAsmStreamer::emitDirectiveEnt(const MCSymbol &Symbol) {
-  OS << "\t.ent\t" << Symbol.getName() << '\n';
+  OS << "\t.ent\t";
+  Symbol.print(OS, &getContext().getAsmInfo());
+  OS << '\n';
+}
+
+void MipsTargetAsmStreamer::emitDirectiveAent(const MCSymbol &Symbol) {
+  OS << "\t.aent\t";
+  Symbol.print(OS, &getContext().getAsmInfo());
+  OS << '\n';
+}
+
+void MipsTargetAsmStreamer::emitDirectivePrologue(unsigned Flag) {
+  OS << "\t.prologue\t" << Flag << '\n';
+}
+
+void MipsTargetAsmStreamer::emitDirectiveEdata(unsigned Kind,
+                                               const MCSymbol *Handler,
+                                               const MCSymbol *HandlerData) {
+  OS << "\t.edata\t" << Kind;
+  if (Handler) {
+    OS << ", ";
+    Handler->print(OS, &getContext().getAsmInfo());
+  } else if (HandlerData) {
+    OS << ", 0";
+  }
+  if (HandlerData) {
+    OS << ", ";
+    HandlerData->print(OS, &getContext().getAsmInfo());
+  }
+  OS << '\n';
 }
 
 void MipsTargetAsmStreamer::emitDirectiveAbiCalls() { OS << "\t.abicalls\n"; }

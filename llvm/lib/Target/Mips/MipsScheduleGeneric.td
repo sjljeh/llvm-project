@@ -405,7 +405,7 @@ def : InstRW<[GenericWriteTrap], (instrs BREAK16_MMR6, BREAK_MMR6, SDBBP_MMR6,
 // MIPS64
 // ======
 
-def : InstRW<[GenericWriteJump], (instrs BEQ64, BGEZ64, BGTZ64, BLEZ64,
+def : InstRW<[GenericWriteJump], (instrs BEQ64, BEQL64, BGEZ64, BGTZ64, BLEZ64,
                                   BLTZ64, BNE64, JR64)>;
 
 def : InstRW<[GenericWriteJumpAndLink], (instrs JALR64, JALR64Pseudo,

@@ -13,12 +13,18 @@
 #include "MipsMCAsmInfo.h"
 #include "MipsABIInfo.h"
 #include "MipsMCTargetDesc.h"
+#include "llvm/ADT/Enum.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCValue.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/TargetParser/Triple.h"
 
 using namespace llvm;
+
+constexpr EnumStringDef<MCAsmInfo::AtSpecifierKind> COFFAtSpecifierDefs[] = {
+    {{"IMGREL"}, MCSymbolRefExpr::VK_COFF_IMGREL32},
+};
+constexpr auto COFFAtSpecifiers = BUILD_ENUM_STRINGS(COFFAtSpecifierDefs);
 
 static void printImpl(const MCAsmInfo &MAI, raw_ostream &OS,
                       const MCSpecifierExpr &Expr) {
@@ -82,6 +88,9 @@ static void printImpl(const MCAsmInfo &MAI, raw_ostream &OS,
   case Mips::S_HIGHEST:
     OS << "%highest";
     break;
+  case Mips::S_LITERAL:
+    OS << "%literal";
+    break;
   case Mips::S_LO:
     OS << "%lo";
     break;
@@ -93,6 +102,12 @@ static void printImpl(const MCAsmInfo &MAI, raw_ostream &OS,
     break;
   case Mips::S_PCREL_LO16:
     OS << "%pcrel_lo";
+    break;
+  case Mips::S_SECREL_HI:
+    OS << "%secrel_hi";
+    break;
+  case Mips::S_SECREL_LO:
+    OS << "%secrel_lo";
     break;
   case Mips::S_TLSGD:
     OS << "%tlsgd";
@@ -173,10 +188,16 @@ MipsELFMCAsmInfo::MipsELFMCAsmInfo(const Triple &TheTriple,
   SpecifierExprEvaluateFn = evaluate;
 }
 
-MipsCOFFMCAsmInfo::MipsCOFFMCAsmInfo(const MCTargetOptions &Options)
-    : MCAsmInfoGNUCOFF(Options) {
+MipsCOFFMCAsmInfo::MipsCOFFMCAsmInfo(const Triple &TheTriple,
+                                     const MCTargetOptions &Options)
+    : MCAsmInfoMicrosoft(Options) {
+  if (TheTriple.isWindowsGNUEnvironment()) {
+    HasCOFFAssociativeComdats = false;
+    HasCOFFComdatConstants = false;
+  }
+  initializeAtSpecifiers(COFFAtSpecifiers);
   HasSingleParameterDotFile = true;
-  WinEHEncodingType = WinEH::EncodingType::Itanium;
+  WinEHEncodingType = WinEH::EncodingType::MIPS;
 
   InternalSymbolPrefix = ".L";
   AllowAtInName = true;

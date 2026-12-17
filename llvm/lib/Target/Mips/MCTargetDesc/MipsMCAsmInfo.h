@@ -26,9 +26,9 @@ public:
                             const MCTargetOptions &Options);
 };
 
-class MipsCOFFMCAsmInfo : public MCAsmInfoGNUCOFF {
+class MipsCOFFMCAsmInfo : public MCAsmInfoMicrosoft {
 public:
-  explicit MipsCOFFMCAsmInfo(const MCTargetOptions &Options);
+  MipsCOFFMCAsmInfo(const Triple &TheTriple, const MCTargetOptions &Options);
 };
 
 namespace Mips {
@@ -52,10 +52,13 @@ enum {
   S_HI,
   S_HIGHER,
   S_HIGHEST,
+  S_LITERAL,
   S_LO,
   S_NEG,
   S_PCREL_HI16,
   S_PCREL_LO16,
+  S_SECREL_HI,
+  S_SECREL_LO,
   S_TLSGD,
   S_TLSLDM,
   S_TPREL_HI,
