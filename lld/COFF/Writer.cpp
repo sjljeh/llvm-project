@@ -434,6 +434,8 @@ private:
   OutputSection *cvinfoSec;
   OutputSection *dataSec;
   OutputSection *pdataSec;
+  OutputSection *srdataSec = nullptr;
+  OutputSection *sdataSec = nullptr;
   OutputSection *idataSec;
   OutputSection *edataSec;
   OutputSection *didatSec;
@@ -582,6 +584,14 @@ bool Writer::isInRange(uint16_t relType, uint64_t s, uint64_t p, int margin,
     int64_t diff = static_cast<int64_t>(s) - static_cast<int64_t>(p);
     diff += diff < 0 ? -margin : margin;
     return isInt<26>(diff);
+  } else if (machine == IMAGE_FILE_MACHINE_IA64) {
+    if (relType != IMAGE_REL_IA64_PCREL21B &&
+        relType != IMAGE_REL_IA64_PCREL21M &&
+        relType != IMAGE_REL_IA64_PCREL21F)
+      return true;
+    int64_t diff = static_cast<int64_t>(s) - static_cast<int64_t>(p & ~0xFULL);
+    diff += diff < 0 ? -margin : margin;
+    return isInt<25>(diff);
   } else {
     return true;
   }
@@ -598,7 +608,8 @@ Writer::getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
     uint64_t lastThunkRVA = lastThunk->getRVA();
     if (isAnyAlpha(machine) ||
         machine == IMAGE_FILE_MACHINE_R4000 ||
-        machine == IMAGE_FILE_MACHINE_POWERPC || machine == ARMNT)
+        machine == IMAGE_FILE_MACHINE_POWERPC ||
+        machine == IMAGE_FILE_MACHINE_IA64 || machine == ARMNT)
       lastThunkRVA = static_cast<uint32_t>(lastThunkRVA + addend);
     if (isInRange(type, lastThunkRVA, p, margin, machine))
       return {lastThunk, false};
@@ -612,6 +623,8 @@ Writer::getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
     c = make<RangeExtensionThunkMIPS>(ctx, target, addend);
   } else if (machine == IMAGE_FILE_MACHINE_POWERPC) {
     c = make<RangeExtensionThunkPPC>(target, addend);
+  } else if (machine == IMAGE_FILE_MACHINE_IA64) {
+    c = make<RangeExtensionThunkIA64>(target, addend);
   } else {
     switch (getMachineArchType(machine)) {
     case Triple::thumb:
@@ -626,7 +639,8 @@ Writer::getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
   }
   bool hasEncodedAddend = isAnyAlpha(machine) ||
                           machine == IMAGE_FILE_MACHINE_R4000 ||
-                          machine == IMAGE_FILE_MACHINE_POWERPC;
+                          machine == IMAGE_FILE_MACHINE_POWERPC ||
+                          machine == IMAGE_FILE_MACHINE_IA64;
   uint32_t symbolOffset = hasEncodedAddend ? uint32_t(-addend) : 0;
   Defined *d = make<DefinedSynthetic>("range_extension_thunk", c, symbolOffset);
   lastThunk = d;
@@ -683,6 +697,11 @@ bool Writer::createThunks(OutputSection *os, int margin) {
       if (machine == IMAGE_FILE_MACHINE_R4000 &&
           rel.Type != IMAGE_REL_MIPS_JMPADDR)
         continue;
+      if (machine == IMAGE_FILE_MACHINE_IA64 &&
+          rel.Type != IMAGE_REL_IA64_PCREL21B &&
+          rel.Type != IMAGE_REL_IA64_PCREL21M &&
+          rel.Type != IMAGE_REL_IA64_PCREL21F)
+        continue;
       Symbol *relocTarget = file->getSymbol(rel.SymbolTableIndex);
 
       // The estimate of the source address P should be pretty accurate,
@@ -715,6 +734,9 @@ bool Writer::createThunks(OutputSection *os, int margin) {
       } else if (machine == IMAGE_FILE_MACHINE_POWERPC &&
                  (rel.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_REL24) {
         addend = sc->getPPCBranchAddend(rel);
+        s = static_cast<uint32_t>(s + addend);
+      } else if (machine == IMAGE_FILE_MACHINE_IA64) {
+        addend = sc->getIA64BranchAddend(rel, originalRelocs);
         s = static_cast<uint32_t>(s + addend);
       }
 
@@ -873,6 +895,11 @@ bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
       if (machine == IMAGE_FILE_MACHINE_R4000 &&
           rel.Type != IMAGE_REL_MIPS_JMPADDR)
         continue;
+      if (machine == IMAGE_FILE_MACHINE_IA64 &&
+          rel.Type != IMAGE_REL_IA64_PCREL21B &&
+          rel.Type != IMAGE_REL_IA64_PCREL21M &&
+          rel.Type != IMAGE_REL_IA64_PCREL21F)
+        continue;
       Symbol *relocTarget = sc->file->getSymbol(rel.SymbolTableIndex);
 
       Defined *sym = dyn_cast_or_null<Defined>(relocTarget);
@@ -898,6 +925,8 @@ bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
       else if (machine == IMAGE_FILE_MACHINE_POWERPC &&
                (rel.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_REL24)
         s = static_cast<uint32_t>(s + sc->getPPCBranchAddend(rel));
+      else if (machine == IMAGE_FILE_MACHINE_IA64)
+        s = static_cast<uint32_t>(s + sc->getIA64BranchAddend(rel));
 
       if (!isInRange(rel.Type, s, p, 0, machine))
         return false;
@@ -912,7 +941,8 @@ void Writer::finalizeAddresses() {
   if (ctx.config.machine != ARMNT && !isAnyArm64(ctx.config.machine) &&
       !isAnyAlpha(ctx.config.machine) &&
       ctx.config.machine != IMAGE_FILE_MACHINE_R4000 &&
-      ctx.config.machine != IMAGE_FILE_MACHINE_POWERPC)
+      ctx.config.machine != IMAGE_FILE_MACHINE_POWERPC &&
+      ctx.config.machine != IMAGE_FILE_MACHINE_IA64)
     return;
 
   size_t origNumChunks = 0;
@@ -1071,6 +1101,11 @@ void Writer::run() {
       if (auto *gp = dyn_cast_or_null<Defined>(ctx.symtab.find("_gp"))) {
         if (gp->getChunk() || isa<DefinedAbsolute>(gp))
           ctx.mipsGlobalPointerRVA = gp->getRVA();
+      }
+    } else if (ctx.config.machine == IMAGE_FILE_MACHINE_IA64) {
+      if (auto *gp = dyn_cast_or_null<Defined>(ctx.symtab.find("_gp"))) {
+        if (gp->getChunk() || isa<DefinedAbsolute>(gp))
+          ctx.ia64GlobalPointerRVA = gp->getRVA();
       }
     }
     removeEmptySections();
@@ -1388,8 +1423,15 @@ void Writer::createSections() {
   rdataSec = createSection(".rdata", data | r);
   buildidSec = createSection(".buildid", data | r);
   cvinfoSec = createSection(".cvinfo", data | r);
-  dataSec = createSection(".data", data | r | w);
-  pdataSec = createSection(".pdata", data | r);
+  if (ctx.config.machine == IMAGE_FILE_MACHINE_IA64) {
+    pdataSec = createSection(".pdata", data | r);
+    srdataSec = createSection(".srdata", data | r);
+    sdataSec = createSection(".sdata", data | r | w);
+    dataSec = createSection(".data", data | r | w);
+  } else {
+    dataSec = createSection(".data", data | r | w);
+    pdataSec = createSection(".pdata", data | r);
+  }
   idataSec = createSection(".idata", data | r);
   edataSec = createSection(".edata", data | r);
   didatSec = createSection(".didat", data | r);
@@ -1414,6 +1456,8 @@ void Writer::createSections() {
     if (auto *cc = dyn_cast<CommonChunk>(c)) {
       if (!cc->live)
         continue;
+      if (cc->isIA64SmallData())
+        cc->hasData = true;
     }
     StringRef name = c->getSectionName();
     if (shouldStripSectionSuffix(sc, name, ctx.config.mingw))
@@ -1496,6 +1540,13 @@ void Writer::createSections() {
     if (isArm64EC(ctx.config.machine) &&
         (pSec->name == ".idata$5" || pSec->name == ".idata$9"))
       continue;
+
+    // On Windows IA-64, the IAT (.idata$5) is GP-relative and lives in .sdata.
+    if (ctx.config.machine == IMAGE_FILE_MACHINE_IA64 &&
+        pSec->name == ".idata$5") {
+      name = ".sdata";
+      outChars = data | r | w;
+    }
 
     // On Windows PowerPC, import stubs address .idata$5 (IAT) directly via
     // TOC-relative relocations (IMAGE_REL_PPC_TOCREL16|TOCDEFN). Defer adding
@@ -1718,7 +1769,7 @@ void Writer::createMiscChunks() {
             break;
         }
 
-        OutputSection *sdataSec = nullptr;
+        OutputSection *mipsSdataSec = nullptr;
         OutputSection *sbssSec = nullptr;
         OutputSection *gprelSec = nullptr;
         auto hasData = [](OutputSection *sec) {
@@ -1730,11 +1781,11 @@ void Writer::createMiscChunks() {
           if (!hasData(sec))
             continue;
           if (sec->name == ".sdata") {
-            if (!sdataSec)
-              sdataSec = sec;
+            if (!mipsSdataSec)
+              mipsSdataSec = sec;
             else {
-              sdataSec->merge(sec);
-              sdataSec->header.Characteristics |= sec->header.Characteristics;
+              mipsSdataSec->merge(sec);
+              mipsSdataSec->header.Characteristics |= sec->header.Characteristics;
             }
           } else if (sec->name == ".sbss") {
             if (!sbssSec)
@@ -1748,12 +1799,12 @@ void Writer::createMiscChunks() {
             gprelSec = sec;
           }
         }
-        if (sdataSec && sbssSec) {
-          sdataSec->merge(sbssSec);
+        if (mipsSdataSec && sbssSec) {
+          mipsSdataSec->merge(sbssSec);
           sbssSec = nullptr;
         }
         OutputSection *gpSec =
-            sdataSec ? sdataSec : (sbssSec ? sbssSec : gprelSec);
+            mipsSdataSec ? mipsSdataSec : (sbssSec ? sbssSec : gprelSec);
         if (!gpSec && gpUsed)
           gpSec = hasData(dataSec) ? dataSec : rdataSec;
         if (gpSec) {
@@ -1765,8 +1816,108 @@ void Writer::createMiscChunks() {
     }
 
     if (!symtab.localImportChunks.empty()) {
-      for (Chunk *c : symtab.localImportChunks)
-        rdataSec->addChunk(c);
+      // On IA-64, locally dllimported __imp_ pointers are GP-relative and
+      // belong in .sdata.
+      if (symtab.machine == IMAGE_FILE_MACHINE_IA64) {
+        for (Chunk *c : symtab.localImportChunks)
+          sdataSec->addChunk(c);
+      } else {
+        for (Chunk *c : symtab.localImportChunks)
+          rdataSec->addChunk(c);
+      }
+    }
+
+    if (symtab.machine == IMAGE_FILE_MACHINE_IA64) {
+      // Synthesize 8-byte .srdata pointer slots for every live
+      // IMAGE_REL_IA64_LTOFF22 relocation before address assignment and GP
+      // computation.
+      for (ObjFile *file : ctx.objFileInstances) {
+        for (Chunk *c : file->getChunks()) {
+          auto *sc = dyn_cast<SectionChunk>(c);
+          if (!sc || !sc->live)
+            continue;
+          ArrayRef<uint8_t> contents = sc->getContents();
+          for (const coff_relocation &rel : sc->getRelocs()) {
+            if (rel.Type != IMAGE_REL_IA64_LTOFF22)
+              continue;
+            auto *def = dyn_cast_or_null<Defined>(
+                file->getSymbol(rel.SymbolTableIndex));
+            if (!def)
+              continue;
+            int64_t inlineAddend = 0;
+            uint32_t slot = rel.VirtualAddress & 0xFU;
+            uint32_t bundleOff = rel.VirtualAddress & ~0xFU;
+            if (slot <= 2U && uint64_t(bundleOff) + 16 <= contents.size()) {
+              uint8_t tmpl = 0;
+              uint64_t slots[3] = {0, 0, 0};
+              unpackIA64Bundle(contents.data() + bundleOff, tmpl, slots[0],
+                               slots[1], slots[2]);
+              inlineAddend = readIA64Imm22(slots[slot]);
+            }
+            int64_t totalAddend =
+                inlineAddend + getIA64TrailingAddend(*sc, rel);
+            auto [it, inserted] =
+                ctx.ia64LtoffSlots.try_emplace({def, totalAddend}, nullptr);
+            if (inserted) {
+              Chunk *slotChunk = make<IA64LtoffChunk>(ctx, def, totalAddend);
+              it->second = slotChunk;
+              srdataSec->addChunk(slotChunk);
+            }
+          }
+        }
+      }
+
+      // Keep .sbss contiguous at the end of .sdata so all short data sections
+      // stay within the signed 22-bit [-2 MiB, +2 MiB) GP window.
+      for (OutputSection *sec : ctx.outputSections) {
+        if (sec == srdataSec || sec == sdataSec)
+          continue;
+        if (sec->name == ".srdata") {
+          srdataSec->merge(sec);
+          srdataSec->header.Characteristics |= sec->header.Characteristics;
+        } else if (sec->name == ".sdata" || sec->name == ".sbss") {
+          sdataSec->merge(sec);
+          sdataSec->header.Characteristics |=
+              sec->header.Characteristics & ~IMAGE_SCN_CNT_UNINITIALIZED_DATA;
+        }
+      }
+
+      auto hasData = [](OutputSection *sec) {
+        return sec && llvm::any_of(sec->chunks, [](Chunk *c) {
+                 return c->getSize() != 0;
+               });
+      };
+      OutputSection *gpSec = nullptr;
+      if (hasData(srdataSec))
+        gpSec = srdataSec;
+      else if (hasData(sdataSec))
+        gpSec = sdataSec;
+      else if (hasData(rdataSec))
+        gpSec = rdataSec;
+      else if (hasData(dataSec))
+        gpSec = dataSec;
+      else
+        gpSec = textSec;
+
+      if (auto *gp = dyn_cast_or_null<DefinedSynthetic>(symtab.find("_gp"))) {
+        auto *gpAnchor = make<EmptyChunk>();
+        gpAnchor->setAlignment(16);
+        gpSec->insertChunkAtStart(gpAnchor);
+        // Center _gp within the short-data span (up to +2 MiB) so small images
+        // keep GLOBAL_PTR inside the image and negative addends stay in range.
+        uint64_t shortBytes = 0;
+        for (OutputSection *sec : {srdataSec, sdataSec})
+          if (sec)
+            for (Chunk *c : sec->chunks)
+              shortBytes += c->getSize();
+        uint32_t gpBias =
+            static_cast<uint32_t>(std::min<uint64_t>(0x200000, alignTo(shortBytes / 2, 16)));
+        replaceSymbol<DefinedSynthetic>(gp, gp->getName(), gpAnchor, gpBias);
+        ctx.ia64GpSym = gp;
+      } else if (auto *gp = dyn_cast_or_null<Defined>(symtab.find("_gp"))) {
+        if (!isa<DefinedAbsolute>(gp) && gp->getChunk())
+          ctx.ia64GpSym = gp;
+      }
     }
   });
 
@@ -1933,8 +2084,12 @@ void Writer::appendImportThunks() {
         Fatal(ctx) << file->symtab.printSymbol(file->auxThunkSym)
                    << " was replaced";
       auto *chunk = cast<DefinedImportThunk>(file->auxThunkSym)->getChunk();
-      if (chunk->live)
-        textSec->addChunk(chunk);
+      if (chunk->live) {
+        if (ctx.config.machine == IMAGE_FILE_MACHINE_IA64)
+          rdataSec->addChunk(chunk);
+        else
+          textSec->addChunk(chunk);
+      }
     }
 
     if (file->impchkThunk)
@@ -1945,7 +2100,14 @@ void Writer::appendImportThunks() {
     delayIdata.create();
     for (Chunk *c : delayIdata.getChunks())
       didatSec->addChunk(c);
-    if (!ctx.config.mingw && ctx.config.guardCF != GuardCFLevel::Off) {
+    if (ctx.config.machine == IMAGE_FILE_MACHINE_IA64) {
+      // On Windows IA-64, the delay-load IAT is GP-relative and lives in
+      // .sdata, while module handles live in .data.
+      for (Chunk *c : delayIdata.getAddresses())
+        sdataSec->addChunk(c);
+      for (Chunk *c : delayIdata.getModuleHandles())
+        dataSec->addChunk(c);
+    } else if (!ctx.config.mingw && ctx.config.guardCF != GuardCFLevel::Off) {
       delayIatSec = make<OutputSection>(
           ".didat", IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ |
                         IMAGE_SCN_MEM_WRITE);
@@ -2710,6 +2872,8 @@ template <typename PEHeaderTy> void Writer::writeHeader() {
     dir[GLOBAL_PTR].RelativeVirtualAddress = *ctx.alphaGlobalPointerRVA;
   else if (ctx.mipsGlobalPointerRVA)
     dir[GLOBAL_PTR].RelativeVirtualAddress = *ctx.mipsGlobalPointerRVA;
+  else if (ctx.ia64GlobalPointerRVA)
+    dir[GLOBAL_PTR].RelativeVirtualAddress = *ctx.ia64GlobalPointerRVA;
   if (symtab.loadConfigSym) {
     dir[LOAD_CONFIG_TABLE].RelativeVirtualAddress =
         symtab.loadConfigSym->getRVA();
@@ -3824,6 +3988,7 @@ void Writer::sortExceptionTables() {
 
   switch (ctx.config.machine) {
   case AMD64:
+  case IMAGE_FILE_MACHINE_IA64:
     sortExceptionTable<EntryX64>(pdata);
     break;
   case IMAGE_FILE_MACHINE_ALPHA64:
@@ -3843,7 +4008,8 @@ void Writer::sortExceptionTables() {
       auto *entries = reinterpret_cast<EntryAbsolutePData32 *>(
           buffer->getBufferStart() + os->getFileOff() + pdata.first->getRVA() -
           os->getRVA());
-      std::vector<EntryAbsolutePData32> original(entries, entries + pdataOrder.size());
+      std::vector<EntryAbsolutePData32> original(entries,
+                                                 entries + pdataOrder.size());
       for (size_t i = 0, e = pdataOrder.size(); i != e; ++i)
         entries[i] = original[pdataOrder[i]];
     }
