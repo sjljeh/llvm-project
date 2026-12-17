@@ -2674,6 +2674,9 @@ void Writer::createGuardCFTables() {
         if (sc->getOutputCharacteristics() & IMAGE_SCN_MEM_EXECUTE) {
           if (!hasLocalUnwind) {
             for (const coff_relocation &rel : sc->getRelocs()) {
+              if (ctx.target->isMetadataRelocation(rel) ||
+                  ctx.target->isAddendRelocation(rel))
+                continue;
               Symbol *sym = file->getSymbol(rel.SymbolTableIndex);
               if (sym && isLocalUnwindName(sym->getName())) {
                 hasLocalUnwind = true;

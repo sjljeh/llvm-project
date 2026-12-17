@@ -13,6 +13,7 @@
 #include "LTO.h"
 #include "PDB.h"
 #include "Symbols.h"
+#include "Target.h"
 #include "lld/Common/ErrorHandler.h"
 #include "lld/Common/Memory.h"
 #include "lld/Common/Timer.h"
@@ -146,6 +147,10 @@ getSymbolLocations(ObjFile *file, uint32_t symIndex, size_t maxStrings) {
     if (!sc)
       continue;
     for (const coff_relocation &r : sc->getRelocs()) {
+      if (file->symtab.ctx.target &&
+          (file->symtab.ctx.target->isMetadataRelocation(r) ||
+           file->symtab.ctx.target->isAddendRelocation(r)))
+        continue;
       if (r.SymbolTableIndex != symIndex)
         continue;
       numLocations++;
