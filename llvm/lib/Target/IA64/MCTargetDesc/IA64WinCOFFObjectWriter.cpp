@@ -22,6 +22,7 @@
 #include "llvm/MC/MCFixup.h"
 #include "llvm/MC/MCValue.h"
 #include "llvm/MC/MCWinCOFFObjectWriter.h"
+#include "llvm/Support/MathExtras.h"
 
 using namespace llvm;
 
@@ -32,16 +33,25 @@ public:
   IA64WinCOFFObjectWriter()
       : MCWinCOFFObjectTargetWriter(COFF::IMAGE_FILE_MACHINE_IA64) {}
 
-  bool needsTrailingAddend(unsigned Type, uint64_t FixedValue) const override {
+  bool isMetadataRelocation(unsigned Type) const override {
+    return Type == COFF::IMAGE_REL_IA64_ADDEND;
+  }
+
+  std::optional<COFF::relocation>
+  getTrailingRelocation(MCContext &Ctx, const MCAssembler &Asm,
+                        const MCFragment &F, const MCFixup &Fixup,
+                        const MCValue &Target, unsigned Type, uint32_t RelocVA,
+                        uint64_t &FixedValue) const override {
     if (FixedValue == 0)
-      return false;
+      return std::nullopt;
 
     // Per the Microsoft PE/COFF specification, IMAGE_REL_IA64_ADDEND is valid
-    // only immediately following a non-branch instruction relocation (VirtualAddress
-    // carries the 32-bit signed addend, SymbolTableIndex = 0). Branch relocations
-    // (PCREL21*, PCREL60*), span-dependent hints (SREL14, SREL22), and data
-    // relocations (DIR32, DIR64, DIR32NB, SECREL32, GPREL32, SREL32) must not
-    // emit IMAGE_REL_IA64_ADDEND.
+    // only immediately following a non-branch instruction relocation
+    // (VirtualAddress carries the 32-bit signed addend, SymbolTableIndex carries
+    // its sign extension). Branch relocations (PCREL21*, PCREL60*),
+    // span-dependent hints (SREL14, SREL22), and data relocations (DIR32,
+    // DIR64, DIR32NB, SECREL32, GPREL32, SREL32) must not emit
+    // IMAGE_REL_IA64_ADDEND.
     switch (Type) {
     case COFF::IMAGE_REL_IA64_IMM14:
     case COFF::IMAGE_REL_IA64_IMM22:
@@ -51,10 +61,25 @@ public:
     case COFF::IMAGE_REL_IA64_SECREL22:
     case COFF::IMAGE_REL_IA64_SECREL64I:
     case COFF::IMAGE_REL_IA64_IMMGPREL64:
-      return true;
+      break;
     default:
-      return false;
+      return std::nullopt;
     }
+
+    int64_t SignedAddend = static_cast<int64_t>(FixedValue);
+    if (!isInt<32>(SignedAddend)) {
+      Ctx.reportError(Fixup.getLoc(),
+                      "IA-64 COFF relocation addend out of range");
+      FixedValue = 0;
+      return std::nullopt;
+    }
+
+    COFF::relocation AddendReloc;
+    AddendReloc.Type = COFF::IMAGE_REL_IA64_ADDEND;
+    AddendReloc.VirtualAddress = static_cast<uint32_t>(FixedValue);
+    AddendReloc.SymbolTableIndex = SignedAddend < 0 ? 0xFFFFFFFFU : 0U;
+    FixedValue = 0;
+    return AddendReloc;
   }
 
   unsigned getRelocType(MCContext &Ctx, const MCValue &Target,

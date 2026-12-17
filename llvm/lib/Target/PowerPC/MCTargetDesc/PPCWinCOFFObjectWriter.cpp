@@ -28,6 +28,26 @@ public:
   unsigned getRelocType(MCContext &Ctx, const MCValue &Target,
                         const MCFixup &Fixup, bool IsCrossSection,
                         const MCAsmBackend &MAB) const override;
+
+  bool isMetadataRelocation(unsigned Type) const override {
+    return Type == COFF::IMAGE_REL_PPC_PAIR;
+  }
+
+  std::optional<COFF::relocation>
+  getTrailingRelocation(MCContext &Ctx, const MCAssembler &Asm,
+                        const MCFragment &F, const MCFixup &Fixup,
+                        const MCValue &Target, unsigned Type, uint32_t RelocVA,
+                        uint64_t &FixedValue) const override {
+    unsigned BaseType = Type & COFF::IMAGE_REL_PPC_TYPEMASK;
+    if (BaseType != COFF::IMAGE_REL_PPC_REFHI &&
+        BaseType != COFF::IMAGE_REL_PPC_SECRELHI)
+      return std::nullopt;
+    COFF::relocation PairReloc;
+    PairReloc.VirtualAddress = RelocVA;
+    PairReloc.SymbolTableIndex = FixedValue & 0xffff;
+    PairReloc.Type = COFF::IMAGE_REL_PPC_PAIR;
+    return PairReloc;
+  }
 };
 } // namespace
 
