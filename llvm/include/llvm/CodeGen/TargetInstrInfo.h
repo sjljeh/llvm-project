@@ -42,10 +42,12 @@
 
 namespace llvm {
 
+class AAResults;
 class DFAPacketizer;
 class InstrItineraryData;
 class LiveIntervals;
 class MachineCycleInfo;
+class MachineDominatorTree;
 class MachineLoop;
 class MachineLoopInfo;
 class MachineMemOperand;
@@ -54,6 +56,7 @@ class MCAsmInfo;
 class MCInst;
 struct MCSchedModel;
 class Module;
+class ModuloSchedule;
 class ScheduleDAG;
 class ScheduleDAGMI;
 class ScheduleHazardRecognizer;
@@ -920,6 +923,21 @@ public:
     /// Return true if the target can expand pipelined schedule with modulo
     /// variable expansion.
     virtual bool isMVEExpanderSupported() { return false; }
+
+    /// Return true if the analyzed loop is a while-loop whose continuation
+    /// predicate is computed inside the loop body (e.g., lowered to hardware
+    /// br.wtop) rather than a counted trip-count loop (br.ctop).
+    virtual bool isWhileLoop() const { return false; }
+
+    /// Target-custom modulo schedule expander (e.g., hardware rotating-register
+    /// kernel using br.ctop/br.wtop with zero software prolog/epilog blocks).
+    /// Returns true if the target fully expanded MS and updated LIS/MDT;
+    /// returns false to fall back to LLVM's generic software expanders.
+    virtual bool expandModuloSchedule(MachineFunction &MF, ModuloSchedule &MS,
+                                      LiveIntervals &LIS,
+                                      MachineDominatorTree *MDT) {
+      return false;
+    }
   };
 
   /// Analyze loop L, which must be a single-basic-block loop, and if the
@@ -1792,6 +1810,14 @@ public:
     llvm_unreachable("Target didn't implement replaceBranchWithTailCall!");
   }
 
+  /// Return true if \p Cond (as returned by analyzeBranch) represents a
+  /// predicate condition that PredicateInstruction() can apply to successor
+  /// blocks. Targets with non-predicating analyzable branches (e.g., hardware
+  /// counted loop branches) override this to return false for those conditions.
+  virtual bool canPredicateBranchCond(ArrayRef<MachineOperand> Cond) const {
+    return true;
+  }
+
   /// Convert the instruction into a predicated instruction.
   /// It returns true if the operation was successful.
   virtual bool PredicateInstruction(MachineInstr &MI,
@@ -1822,6 +1848,286 @@ public:
   /// PredicateOperand.
   virtual bool isPredicable(const MachineInstr &MI) const {
     return MI.getDesc().isPredicable();
+  }
+
+  /// Kind of predicate-defining compare/test instruction for Predicate
+  /// Partition Graph (PPG) construction.
+  enum class PredicateDefKind : uint8_t {
+    None,            ///< Not a predicate-producing compare/test.
+    Normal,          ///< Conditional update: if (qp) { pT = c; pF = !c; }
+    Unconditional,   ///< Unconditional partition: pT = qp & c; pF = qp & !c.
+    ParallelAnd,     ///< Wired-AND: if (qp && !c) { pT = 0; pF = 0; }
+    ParallelOr,      ///< Wired-OR:  if (qp &&  c) { pT = 1; pF = 1; }
+    ParallelOrAndCm, ///< Mixed:     if (qp &&  c) { pT = 1; pF = 0; }
+  };
+
+  /// Summary of a predicate-defining compare/test instruction.
+  struct PredicateDefInfo {
+    PredicateDefKind Kind = PredicateDefKind::None;
+    Register QualPred;          ///< Qualifying predicate (NoRegister if unpred).
+    Register TruePred;          ///< First destination predicate (or NoRegister).
+    Register FalsePred;         ///< Second destination predicate (or NoRegister).
+    bool IsInverted = false;    ///< True if QualPred is negated.
+    bool IsConstTrue = false;   ///< True if compare relation is statically true.
+    bool IsConstFalse = false;  ///< True if compare relation is statically false.
+  };
+
+  /// Return true if this target opts into generic Predicate Partition Graph
+  /// (MachinePredicateGraph) analysis during scheduling and VLIW packetization.
+  virtual bool hasPredicatePartitionGraph() const { return false; }
+
+  /// Extract the qualifying predicate register guarding \p MI.
+  /// Returns an invalid Register if \p MI executes unconditionally (or uses an
+  /// always-true architectural predicate). Sets \p IsInverted to true if \p MI
+  /// executes when the returned predicate register is false.
+  virtual Register extractPredicate(const MachineInstr &MI,
+                                    bool &IsInverted) const {
+    IsInverted = false;
+    return Register();
+  }
+
+  /// Analyze a predicate-defining compare/test instruction for PPG construction.
+  virtual PredicateDefInfo
+  analyzeComparePredicate(const MachineInstr &MI) const {
+    return PredicateDefInfo();
+  }
+
+  /// Return true if \p MI unconditionally writes its destination predicate(s)
+  /// even when its qualifying predicate evaluates to false (e.g., cmp.unc).
+  virtual bool isUncondPredicateDef(const MachineInstr &MI) const {
+    return analyzeComparePredicate(MI).Kind == PredicateDefKind::Unconditional;
+  }
+
+  /// Return true if \p MI participates in a parallel wired-AND/OR predicate
+  /// reduction.
+  virtual bool isParallelPredicateDef(const MachineInstr &MI) const {
+    PredicateDefKind K = analyzeComparePredicate(MI).Kind;
+    return K == PredicateDefKind::ParallelAnd ||
+           K == PredicateDefKind::ParallelOr ||
+           K == PredicateDefKind::ParallelOrAndCm;
+  }
+
+  /// Return true if \p MI may clobber predicate state in a way not fully
+  /// described by explicit register def operands or call regmasks (e.g.,
+  /// whole-predicate moves, predicate rotation branches, or inline assembly).
+  virtual bool isPredicateBarrier(const MachineInstr &MI) const {
+    return MI.isInlineAsm() || MI.hasUnmodeledSideEffects();
+  }
+
+  /// Return true if this target opts into multi-block hyperblock / cold-exit
+  /// if-conversion and predicated-call support in IfConversion.
+  virtual bool enableHyperblockIfConversion() const { return false; }
+
+  /// Return true if call instruction \p MI may be predicated by IfConversion
+  /// when enableHyperblockIfConversion() is enabled.
+  virtual bool isCallPredicable(const MachineInstr &MI) const { return false; }
+
+  /// Return true if physical predicate register \p PReg is preserved across
+  /// calls AND already saved in \p MF (e.g., active in prologue/epilogue CSI),
+  /// so it can safely guard instructions executed after a predicated call.
+  virtual bool isPredRegCalleeSaved(const MachineFunction &MF,
+                                    MCRegister PReg) const {
+    return false;
+  }
+
+  /// Return the pool of volatile scratch predicate physical registers eligible
+  /// for local renaming by MachinePredicateRenamer to break false WAR/WAW
+  /// dependencies before post-RA scheduling and bundling.
+  virtual ArrayRef<MCPhysReg> getScratchPredicatePool() const { return {}; }
+
+  /// Return the target's typical branch misprediction penalty in cycles, used
+  /// by hyperblock if-conversion profitability modeling.
+  virtual unsigned getBranchMispredictPenalty() const { return 6; }
+
+  /// Return true if compare instruction \p CmpMI (whose output \p CondPred
+  /// guards a conditional branch) can be rewritten into a parallel wired-OR /
+  /// AND-complement compare (e.g., IA-64 `cmp*.or.andcm`) accumulating into a
+  /// target predicate pair. Opt-in for hyperblock cascade/compare folding.
+  virtual bool canFoldToParallelOrAndCm(const MachineInstr &CmpMI,
+                                        MCRegister CondPred,
+                                        bool InvertCond = false) const {
+    return false;
+  }
+
+  /// Rewrite \p CmpMI in-place into a parallel wired-OR / AND-complement
+  /// compare updating (\p TargetTruePred, \p TargetFalsePred) under qualifying
+  /// predicate \p QualPred (or unconditional when invalid). When \p InvertCond
+  /// is true, accumulate the logical negation of \p CondPred instead of
+  /// \p CondPred itself (so \p TargetTruePred |= !CondPred and
+  /// \p TargetFalsePred &= CondPred). Either \p TargetTruePred or
+  /// \p TargetFalsePred may be invalid (discarded), provided at least one is a
+  /// valid writable predicate register. Returns true on success.
+  virtual bool foldToParallelOrAndCm(MachineInstr &CmpMI, MCRegister CondPred,
+                                     MCRegister TargetTruePred,
+                                     MCRegister TargetFalsePred,
+                                     MCRegister QualPred,
+                                     bool InvertCond = false) const {
+    return false;
+  }
+
+  /// Kind of hardware speculative load used by MachineRegionScheduler.
+  enum class SpecLoadKind : uint8_t {
+    None,
+    ControlSpec,     ///< Deferred-fault speculative load (e.g., ld.s).
+    DataSpec,        ///< Alias-tracked advanced load (e.g., ld.a).
+    ControlDataSpec  ///< Combined deferred-fault + alias-tracked load.
+  };
+
+  /// Return true if this target opts into pre-RA pure-SSA global wavefront
+  /// hoisting in MachineRegionScheduler.
+  virtual bool enableRegionScheduling() const { return false; }
+
+  /// Return true if \p LoadMI's memory address is guaranteed fault-free and
+  /// properly aligned when hoisted speculatively to a dominating block (e.g.,
+  /// in-bounds static stack slot, constant pool, GOT, or proven dereferenceable
+  /// pointer), permitting non-speculative hoisting without hardware fault
+  /// deferral.
+  virtual bool isSafeMemoryAddress(const MachineInstr &LoadMI,
+                                   const MachineFunction &MF) const {
+    return false;
+  }
+
+  /// Result of TargetInstrInfo::createSpeculativeCheck().
+  struct SpeculativeCheckInfo {
+    MachineInstr *CheckMI = nullptr; ///< Inserted check or check-load MI.
+    bool NeedsRecoveryBlock = false; ///< True for chk.s / chk.a; false for inline ld.c.
+  };
+
+  /// Return true if non-volatile, non-atomic load \p LoadMI can be promoted to
+  /// hardware speculative load kind \p Kind (e.g., ld.s / ld.a / ld.sa).
+  virtual bool canSpeculateLoad(const MachineInstr &LoadMI,
+                                SpecLoadKind Kind) const {
+    return false;
+  }
+
+  /// Return true if non-volatile, non-atomic \p LoadMI may be data-speculatively
+  /// advanced above may-alias \p StoreMI using hardware alias tracking (e.g.,
+  /// ALAT `ld.a`/`ld.sa`). Targets must reject `MustAlias` stores and obvious
+  /// same-base/same-slot collisions that would guarantee alias misses.
+  virtual bool canAdvanceLoadAcrossStore(const MachineInstr &LoadMI,
+                                         const MachineInstr &StoreMI,
+                                         AAResults *AA) const {
+    return false;
+  }
+
+  /// Return the maximum number of simultaneously active hardware
+  /// data-speculative loads (`ld.a`/`ld.sa`) permitted along any path in a
+  /// scheduling region (defaults to 8 to avoid ALAT set-associative conflicts).
+  virtual unsigned getMaxActiveDataSpecLoads() const { return 8; }
+
+  /// Rewrite \p LoadMI in-place to its hardware speculative opcode for \p Kind
+  /// (e.g., ld -> ld.s / ld.a / ld.sa). Returns true on success.
+  virtual bool convertToSpeculativeLoad(MachineInstr &LoadMI,
+                                        SpecLoadKind Kind) const {
+    return false;
+  }
+
+  /// Materialize an SSA-clean check instruction at \p HomePos in \p HomeBB for
+  /// hoisted speculative load \p SpecLoadMI (e.g., two-address tied
+  /// `%Checked = PSEUDO_CHK_S %SpecVal(tied-def 0), %BaseAddr, ...`) and
+  /// rewrite downstream uses of the loaded vreg dominated by \p HomePos (plus
+  /// outgoing PHI edges from \p HomeBB) to `%Checked`.
+  virtual SpeculativeCheckInfo
+  createSpeculativeCheck(MachineBasicBlock &HomeBB,
+                         MachineBasicBlock::iterator HomePos,
+                         MachineInstr &SpecLoadMI, SpecLoadKind Kind,
+                         ArrayRef<Register> LiveSliceRegs) const {
+    return {};
+  }
+
+  /// Return the address-base register operand of a speculative-capable load
+  /// \p LoadMI, or an invalid Register if unsupported.
+  virtual Register getSpecLoadBaseReg(const MachineInstr &LoadMI) const {
+    return Register();
+  }
+
+  /// Rewrite the address-base register operand of speculative load \p LoadMI
+  /// from \p OldBase to \p NewBase. Returns true on success.
+  virtual bool rewriteSpecLoadBaseReg(MachineInstr &LoadMI, Register OldBase,
+                                      Register NewBase) const {
+    return false;
+  }
+
+  /// Materialize an SSA-clean check instruction at \p HomePos in \p HomeBB for
+  /// hoisted speculative load \p SpecLoadMI, optionally using \p CheckBaseReg
+  /// (e.g., a previously checked dominating pointer in a multi-hop speculative
+  /// load chain) as the recovery reload base address instead of \p SpecLoadMI's
+  /// speculative base operand.
+  virtual SpeculativeCheckInfo
+  createSpeculativeCheckWithBase(MachineBasicBlock &HomeBB,
+                                 MachineBasicBlock::iterator HomePos,
+                                 MachineInstr &SpecLoadMI, SpecLoadKind Kind,
+                                 Register CheckBaseReg) const {
+    return createSpeculativeCheck(HomeBB, HomePos, SpecLoadMI, Kind, {});
+  }
+
+  /// Return true if single-result pure ALU instruction \p AluMI consuming
+  /// \p LoadDstReg (from control-speculative load \p LoadMI) propagates
+  /// deferred-fault tokens (e.g., NaT) unconditionally and can be hoisted above
+  /// the speculation check alongside \p LoadMI with compact recovery replay.
+  virtual bool canSpeculateDependentALU(const MachineInstr &AluMI,
+                                        const MachineInstr &LoadMI,
+                                        Register LoadDstReg) const {
+    return false;
+  }
+
+  /// Materialize an SSA-clean speculation check at \p HomePos in \p HomeBB for
+  /// a hoisted 2-op control-speculative chain (\p SpecLoadMI -> \p SpecAluMI)
+  /// checking \p SpecAluMI's destination register and rewriting its downstream
+  /// uses to the checked result.
+  virtual SpeculativeCheckInfo
+  createSpeculativeChainCheck(MachineBasicBlock &HomeBB,
+                              MachineBasicBlock::iterator HomePos,
+                              MachineInstr &SpecLoadMI,
+                              MachineInstr &SpecAluMI,
+                              SpecLoadKind Kind) const {
+    return {};
+  }
+
+  /// Return true if single-result pure address-forming ALU \p AddrMI consuming
+  /// \p CheckedBaseReg (a checked pointer from an earlier hoisted speculative
+  /// load) directly feeds \p LoadMI's base address and can be hoisted alongside
+  /// \p LoadMI as a multi-hop speculative pointer chase with recovery replay of
+  /// \p AddrMI followed by \p LoadMI.
+  virtual bool canSpeculateAddrLoadChain(const MachineInstr &AddrMI,
+                                         const MachineInstr &LoadMI,
+                                         Register CheckedBaseReg) const {
+    return false;
+  }
+
+  /// Materialize an SSA-clean speculation check at \p HomePos in \p HomeBB for
+  /// a hoisted 2-op speculative address+load chain (\p SpecAddrMI ->
+  /// \p SpecLoadMI) checking \p SpecLoadMI's destination register and replaying
+  /// \p SpecAddrMI (from \p CheckedBaseReg) followed by \p SpecLoadMI on fault.
+  virtual SpeculativeCheckInfo
+  createSpeculativeAddrLoadCheck(MachineBasicBlock &HomeBB,
+                                 MachineBasicBlock::iterator HomePos,
+                                 MachineInstr &SpecAddrMI,
+                                 MachineInstr &SpecLoadMI,
+                                 Register CheckedBaseReg,
+                                 SpecLoadKind Kind) const {
+    return {};
+  }
+
+  /// Return true if non-memory instruction \p MI is pure, non-trapping, does
+  /// not raise FP exceptions or modify architectural status/control registers,
+  /// and is safe to hoist speculatively across control-flow branches.
+  virtual bool isSafeToSpeculateALU(const MachineInstr &MI) const {
+    return false;
+  }
+
+  /// Return a target-specific scalar live-vreg pressure ceiling for
+  /// MachineRegionScheduler, or 0 to derive limits solely from
+  /// TargetRegisterInfo pressure sets.
+  virtual unsigned
+  getRegionSchedPressureLimit(const MachineFunction &MF) const {
+    return 0;
+  }
+
+  /// Return a target-specific maximum block instruction count for pre-RA
+  /// EarlyTailDuplicate, or 0 to keep the default `-tail-dup-size` option.
+  virtual unsigned getEarlyTailDupSize(const MachineFunction &MF) const {
+    return 0;
   }
 
   /// Return true if it's safe to move a machine
