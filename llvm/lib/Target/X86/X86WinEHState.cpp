@@ -72,7 +72,8 @@ private:
   int getStateForCall(DenseMap<BasicBlock *, ColorVector> &BlockColors,
                       WinEHFuncInfo &FuncInfo, CallBase &Call);
 
-  void updateEspForInAllocas(Function &F);
+  void updateEspForInAllocas(Function &F,
+                             const DenseMap<BasicBlock *, ColorVector> &BlockColors);
 
   // Module-level type getters.
   Type *getEHLinkRegistrationType();
@@ -231,7 +232,6 @@ bool WinEHStateFnPassImpl::runOnFunction(Function &F) {
   // numbers into an immutable analysis pass.
   WinEHFuncInfo FuncInfo;
   addStateStores(F, FuncInfo);
-  updateEspForInAllocas(F);
 
   // Reset per-function state.
   PersonalityFn = nullptr;
@@ -880,6 +880,7 @@ void WinEHStateFnPassImpl::addStateStores(Function &F,
     }
     rewriteSetJmpCall(Builder, F, *Call, State);
   }
+  updateEspForInAllocas(F, BlockColors);
 }
 
 void WinEHStateFnPassImpl::insertStateNumberStore(Instruction *IP, int State) {
@@ -889,8 +890,19 @@ void WinEHStateFnPassImpl::insertStateNumberStore(Instruction *IP, int State) {
   Builder.CreateStore(Builder.getInt32(State), StateField);
 }
 
-void WinEHStateFnPassImpl::updateEspForInAllocas(Function &F) {
+void WinEHStateFnPassImpl::updateEspForInAllocas(
+    Function &F, const DenseMap<BasicBlock *, ColorVector> &BlockColors) {
   for (BasicBlock &BB : F) {
+    // Do not overwrite the parent frame's EHRegistrationNode.SavedESP from
+    // inside a cleanup funclet (?dtor$ / __finally): the x86-32 runtime only
+    // saves and restores SavedESP around catch funclets, never around cleanup
+    // funclets.
+    auto It = BlockColors.find(&BB);
+    if (It != BlockColors.end() &&
+        llvm::any_of(It->second, [](BasicBlock *ColorBB) {
+          return isa<CleanupPadInst>(ColorBB->getFirstNonPHIIt());
+        }))
+      continue;
     for (Instruction &I : BB) {
       if (auto *Alloca = dyn_cast<AllocaInst>(&I)) {
         if (Alloca->isStaticAlloca())
