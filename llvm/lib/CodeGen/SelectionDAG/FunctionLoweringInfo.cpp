@@ -154,7 +154,12 @@ void FunctionLoweringInfo::set(const Function &fn, MachineFunction &mf,
           if (Iter != CatchObjects.end() && TLI->needsFixedCatchObjects()) {
             FrameIndex = MF->getFrameInfo().CreateFixedObject(
                 TySize, 0, /*IsImmutable=*/false, /*isAliased=*/true);
-            MF->getFrameInfo().setObjectAlignment(FrameIndex, Alignment);
+            // Fixed WinEH catch slots are addressed relative to the unrealigned
+            // EstablisherFrame, so cap their alignment to the ABI stack align
+            // to avoid impossible alignment assumptions and pointless stack
+            // realignment.
+            MF->getFrameInfo().setObjectAlignment(
+                FrameIndex, std::min(Alignment, StackAlign));
           } else {
             FrameIndex = MF->getFrameInfo().CreateStackObject(TySize, Alignment,
                                                               false, AI);
