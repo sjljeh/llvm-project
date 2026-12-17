@@ -7955,7 +7955,9 @@ void SelectionDAGBuilder::visitIntrinsicCall(const CallInst &I,
   case Intrinsic::stackguard: {
     MachineFunction &MF = DAG.getMachineFunction();
     const Module &M = *MF.getFunction().getParent();
-    EVT PtrTy = TLI.getValueType(DAG.getDataLayout(), I.getType());
+    const DataLayout &DL = DAG.getDataLayout();
+    EVT PtrTy = TLI.getValueType(DL, I.getType());
+    EVT PtrMemTy = TLI.getPointerMemTy(DL);
     SDValue Chain = getRoot();
     if (TLI.useLoadStackGuardNode(M)) {
       Res = getLoadStackGuard(DAG, sdl, Chain);
@@ -7969,10 +7971,11 @@ void SelectionDAGBuilder::visitIntrinsicCall(const CallInst &I,
         return;
       }
 
-      Align Align = DAG.getDataLayout().getPrefTypeAlign(Global->getType());
-      Res = DAG.getLoad(PtrTy, sdl, Chain, getValue(Global),
+      Align Align = DL.getPrefTypeAlign(Global->getType());
+      Res = DAG.getLoad(PtrMemTy, sdl, Chain, getValue(Global),
                         MachinePointerInfo(Global, 0), Align,
                         MachineMemOperand::MOVolatile);
+      Res = DAG.getPtrExtOrTrunc(Res, sdl, PtrTy);
     }
     // Mix the cookie if enabled. Skip when using LOAD_STACK_GUARD (AArch64),
     // which performs post-RA mixing during LOAD_STACK_GUARD expansion so
@@ -7988,6 +7991,7 @@ void SelectionDAGBuilder::visitIntrinsicCall(const CallInst &I,
     MachineFunction &MF = DAG.getMachineFunction();
     MachineFrameInfo &MFI = MF.getFrameInfo();
     const Module &M = *MF.getFunction().getParent();
+    const DataLayout &DL = DAG.getDataLayout();
     SDValue Src, Chain = getRoot();
 
     if (TLI.useLoadStackGuardNode(M))
@@ -7999,15 +8003,26 @@ void SelectionDAGBuilder::visitIntrinsicCall(const CallInst &I,
 
     int FI = FuncInfo.StaticAllocaMap[Slot];
     MFI.setStackProtectorIndex(FI);
-    EVT PtrTy = TLI.getFrameIndexTy(DAG.getDataLayout());
+    EVT PtrTy = TLI.getFrameIndexTy(DL);
+    EVT PtrMemTy = TLI.getPointerMemTy(DL, DL.getAllocaAddrSpace());
 
     SDValue FIN = DAG.getFrameIndex(FI, PtrTy);
 
     // Store the stack protector onto the stack.
-    Res = DAG.getStore(
-        Chain, sdl, Src, FIN,
-        MachinePointerInfo::getFixedStack(DAG.getMachineFunction(), FI),
-        MaybeAlign(), MachineMemOperand::MOVolatile);
+    if (Src.getValueType().bitsGT(PtrMemTy))
+      Res = DAG.getTruncStore(
+          Chain, sdl, Src, FIN,
+          MachinePointerInfo::getFixedStack(DAG.getMachineFunction(), FI),
+          PtrMemTy, MaybeAlign(), MachineMemOperand::MOVolatile);
+    else
+      Res = DAG.getStore(
+          Chain, sdl,
+          Src.getValueType() == PtrMemTy
+              ? Src
+              : DAG.getPtrExtOrTrunc(Src, sdl, PtrMemTy),
+          FIN,
+          MachinePointerInfo::getFixedStack(DAG.getMachineFunction(), FI),
+          MaybeAlign(), MachineMemOperand::MOVolatile);
     setValue(&I, Res);
     DAG.setRoot(Res);
     return;

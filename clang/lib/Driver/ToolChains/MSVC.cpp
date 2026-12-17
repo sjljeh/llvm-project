@@ -78,6 +78,16 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     CmdArgs.push_back("-machine:arm64x");
   else if (TC.getTriple().isWindowsArm64EC())
     CmdArgs.push_back("-machine:arm64ec");
+  else if (TC.getTriple().isAlpha32())
+    CmdArgs.push_back("-machine:alpha");
+  else if (TC.getTriple().isAlpha64())
+    CmdArgs.push_back("-machine:alpha64");
+  else if (TC.getTriple().isIA64())
+    CmdArgs.push_back("-machine:ia64");
+  else if (TC.getTriple().getArch() == llvm::Triple::mipsel)
+    CmdArgs.push_back("-machine:mips");
+  else if (TC.getTriple().getArch() == llvm::Triple::ppcle)
+    CmdArgs.push_back("-machine:ppc");
 
   if (const Arg *A = Args.getLastArg(options::OPT_fveclib)) {
     StringRef V = A->getValue();
@@ -590,7 +600,9 @@ MSVCToolChain::getDefaultUnwindTableLevel(const ArgList &Args) const {
   // doesn't know how to generate them for all targets, so only enable
   // the ones that are actually implemented.
   if (getArch() == llvm::Triple::x86_64 || getArch() == llvm::Triple::arm ||
-      getArch() == llvm::Triple::thumb || getArch() == llvm::Triple::aarch64)
+      getArch() == llvm::Triple::thumb || getArch() == llvm::Triple::aarch64 ||
+      getTriple().isAlpha() || getArch() == llvm::Triple::ia64 ||
+      getArch() == llvm::Triple::mipsel || getArch() == llvm::Triple::ppcle)
     return UnwindTableLevel::Asynchronous;
 
   return UnwindTableLevel::None;
@@ -598,7 +610,8 @@ MSVCToolChain::getDefaultUnwindTableLevel(const ArgList &Args) const {
 
 bool MSVCToolChain::isPICDefault() const {
   return getArch() == llvm::Triple::x86_64 ||
-         getArch() == llvm::Triple::aarch64;
+         getArch() == llvm::Triple::aarch64 ||
+         getArch() == llvm::Triple::ia64;
 }
 
 bool MSVCToolChain::isPIEDefault(const llvm::opt::ArgList &Args) const {
@@ -607,7 +620,8 @@ bool MSVCToolChain::isPIEDefault(const llvm::opt::ArgList &Args) const {
 
 bool MSVCToolChain::isPICDefaultForced() const {
   return getArch() == llvm::Triple::x86_64 ||
-         getArch() == llvm::Triple::aarch64;
+         getArch() == llvm::Triple::aarch64 ||
+         getArch() == llvm::Triple::ia64;
 }
 
 void MSVCToolChain::AddCudaIncludeArgs(const ArgList &DriverArgs,

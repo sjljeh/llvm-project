@@ -147,6 +147,80 @@ raw_ostream &llvm::pdb::operator<<(raw_ostream &OS,
     default:
       break;
     }
+  } else if (CpuReg.Cpu == llvm::codeview::CPUType::Ia64 ||
+             CpuReg.Cpu == llvm::codeview::CPUType::Ia64_2) {
+    switch (CpuReg.Reg) {
+#define CV_REGISTERS_IA64
+#define CV_REGISTER(name, val)                                                 \
+  case codeview::RegisterId::name:                                             \
+    OS << #name;                                                               \
+    return OS;
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_IA64
+
+    default:
+      break;
+    }
+  } else if (CpuReg.Cpu == llvm::codeview::CPUType::Alpha ||
+             CpuReg.Cpu == llvm::codeview::CPUType::Alpha21164 ||
+             CpuReg.Cpu == llvm::codeview::CPUType::Alpha21164A ||
+             CpuReg.Cpu == llvm::codeview::CPUType::Alpha21264 ||
+             CpuReg.Cpu == llvm::codeview::CPUType::Alpha21364) {
+    switch (CpuReg.Reg) {
+#define CV_REGISTERS_ALPHA
+#define CV_REGISTER(name, val)                                                 \
+  case codeview::RegisterId::name:                                             \
+    OS << #name;                                                               \
+    return OS;
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_ALPHA
+
+    default:
+      break;
+    }
+  } else if (CpuReg.Cpu == llvm::codeview::CPUType::MIPS ||
+             CpuReg.Cpu == llvm::codeview::CPUType::MIPS16 ||
+             CpuReg.Cpu == llvm::codeview::CPUType::MIPS32 ||
+             CpuReg.Cpu == llvm::codeview::CPUType::MIPS64 ||
+             CpuReg.Cpu == llvm::codeview::CPUType::MIPSI ||
+             CpuReg.Cpu == llvm::codeview::CPUType::MIPSII ||
+             CpuReg.Cpu == llvm::codeview::CPUType::MIPSIII ||
+             CpuReg.Cpu == llvm::codeview::CPUType::MIPSIV ||
+             CpuReg.Cpu == llvm::codeview::CPUType::MIPSV) {
+    switch (CpuReg.Reg) {
+#define CV_REGISTERS_MIPS
+#define CV_REGISTER(name, val)                                                 \
+  case codeview::RegisterId::name:                                             \
+    OS << #name;                                                               \
+    return OS;
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_MIPS
+
+    default:
+      break;
+    }
+  } else if (CpuReg.Cpu == llvm::codeview::CPUType::PPC601 ||
+             CpuReg.Cpu == llvm::codeview::CPUType::PPC603 ||
+             CpuReg.Cpu == llvm::codeview::CPUType::PPC604 ||
+             CpuReg.Cpu == llvm::codeview::CPUType::PPC620 ||
+             CpuReg.Cpu == llvm::codeview::CPUType::PPCFP ||
+             CpuReg.Cpu == llvm::codeview::CPUType::PPCBE) {
+    switch (CpuReg.Reg) {
+#define CV_REGISTERS_PPC
+#define CV_REGISTER(name, val)                                                 \
+  case codeview::RegisterId::name:                                             \
+    OS << #name;                                                               \
+    return OS;
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_PPC
+
+    default:
+      break;
+    }
   } else {
     switch (CpuReg.Reg) {
 #define CV_REGISTERS_X86
@@ -315,9 +389,14 @@ raw_ostream &llvm::pdb::operator<<(raw_ostream &OS, const PDB_UdtType &Type) {
 raw_ostream &llvm::pdb::operator<<(raw_ostream &OS,
                                    const PDB_Machine &Machine) {
   switch (Machine) {
+    CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, Alpha, OS)
+    CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, Alpha64, OS)
     CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, Am33, OS)
     CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, Amd64, OS)
     CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, Arm, OS)
+    CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, Arm64, OS)
+    CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, Arm64EC, OS)
+    CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, Arm64X, OS)
     CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, ArmNT, OS)
     CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, Ebc, OS)
     CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, x86, OS)

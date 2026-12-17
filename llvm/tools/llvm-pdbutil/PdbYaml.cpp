@@ -29,6 +29,9 @@ namespace yaml {
 template <> struct ScalarEnumerationTraits<llvm::pdb::PDB_Machine> {
   static void enumeration(IO &io, llvm::pdb::PDB_Machine &Value) {
     io.enumCase(Value, "Invalid", PDB_Machine::Invalid);
+    io.enumCase(Value, "Unknown", PDB_Machine::Unknown);
+    io.enumCase(Value, "Alpha", PDB_Machine::Alpha);
+    io.enumCase(Value, "Alpha64", PDB_Machine::Alpha64);
     io.enumCase(Value, "Am33", PDB_Machine::Am33);
     io.enumCase(Value, "Amd64", PDB_Machine::Amd64);
     io.enumCase(Value, "Arm", PDB_Machine::Arm);
@@ -40,10 +43,13 @@ template <> struct ScalarEnumerationTraits<llvm::pdb::PDB_Machine> {
     io.enumCase(Value, "Mips16", PDB_Machine::Mips16);
     io.enumCase(Value, "MipsFpu", PDB_Machine::MipsFpu);
     io.enumCase(Value, "MipsFpu16", PDB_Machine::MipsFpu16);
+    io.enumCase(Value, "PowerPC", PDB_Machine::PowerPC);
     io.enumCase(Value, "PowerPCFP", PDB_Machine::PowerPCFP);
     io.enumCase(Value, "R4000", PDB_Machine::R4000);
     io.enumCase(Value, "SH3", PDB_Machine::SH3);
     io.enumCase(Value, "SH3DSP", PDB_Machine::SH3DSP);
+    io.enumCase(Value, "SH4", PDB_Machine::SH4);
+    io.enumCase(Value, "SH5", PDB_Machine::SH5);
     io.enumCase(Value, "Thumb", PDB_Machine::Thumb);
     io.enumCase(Value, "WceMipsV2", PDB_Machine::WceMipsV2);
     io.enumCase(Value, "Arm64", PDB_Machine::Arm64);

@@ -1,0 +1,54 @@
+# REQUIRES: mips-registered-target
+
+## Verify that COFF IMAGE_SYM_CLASS_FUNCTION (.bf/.lf/.ef) symbols are marked
+## format-specific so non-address Value fields (such as line counts in .lf) do
+## not desynchronize disassembly, and that IMAGE_FILE_MACHINE_R4000 enables
+## MIPS-III decoding by default.
+
+# RUN: yaml2obj %s -o %t.obj
+# RUN: llvm-objdump -d --no-show-raw-insn %t.obj | FileCheck %s
+
+# CHECK:      00000000 <foo>:
+# CHECK-NEXT:        0: daddiu $sp, $sp, -0x10
+# CHECK-NEXT:        4: sd $ra, 0x8($sp)
+# CHECK-NEXT:        8: ld $ra, 0x8($sp)
+# CHECK-NEXT:        c: jr $ra
+# CHECK-NEXT:       10: daddiu $sp, $sp, 0x10
+# CHECK-NOT:  <.lf>
+# CHECK-NOT:  <unknown>
+
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_R4000
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     F0FFBD670800BFFF0800BFDF0800E0031000BD67
+symbols:
+  - Name:            foo
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            .bf
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_FUNCTION
+  - Name:            .lf
+    Value:           3
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_FUNCTION
+  - Name:            .ef
+    Value:           20
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_FUNCTION
+...

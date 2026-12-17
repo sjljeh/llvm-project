@@ -67,7 +67,11 @@ MachineTypes getEmulation(StringRef S) {
       .Case("arm", IMAGE_FILE_MACHINE_ARMNT)
       .Case("arm64", IMAGE_FILE_MACHINE_ARM64)
       .Case("arm64ec", IMAGE_FILE_MACHINE_ARM64EC)
-      .Case("r4000", IMAGE_FILE_MACHINE_R4000)
+      .Cases({"alpha", "alpha32"}, IMAGE_FILE_MACHINE_ALPHA)
+      .Cases({"alpha64", "axp64"}, IMAGE_FILE_MACHINE_ALPHA64)
+      .Cases({"mips", "r4000"}, IMAGE_FILE_MACHINE_R4000)
+      .Cases({"ppc", "powerpc"}, IMAGE_FILE_MACHINE_POWERPC)
+      .Case("ia64", IMAGE_FILE_MACHINE_IA64)
       .Default(IMAGE_FILE_MACHINE_UNKNOWN);
 }
 
@@ -82,8 +86,17 @@ MachineTypes getMachine(Triple T) {
   case Triple::aarch64:
     return T.isWindowsArm64EC() ? COFF::IMAGE_FILE_MACHINE_ARM64EC
                                 : COFF::IMAGE_FILE_MACHINE_ARM64;
+  case Triple::alpha32:
+    return COFF::IMAGE_FILE_MACHINE_ALPHA;
+  case Triple::alpha:
+    return COFF::IMAGE_FILE_MACHINE_ALPHA64;
   case Triple::mipsel:
     return COFF::IMAGE_FILE_MACHINE_R4000;
+  case Triple::ppcle:
+  case Triple::ppc:
+    return COFF::IMAGE_FILE_MACHINE_POWERPC;
+  case Triple::ia64:
+    return COFF::IMAGE_FILE_MACHINE_IA64;
   default:
     return COFF::IMAGE_FILE_MACHINE_UNKNOWN;
   }
@@ -302,8 +315,8 @@ int llvm::dlltoolDriverMain(llvm::ArrayRef<const char *> ArgsArr) {
        !Args.hasArgNoClaim(OPT_I))) {
     Table.printHelp(outs(), "llvm-dlltool [options] file...", "llvm-dlltool",
                     false);
-    llvm::outs()
-        << "\nTARGETS: i386, i386:x86-64, arm, arm64, arm64ec, r4000\n";
+    llvm::outs() << "\nTARGETS: i386, i386:x86-64, arm, arm64, arm64ec, "
+                    "alpha, alpha64, ia64, mips, ppc, r4000\n";
     return 1;
   }
 

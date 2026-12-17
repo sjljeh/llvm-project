@@ -84,12 +84,16 @@ public:
   friend class COFFObjectDumpDelegate;
   COFFDumper(const llvm::object::COFFObjectFile *Obj, ScopedPrinter &Writer)
       : ObjDumper(Writer, Obj->getFileName()), Obj(Obj), Writer(Writer),
-        Types(100) {}
+        Types(100) {
+    if (Obj->getMachine() == COFF::IMAGE_FILE_MACHINE_IA64)
+      CompilationCPUType = CPUType::Ia64_2;
+  }
 
   void printFileHeaders() override;
   void printSectionHeaders() override;
   void printRelocations() override;
   void printUnwindInfo() override;
+  void printAbsoluteRuntimeFunctions(unsigned AddrSize);
 
   void printNeededLibraries() override;
 
@@ -346,8 +350,18 @@ void COFFDumper::printBinaryBlockWithRelocs(StringRef Label,
   }
 }
 
+constexpr EnumStringDef<COFF::RelocationTypesPPC> ImageRelPPCFlagsDefs[] = {
+    LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_REL_PPC_NEG),
+    LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_REL_PPC_BRTAKEN),
+    LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_REL_PPC_BRNTAKEN),
+    LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_REL_PPC_TOCDEFN),
+};
+constexpr auto ImageRelPPCFlags = BUILD_ENUM_STRINGS(ImageRelPPCFlagsDefs);
+
 constexpr EnumStringDef<COFF::MachineTypes> ImageFileMachineTypeDefs[] = {
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_UNKNOWN),
+    LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_ALPHA),
+    LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_ALPHA64),
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_AM33),
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_AMD64),
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_ARM),
@@ -1564,7 +1578,8 @@ void COFFDumper::printCodeViewSymbolSection(StringRef SectionName,
       printFileNameForOffset("Filename", Entry.NameIndex);
       uint32_t ColumnIndex = 0;
       for (const auto &Line : Entry.LineNumbers) {
-        if (Line.Offset >= LineInfo.header()->CodeSize) {
+        if (Line.Offset >= LineInfo.header()->CodeSize &&
+            Obj->getMachine() != COFF::IMAGE_FILE_MACHINE_IA64) {
           reportError(errorCodeToError(object_error::parse_failed),
                       Obj->getFileName());
           return;
@@ -1827,9 +1842,13 @@ void COFFDumper::printRelocation(const SectionRef &Section,
                                  const RelocationRef &Reloc, uint64_t Bias) {
   uint64_t Offset = Reloc.getOffset() - Bias;
   uint64_t RelocType = Reloc.getType();
-  SmallString<32> RelocName;
+  SmallString<64> RelocName;
   StringRef SymbolName;
   Reloc.getTypeName(RelocName);
+  uint16_t PPCFlags = 0;
+  if (Obj->getMachine() == COFF::IMAGE_FILE_MACHINE_POWERPC ||
+      Obj->getMachine() == COFF::IMAGE_FILE_MACHINE_POWERPCFP)
+    PPCFlags = RelocType & ~COFF::IMAGE_REL_PPC_TYPEMASK;
   symbol_iterator Symbol = Reloc.getSymbol();
   int64_t SymbolIndex = -1;
   if (Symbol != Obj->symbol_end()) {
@@ -1847,7 +1866,19 @@ void COFFDumper::printRelocation(const SectionRef &Section,
     W.printNumber("Type", RelocName, RelocType);
     W.printString("Symbol", SymbolName.empty() ? "-" : SymbolName);
     W.printNumber("SymbolIndex", SymbolIndex);
+    if (PPCFlags)
+      W.printFlags("Flags", PPCFlags, EnumStrings(ImageRelPPCFlags));
   } else {
+    if (PPCFlags) {
+      if (PPCFlags & COFF::IMAGE_REL_PPC_NEG)
+        RelocName += "|NEG";
+      if (PPCFlags & COFF::IMAGE_REL_PPC_BRTAKEN)
+        RelocName += "|BRTAKEN";
+      if (PPCFlags & COFF::IMAGE_REL_PPC_BRNTAKEN)
+        RelocName += "|BRNTAKEN";
+      if (PPCFlags & COFF::IMAGE_REL_PPC_TOCDEFN)
+        RelocName += "|TOCDEFN";
+    }
     raw_ostream &OS = W.startLine();
     OS << W.hex(Offset) << " " << RelocName << " "
        << (SymbolName.empty() ? "-" : SymbolName) << " (" << SymbolIndex << ")"
@@ -1987,9 +2018,71 @@ void COFFDumper::printSymbol(const SymbolRef &Sym) {
   }
 }
 
+void COFFDumper::printAbsoluteRuntimeFunctions(unsigned AddrSize) {
+  static const char *const Fields[] = {"BeginAddress", "EndAddress",
+                                       "ExceptionHandler", "HandlerData",
+                                       "PrologEndAddress"};
+  const size_t EntrySize = AddrSize * std::size(Fields);
+  auto PrintEntries = [&](ArrayRef<uint8_t> Contents,
+                          const coff_section *PData) {
+    for (size_t Offset = 0; Offset + EntrySize <= Contents.size();
+         Offset += EntrySize) {
+      DictScope RF(W, "RuntimeFunction");
+      for (unsigned I = 0; I != std::size(Fields); ++I) {
+        uint64_t Value =
+            AddrSize == 8
+                ? support::endian::read64le(Contents.data() + Offset + I * 8)
+                : support::endian::read32le(Contents.data() + Offset + I * 4);
+        StringRef SymName;
+        if (PData && Obj->isRelocatableObject() &&
+            !resolveSymbolName(PData, Offset + I * AddrSize, SymName)) {
+          W.startLine() << Fields[I] << ": " << SymName;
+          if (Value)
+            W.getOStream() << " +0x" << utohexstr(Value);
+          W.getOStream() << "\n";
+        } else {
+          W.printHex(Fields[I], Value);
+        }
+      }
+    }
+  };
+
+  if (!Obj->isRelocatableObject()) {
+    const data_directory *Dir = Obj->getDataDirectory(COFF::EXCEPTION_TABLE);
+    if (!Dir || !Dir->Size)
+      return;
+    ArrayRef<uint8_t> Contents;
+    if (Error E = Obj->getRvaAndSizeAsBytes(
+            Dir->RelativeVirtualAddress, Dir->Size, Contents,
+            "exception table"))
+      reportError(std::move(E), Obj->getFileName());
+    PrintEntries(Contents, nullptr);
+    return;
+  }
+
+  for (const SectionRef &Section : Obj->sections()) {
+    StringRef Name = unwrapOrError(Obj->getFileName(), Section.getName());
+    if (Name != ".pdata" && !Name.starts_with(".pdata$"))
+      continue;
+    const coff_section *PData = Obj->getCOFFSection(Section);
+    ArrayRef<uint8_t> Contents;
+    if (Error E = Obj->getSectionContents(PData, Contents))
+      reportError(std::move(E), Obj->getFileName());
+    PrintEntries(Contents, PData);
+  }
+}
+
 void COFFDumper::printUnwindInfo() {
   ListScope D(W, "UnwindInformation");
   switch (Obj->getMachine()) {
+  case COFF::IMAGE_FILE_MACHINE_ALPHA:
+  case COFF::IMAGE_FILE_MACHINE_R4000:
+  case COFF::IMAGE_FILE_MACHINE_POWERPC:
+    printAbsoluteRuntimeFunctions(/*AddrSize=*/4);
+    break;
+  case COFF::IMAGE_FILE_MACHINE_ALPHA64:
+    printAbsoluteRuntimeFunctions(/*AddrSize=*/8);
+    break;
   case COFF::IMAGE_FILE_MACHINE_AMD64: {
     Win64EH::Dumper Dumper(W);
     Win64EH::Dumper::SymbolResolver Resolver =
@@ -2101,20 +2194,85 @@ void COFFDumper::printCOFFImports() {
   for (const DelayImportDirectoryEntryRef &I :
        Obj->delay_import_directories()) {
     DictScope Import(W, "DelayImport");
-    StringRef Name;
-    if (Error E = I.getName(Name))
-      reportError(std::move(E), Obj->getFileName());
-    W.printString("Name", Name);
     const delay_import_directory_table_entry *Table;
     if (Error E = I.getDelayImportTable(Table))
       reportError(std::move(E), Obj->getFileName());
+
+    // Version 1 delay-load descriptors (Attributes == 0) store virtual
+    // addresses instead of RVAs; subtract ImageBase before RVA lookup.
+    const bool IsV1VA = (Table->Attributes & 1) == 0;
+    const uint64_t ImageBase = IsV1VA ? Obj->getImageBase() : 0;
+    auto toRVA = [&](uint64_t Val) -> uint32_t {
+      if (IsV1VA && Val >= ImageBase)
+        return static_cast<uint32_t>(Val - ImageBase);
+      return static_cast<uint32_t>(Val);
+    };
+
+    StringRef Name;
+    if (!IsV1VA) {
+      if (Error E = I.getName(Name))
+        reportError(std::move(E), Obj->getFileName());
+    } else {
+      uintptr_t IntPtr = 0;
+      if (Error E = Obj->getRvaPtr(toRVA(Table->Name), IntPtr,
+                                   "delay import directory name"))
+        reportError(std::move(E), Obj->getFileName());
+      Name = StringRef(reinterpret_cast<const char *>(IntPtr));
+    }
+    W.printString("Name", Name);
     W.printHex("Attributes", Table->Attributes);
     W.printHex("ModuleHandle", Table->ModuleHandle);
     W.printHex("ImportAddressTable", Table->DelayImportAddressTable);
     W.printHex("ImportNameTable", Table->DelayImportNameTable);
     W.printHex("BoundDelayImportTable", Table->BoundDelayImportTable);
     W.printHex("UnloadDelayImportTable", Table->UnloadDelayImportTable);
-    printDelayImportedSymbols(I, I.imported_symbols());
+    if (!IsV1VA) {
+      printDelayImportedSymbols(I, I.imported_symbols());
+      continue;
+    }
+
+    uint32_t INTRVA = toRVA(Table->DelayImportNameTable);
+    uint32_t IATRVA = toRVA(Table->DelayImportAddressTable);
+    const unsigned EntrySize = Obj->is64() ? 8 : 4;
+    for (uint32_t Index = 0;; ++Index) {
+      uintptr_t IntPtr = 0;
+      if (Error E = Obj->getRvaPtr(INTRVA + Index * EntrySize, IntPtr,
+                                   "delay import name table"))
+        reportError(std::move(E), Obj->getFileName());
+      uint64_t EntryVal =
+          Obj->is64()
+              ? uint64_t(*reinterpret_cast<const ulittle64_t *>(IntPtr))
+              : uint64_t(*reinterpret_cast<const ulittle32_t *>(IntPtr));
+      if (EntryVal == 0)
+        break;
+
+      DictScope SymScope(W, "Import");
+      StringRef Sym;
+      uint16_t Ordinal = 0;
+      const uint64_t OrdinalFlag =
+          Obj->is64() ? (uint64_t(1) << 63) : (uint64_t(1) << 31);
+      if (EntryVal & OrdinalFlag) {
+        Ordinal = static_cast<uint16_t>(EntryVal & 0xffff);
+      } else {
+        uintptr_t HintPtr = 0;
+        if (Error E = Obj->getRvaPtr(toRVA(EntryVal), HintPtr,
+                                     "delay import symbol name"))
+          reportError(std::move(E), Obj->getFileName());
+        Ordinal = *reinterpret_cast<const ulittle16_t *>(HintPtr);
+        Sym = StringRef(reinterpret_cast<const char *>(HintPtr + 2));
+      }
+      W.printNumber("Symbol", Sym, Ordinal);
+
+      uintptr_t IATPtr = 0;
+      if (Error E = Obj->getRvaPtr(IATRVA + Index * EntrySize, IATPtr,
+                                   "delay import address"))
+        reportError(std::move(E), Obj->getFileName());
+      uint64_t Addr =
+          Obj->is64()
+              ? uint64_t(*reinterpret_cast<const ulittle64_t *>(IATPtr))
+              : uint64_t(*reinterpret_cast<const ulittle32_t *>(IATPtr));
+      W.printHex("Address", Addr);
+    }
   }
 }
 
@@ -2161,7 +2319,7 @@ void COFFDumper::printCOFFDirectives() {
   }
 }
 
-static std::string getBaseRelocTypeName(uint8_t Type) {
+static std::string getBaseRelocTypeName(uint8_t Type, uint16_t Machine) {
   switch (Type) {
   case COFF::IMAGE_REL_BASED_ABSOLUTE:
     return "ABSOLUTE";
@@ -2173,10 +2331,22 @@ static std::string getBaseRelocTypeName(uint8_t Type) {
     return "HIGHLOW";
   case COFF::IMAGE_REL_BASED_HIGHADJ:
     return "HIGHADJ";
+  case COFF::IMAGE_REL_BASED_MIPS_JMPADDR:
+    if (Machine == COFF::IMAGE_FILE_MACHINE_R4000)
+      return "MIPS_JMPADDR";
+    return "unknown (" + llvm::utostr(Type) + ")";
   case COFF::IMAGE_REL_BASED_ARM_MOV32T:
     return "ARM_MOV32(T)";
+  case COFF::IMAGE_REL_BASED_MIPS_JMPADDR16:
+    if (Machine == COFF::IMAGE_FILE_MACHINE_R4000)
+      return "MIPS_JMPADDR16";
+    if (Machine == COFF::IMAGE_FILE_MACHINE_IA64)
+      return "IA64_IMM64";
+    return "unknown (" + llvm::utostr(Type) + ")";
   case COFF::IMAGE_REL_BASED_DIR64:
     return "DIR64";
+  case COFF::IMAGE_REL_BASED_HIGH3ADJ:
+    return "HIGH3ADJ";
   default:
     return "unknown (" + llvm::utostr(Type) + ")";
   }
@@ -2184,6 +2354,7 @@ static std::string getBaseRelocTypeName(uint8_t Type) {
 
 void COFFDumper::printCOFFBaseReloc() {
   ListScope D(W, "BaseReloc");
+  uint16_t Machine = Obj->getMachine();
   for (const BaseRelocRef &I : Obj->base_relocs()) {
     uint8_t Type;
     uint32_t RVA;
@@ -2192,7 +2363,7 @@ void COFFDumper::printCOFFBaseReloc() {
     if (Error E = I.getType(Type))
       reportError(std::move(E), Obj->getFileName());
     DictScope Import(W, "Entry");
-    W.printString("Type", getBaseRelocTypeName(Type));
+    W.printString("Type", getBaseRelocTypeName(Type, Machine));
     W.printHex("Address", RVA);
   }
 }
