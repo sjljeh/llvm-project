@@ -431,8 +431,9 @@ int llvm_ml_main(int Argc, char **Argv, const llvm::ToolContext &) {
 
   if (TheTriple.isOSBinFormatCOFF()) {
     // Emit an absolute @feat.00 symbol. This is a features bitfield read by
-    // link.exe.
-    int64_t Feat00Flags = 0x2;
+    // link.exe. Match ml.exe/ml64.exe: base flag 0x10 and Static storage class
+    // (IMAGE_SYM_CLASS_STATIC), avoiding LNK1289 / duplicate external @feat.00.
+    int64_t Feat00Flags = 0x10;
     if (SafeSEH) {
       // According to the PE-COFF spec, the LSB of this value marks the object
       // for "registered SEH".  This means that all SEH handler entry points
@@ -442,7 +443,6 @@ int llvm_ml_main(int Argc, char **Argv, const llvm::ToolContext &) {
     }
     MCSymbol *Feat00Sym = Ctx.getOrCreateSymbol("@feat.00");
     Feat00Sym->setRedefinable(true);
-    Str->emitSymbolAttribute(Feat00Sym, MCSA_Global);
     Str->emitAssignment(Feat00Sym, MCConstantExpr::create(Feat00Flags, Ctx));
   }
 

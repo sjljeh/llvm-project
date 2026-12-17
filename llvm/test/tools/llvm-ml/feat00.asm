@@ -14,11 +14,11 @@ end
 
 ; CHECK-OBJ:       Symbol {
 ; CHECK-OBJ:         Name: @feat.00
-; CHECK-OBJ-NOSAFESEH:  Value: 2
-; CHECK-OBJ-SAFESEH:    Value: 3
+; CHECK-OBJ-NOSAFESEH:  Value: 16
+; CHECK-OBJ-SAFESEH:    Value: 17
 ; CHECK-OBJ-NEXT:    Section: IMAGE_SYM_ABSOLUTE
 ; CHECK-OBJ-NEXT:    BaseType: Null
 ; CHECK-OBJ-NEXT:    ComplexType: Null
-; CHECK-OBJ-NEXT:    StorageClass: External
+; CHECK-OBJ-NEXT:    StorageClass: Static
 ; CHECK-OBJ-NEXT:    AuxSymbolCount: 0
 ; CHECK-OBJ-NEXT:  }
