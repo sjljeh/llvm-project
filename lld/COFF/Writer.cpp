@@ -594,6 +594,12 @@ bool Writer::isInRange(uint16_t relType, uint64_t s, uint64_t p, int margin,
     int64_t diff = static_cast<int64_t>(s) - static_cast<int64_t>(p & ~0xFULL);
     diff += diff < 0 ? -margin : margin;
     return isInt<25>(diff);
+  } else if (machine == RISCV64) {
+    if (relType != IMAGE_REL_RISCV64_JAL20)
+      return true;
+    int64_t diff = static_cast<int64_t>(s) - static_cast<int64_t>(p);
+    diff += diff < 0 ? -margin : margin;
+    return isInt<21>(diff);
   } else {
     return true;
   }
@@ -627,6 +633,8 @@ Writer::getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
     c = make<RangeExtensionThunkPPC>(target, addend);
   } else if (machine == IMAGE_FILE_MACHINE_IA64) {
     c = make<RangeExtensionThunkIA64>(target, addend);
+  } else if (machine == RISCV64) {
+    c = make<RangeExtensionThunkRISCV64>(target, addend);
   } else {
     switch (getMachineArchType(machine)) {
     case Triple::thumb:
@@ -704,6 +712,8 @@ bool Writer::createThunks(OutputSection *os, int margin) {
           rel.Type != IMAGE_REL_IA64_PCREL21M &&
           rel.Type != IMAGE_REL_IA64_PCREL21F)
         continue;
+      if (machine == RISCV64 && rel.Type != IMAGE_REL_RISCV64_JAL20)
+        continue;
       Symbol *relocTarget = file->getSymbol(rel.SymbolTableIndex);
 
       // The estimate of the source address P should be pretty accurate,
@@ -740,6 +750,13 @@ bool Writer::createThunks(OutputSection *os, int margin) {
       } else if (machine == IMAGE_FILE_MACHINE_IA64) {
         addend = sc->getIA64BranchAddend(rel, originalRelocs);
         s = static_cast<uint32_t>(s + addend);
+      } else if (machine == RISCV64) {
+        addend = sc->getRISCVBranchAddend(rel);
+        s = static_cast<uint64_t>(static_cast<int64_t>(s) + addend);
+        // Never hide an unaligned (odd) JAL20 target behind a range-extension
+        // thunk; let applyRelRISCV64 report the alignment error.
+        if (s & 1)
+          continue;
       }
 
       // A target in the relocation's own chunk needs no margin: thunks are
@@ -777,6 +794,14 @@ bool Writer::createThunks(OutputSection *os, int margin) {
         if (!isInRange(rel.Type, thunkInsertionRVA, p, margin, machine)) {
           uint64_t beforeRVA = sc->getRVA() + thunksSize;
           if (isInRange(rel.Type, beforeRVA, p + 16, margin, machine))
+            placeBefore = true;
+          else
+            continue;
+        }
+      } else if (machine == RISCV64) {
+        if (!isInRange(rel.Type, thunkInsertionRVA, p, margin, machine)) {
+          uint64_t beforeRVA = sc->getRVA() + thunksSize;
+          if (isInRange(rel.Type, beforeRVA, p + 12, margin, machine))
             placeBefore = true;
           else
             continue;
@@ -914,6 +939,8 @@ bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
           rel.Type != IMAGE_REL_IA64_PCREL21M &&
           rel.Type != IMAGE_REL_IA64_PCREL21F)
         continue;
+      if (machine == RISCV64 && rel.Type != IMAGE_REL_RISCV64_JAL20)
+        continue;
       Symbol *relocTarget = sc->file->getSymbol(rel.SymbolTableIndex);
 
       Defined *sym = dyn_cast_or_null<Defined>(relocTarget);
@@ -941,6 +968,13 @@ bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
         s = static_cast<uint32_t>(s + sc->getPPCBranchAddend(rel));
       else if (machine == IMAGE_FILE_MACHINE_IA64)
         s = static_cast<uint32_t>(s + sc->getIA64BranchAddend(rel));
+      else if (machine == RISCV64 &&
+               !isa_and_nonnull<RangeExtensionThunkRISCV64>(sym->getChunk())) {
+        s = static_cast<uint64_t>(static_cast<int64_t>(s) +
+                                  sc->getRISCVBranchAddend(rel));
+        if (s & 1)
+          continue;
+      }
 
       if (!isInRange(rel.Type, s, p, 0, machine))
         return false;
@@ -956,7 +990,8 @@ void Writer::finalizeAddresses() {
       !isAnyAlpha(ctx.config.machine) &&
       ctx.config.machine != IMAGE_FILE_MACHINE_R4000 &&
       ctx.config.machine != IMAGE_FILE_MACHINE_POWERPC &&
-      ctx.config.machine != IMAGE_FILE_MACHINE_IA64)
+      ctx.config.machine != IMAGE_FILE_MACHINE_IA64 &&
+      ctx.config.machine != RISCV64)
     return;
 
   size_t origNumChunks = 0;
@@ -1018,7 +1053,8 @@ void Writer::finalizeAddresses() {
     // so relocation application diagnoses the out-of-range branch cleanly.
     if (!addressesChanged) {
       assert(ctx.config.machine == IMAGE_FILE_MACHINE_R4000 ||
-             ctx.config.machine == IMAGE_FILE_MACHINE_IA64);
+             ctx.config.machine == IMAGE_FILE_MACHINE_IA64 ||
+             ctx.config.machine == RISCV64);
       return;
     }
 
@@ -2017,7 +2053,8 @@ void Writer::createMiscChunks() {
   if (config->buildIDHash != BuildIDHash::None || config->debug ||
       config->repro || config->cetCompat || config->cetCompatStrict ||
       config->cetCompatIpValidationRelaxed ||
-      config->cetCompatDynamicApisInProcOnly || config->hotpatchCompat) {
+      config->cetCompatDynamicApisInProcOnly || config->forwardCFICompat ||
+      config->hotpatchCompat) {
     debugDirectory = make<DebugDirectoryChunk>(ctx, debugRecords);
     debugDirectory->setAlignment(4);
     debugInfoSec->addChunk(debugDirectory);
@@ -2049,6 +2086,9 @@ void Writer::createMiscChunks() {
   if (config->cetCompatDynamicApisInProcOnly)
     ex_characteristics_flags |=
         IMAGE_DLL_CHARACTERISTICS_EX_CET_DYNAMIC_APIS_ALLOW_IN_PROC_ONLY;
+  if (config->forwardCFICompat)
+    ex_characteristics_flags |=
+        IMAGE_DLL_CHARACTERISTICS_EX_FORWARD_CFI_COMPAT;
   if (config->hotpatchCompat)
     ex_characteristics_flags |=
         IMAGE_DLL_CHARACTERISTICS_EX_HOTPATCH_COMPATIBLE;
@@ -3156,6 +3196,9 @@ void Writer::markSymbolsWithRelocations(ObjFile *file,
       continue;
 
     for (const coff_relocation &reloc : sc->getRelocs()) {
+      if (ctx.target->isMetadataRelocation(reloc) ||
+          ctx.target->isAddendRelocation(reloc))
+        continue;
       if (ctx.config.machine == I386 &&
           reloc.Type == COFF::IMAGE_REL_I386_REL32)
         // Ignore relative relocations on x86. On x86_64 they can't be ignored
@@ -3273,6 +3316,9 @@ void Writer::createGuardCFTables() {
         ArrayRef<uint8_t> data = sc->getContents();
         for (size_t i = 0, e = relocs.size(); i != e; ++i) {
           const coff_relocation &rel = relocs[i];
+          if (ctx.target->isMetadataRelocation(rel) ||
+              ctx.target->isAddendRelocation(rel))
+            continue;
           Symbol *sym = file->getSymbol(rel.SymbolTableIndex);
           if (!sym)
             continue;
@@ -3957,7 +4003,7 @@ void Writer::writeSections() {
     // merged into a code section don't.
     if ((sec->header.Characteristics & IMAGE_SCN_CNT_CODE) &&
         (ctx.config.machine == AMD64 || ctx.config.machine == I386 ||
-         isAnyAlpha(ctx.config.machine))) {
+         isAnyAlpha(ctx.config.machine) || ctx.config.machine == RISCV64)) {
       uint32_t prevEnd = 0;
       uint32_t rawSize = sec->getRawSize();
       auto fillCodeGap = [&](uint32_t begin, uint32_t end) {
@@ -3970,6 +4016,22 @@ void Writer::writeSections() {
             write32le(secBuf + off, 0x2ffe0000); // unop
           if (off < end)
             memset(secBuf + off, 0, end - off);
+        } else if (ctx.config.machine == RISCV64) {
+          uint32_t off = begin;
+          if ((off & 1) && off < end)
+            secBuf[off++] = 0;
+          if ((off & 2) && off + 2 <= end) {
+            write16le(secBuf + off, 0x0001); // c.nop
+            off += 2;
+          }
+          for (; off + 4 <= end; off += 4)
+            write32le(secBuf + off, 0x00000013); // nop
+          if (off + 2 <= end) {
+            write16le(secBuf + off, 0x0001); // c.nop
+            off += 2;
+          }
+          if (off < end)
+            secBuf[off] = 0;
         } else {
           memset(secBuf + begin, 0xCC, end - begin);
         }
@@ -4262,6 +4324,7 @@ void Writer::sortExceptionTables() {
     [[fallthrough]];
   case ARMNT:
   case ARM64:
+  case RISCV64:
     sortExceptionTable<EntryArm>(pdata);
     break;
   default:

@@ -217,6 +217,20 @@ void SectionChunk::applyRelocation(uint8_t *off,
       return;
     }
   }
+  if (rel.Type == IMAGE_REL_RISCV64_ADDR32 && getMachine() == RISCV64 &&
+      !isa<DefinedAbsolute>(sym) && !ctx.config.mingw) {
+    bool laa = (ctx.config.largeAddressAware || ctx.config.highEntropyVA) &&
+               ctx.config.relocatable;
+    int64_t addend = SignExtend64<32>(read32le(off));
+    if (laa || !isUInt<32>(s + ctx.config.imageBase +
+                           static_cast<uint64_t>(addend))) {
+      Err(ctx) << "IMAGE_REL_RISCV64_ADDR32 relocation to '" << sym->getName()
+               << "' in " << file
+               << (laa ? " is invalid without /largeaddressaware:no"
+                       : " is out of range");
+      return;
+    }
+  }
 
   // Compute the RVA of the relocation for relative relocations.
   uint64_t p = rva + rel.VirtualAddress;
@@ -474,6 +488,16 @@ static int getRuntimePseudoRelocSize(uint16_t type, Triple::ArchType arch) {
     case IMAGE_REL_IA64_DIR32:
     case IMAGE_REL_IA64_DIR32NB:
     case IMAGE_REL_IA64_GPREL32:
+      return 32;
+    default:
+      return 0;
+    }
+  case Triple::riscv64:
+    switch (type) {
+    case IMAGE_REL_RISCV64_ADDR64:
+      return 64;
+    case IMAGE_REL_RISCV64_ADDR32:
+    case IMAGE_REL_RISCV64_REL32:
       return 32;
     default:
       return 0;
@@ -796,6 +820,15 @@ int64_t SectionChunk::getIA64BranchAddend(
   return inlineDisp + getIA64TrailingAddend(relocs, rel);
 }
 
+int64_t SectionChunk::getRISCVBranchAddend(const coff_relocation &rel) const {
+  assert(getMachine() == RISCV64);
+  assert(rel.Type == IMAGE_REL_RISCV64_JAL20);
+  ArrayRef<uint8_t> contents = getContents();
+  assert(contents.size() >= sizeof(uint32_t) &&
+         rel.VirtualAddress <= contents.size() - sizeof(uint32_t));
+  return readRISCVJalImm(contents.data() + rel.VirtualAddress);
+}
+
 void ImportThunkChunkPPC::getBaserels(std::vector<Baserel> *res) {
   uint32_t va = impSymbol->getRVA() + ctx.config.imageBase;
   res->emplace_back(rva, IMAGE_REL_BASED_HIGHADJ, va & 0xffff);
@@ -942,6 +975,25 @@ void ImportThunkChunkARM64::getFixups(
   out.push_back({IMAGE_REL_ARM64_PAGEOFFSET_12L, 0, getRVA() + 4, targetRVA});
 }
 
+void ImportThunkChunkRISCV64::writeTo(uint8_t *buf) const {
+  int64_t delta =
+      static_cast<int64_t>(impSymbol->getRVA()) - static_cast<int64_t>(rva);
+  if (!isInt<32>(delta + 0x800LL)) {
+    error("RISC-V import thunk out of range");
+    return;
+  }
+  write32le(buf + 0, 0x00000e17u); // auipc t3, 0
+  write32le(buf + 4, 0x000e3e03u); // ld    t3, 0(t3)
+  write32le(buf + 8, 0x000e0067u); // jr    t3
+  applyRISCVPCRel32I(buf, delta);
+}
+
+void ImportThunkChunkRISCV64::getFixups(
+    const COFFLinkerContext &, std::vector<pdb::FixupRecord> &out) const {
+  uint32_t targetRVA = static_cast<uint32_t>(impSymbol->getRVA());
+  out.push_back({IMAGE_REL_RISCV64_PCREL32_I, 0, getRVA(), targetRVA});
+}
+
 // A Thumb2, PIC, non-interworking range extension thunk (Thumb -> Thumb).
 const uint8_t armThunk[] = {
     0x40, 0xf2, 0x00, 0x0c, // P:  movw ip,:lower16:S - (P + (L1-P) + 4)
@@ -1076,6 +1128,30 @@ void RangeExtensionThunkIA64::writeTo(uint8_t *buf) const {
   packIA64Bundle(buf, 0x05, IA64NopM, s1, s2);
 }
 
+void RangeExtensionThunkRISCV64::writeTo(uint8_t *buf) const {
+  int64_t targetVA = static_cast<int64_t>(target->getRVA()) + addend;
+  if (targetVA & 1) {
+    error("RISC-V JAL20 relocation is not 2-byte aligned");
+    return;
+  }
+  int64_t delta = targetVA - static_cast<int64_t>(rva);
+  if (!isInt<32>(delta + 0x800LL)) {
+    error("RISC-V range-extension thunk out of range");
+    return;
+  }
+  write32le(buf + 0, 0x00000397u); // auipc t2, 0
+  write32le(buf + 4, 0x00038393u); // addi  t2, t2, 0
+  write32le(buf + 8, 0x00038067u); // jr    t2
+  applyRISCVPCRel32I(buf, delta);
+}
+
+void RangeExtensionThunkRISCV64::getFixups(
+    const COFFLinkerContext &, std::vector<pdb::FixupRecord> &out) const {
+  uint32_t targetRVA = static_cast<uint32_t>(target->getRVA());
+  out.push_back(
+      {IMAGE_REL_RISCV64_PCREL32_I, pdb::FixupRecord::Code, getRVA(), targetRVA});
+}
+
 // A position independent ARM64 adrp+add thunk, with a maximum range of
 // +/- 4 GB, which is enough for any PE-COFF.
 const uint8_t arm64Thunk[] = {
@@ -1160,6 +1236,8 @@ uint16_t getAddr32NBRelocType(MachineTypes machine) {
     return IMAGE_REL_PPC_ADDR32NB;
   case IMAGE_FILE_MACHINE_IA64:
     return IMAGE_REL_IA64_DIR32NB;
+  case RISCV64:
+    return IMAGE_REL_RISCV64_ADDR32NB;
   default:
     llvm_unreachable("unsupported image machine");
   }
