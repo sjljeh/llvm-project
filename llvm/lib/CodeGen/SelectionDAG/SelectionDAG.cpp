@@ -1640,14 +1640,15 @@ SDValue SelectionDAG::getZeroExtendInReg(SDValue Op, const SDLoc &DL, EVT VT) {
 }
 
 SDValue SelectionDAG::getPtrExtOrTrunc(SDValue Op, const SDLoc &DL, EVT VT) {
-  // Only unsigned pointer semantics are supported right now. In the future this
-  // might delegate to TLI to check pointer signedness.
+  if (TLI->shouldSignExtendPointers())
+    return getSExtOrTrunc(Op, DL, VT);
   return getZExtOrTrunc(Op, DL, VT);
 }
 
 SDValue SelectionDAG::getPtrExtendInReg(SDValue Op, const SDLoc &DL, EVT VT) {
-  // Only unsigned pointer semantics are supported right now. In the future this
-  // might delegate to TLI to check pointer signedness.
+  if (TLI->shouldSignExtendPointers())
+    return getNode(ISD::SIGN_EXTEND_INREG, DL, Op.getValueType(), Op,
+                   getValueType(VT));
   return getZeroExtendInReg(Op, DL, VT);
 }
 

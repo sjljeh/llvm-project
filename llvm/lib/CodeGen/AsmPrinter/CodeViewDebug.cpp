@@ -113,7 +113,7 @@ findPrologEndAndEpilogBegin(const MachineFunction &MF) {
   }
   if (LastFrameSetup && HasNonMetaBeforeFrameSetup) {
     for (MachineBasicBlock::const_iterator
-             It = std::next(LastFrameSetup->getIterator()),
+             It = std::next(MachineBasicBlock::const_iterator(LastFrameSetup)),
              End = EntryMBB.end();
          It != End; ++It) {
       if (!It->isMetaInstruction()) {
@@ -211,7 +211,7 @@ private:
 };
 } // namespace
 
-static CPUType mapArchToCVCPUType(Triple::ArchType Type) {
+static CPUType mapArchToCVCPUType(Triple::ArchType Type, StringRef TargetCPU) {
   switch (Type) {
   case Triple::ArchType::x86:
     return CPUType::Pentium3;
@@ -223,8 +223,31 @@ static CPUType mapArchToCVCPUType(Triple::ArchType Type) {
     return CPUType::ARMNT;
   case Triple::ArchType::aarch64:
     return CPUType::ARM64;
+  case Triple::ArchType::ia64:
+    if (TargetCPU.equals_insensitive("itanium") ||
+        TargetCPU.equals_insensitive("itanium1") ||
+        TargetCPU.equals_insensitive("merced"))
+      return CPUType::Ia64;
+    return CPUType::Ia64_2;
+  case Triple::ArchType::alpha:
+  case Triple::ArchType::alpha32:
+    return CPUType::Alpha;
   case Triple::ArchType::mipsel:
     return CPUType::MIPS;
+  case Triple::ArchType::ppc:
+  case Triple::ArchType::ppcle:
+    if (TargetCPU.equals_insensitive("603") ||
+        TargetCPU.equals_insensitive("603e") ||
+        TargetCPU.equals_insensitive("603ev"))
+      return CPUType::PPC603;
+    if (TargetCPU.equals_insensitive("604") ||
+        TargetCPU.equals_insensitive("604e") ||
+        TargetCPU.equals_insensitive("750") ||
+        TargetCPU.equals_insensitive("g3"))
+      return CPUType::PPC604;
+    if (TargetCPU.equals_insensitive("620"))
+      return CPUType::PPC620;
+    return CPUType::PPC601;
   case Triple::ArchType::UnknownArch:
     return CPUType::Unknown;
   default:
@@ -729,7 +752,16 @@ void CodeViewDebug::beginModule(Module *M) {
   }
 
   CompilerInfoAsm = Asm;
-  TheCPU = mapArchToCVCPUType(M->getTargetTriple().getArch());
+  StringRef TargetCPU = Asm->TM.getTargetCPU();
+  if (TargetCPU.empty()) {
+    for (const Function &F : *M) {
+      if (!F.isDeclaration() && F.hasFnAttribute("target-cpu")) {
+        TargetCPU = F.getFnAttribute("target-cpu").getValueAsString();
+        break;
+      }
+    }
+  }
+  TheCPU = mapArchToCVCPUType(M->getTargetTriple().getArch(), TargetCPU);
 
   // Get the current source language.
   const MDNode *Node;
@@ -1355,7 +1387,7 @@ void CodeViewDebug::emitDebugInfoForFunction(const Function *GV,
                                              FunctionInfo &FI) {
   // For each function there is a separate subsection which holds the PC to
   // file:line table.
-  const MCSymbol *Fn = Asm->getSymbol(GV);
+  const MCSymbol *Fn = Asm->getFunctionSymbolForDebug(GV);
   assert(Fn);
 
   // Switch to the to a comdat section, if appropriate.
@@ -1750,28 +1782,33 @@ void CodeViewDebug::beginFunctionImpl(const MachineFunction *MF) {
   CurFn->EncodedParamFramePtrReg = EncodedFramePtrReg::None; // None.
   CurFn->EncodedLocalFramePtrReg = EncodedFramePtrReg::None; // None.
   if (CurFn->FrameSize > 0) {
-    if (!TSI.getFrameLowering()->hasFP(*MF)) {
-      CurFn->EncodedLocalFramePtrReg = EncodedFramePtrReg::StackPtr;
-      CurFn->EncodedParamFramePtrReg = EncodedFramePtrReg::StackPtr;
-    } else {
+    if (TSI.getFrameLowering()->hasFP(*MF))
       CurFn->HasFramePointer = true;
-      EncodedFramePtrReg EncFP = EncodedFramePtrReg::FramePtr;
-      if (TheCPU == CPUType::ARMNT) {
-        EncodedFramePtrReg TargetFP = encodeFramePtrReg(
-            RegisterId(TRI->getCodeViewRegNum(TRI->getFrameRegister(*MF))),
-            TheCPU);
-        if (TargetFP != EncodedFramePtrReg::None)
-          EncFP = TargetFP;
-      }
-      // If there is an FP, parameters are always relative to it.
-      CurFn->EncodedParamFramePtrReg = EncFP;
-      if (CurFn->HasStackRealignment) {
-        // If the stack needs realignment, locals are relative to SP or VFRAME.
+    // Windows IA-64 debuggers do not decode S_FRAMEPROC base-pointer fields;
+    // leave them unset so stack locals emit explicit S_DEFRANGE_REGISTER_REL.
+    if (TheCPU != CPUType::Ia64 && TheCPU != CPUType::Ia64_2) {
+      if (!CurFn->HasFramePointer) {
         CurFn->EncodedLocalFramePtrReg = EncodedFramePtrReg::StackPtr;
+        CurFn->EncodedParamFramePtrReg = EncodedFramePtrReg::StackPtr;
       } else {
-        // Otherwise, locals are relative to the frame pointer, and we probably
-        // have VLAs or other stack adjustments.
-        CurFn->EncodedLocalFramePtrReg = EncFP;
+        EncodedFramePtrReg EncFP = EncodedFramePtrReg::FramePtr;
+        if (TheCPU == CPUType::ARMNT) {
+          EncodedFramePtrReg TargetFP = encodeFramePtrReg(
+              RegisterId(TRI->getCodeViewRegNum(TRI->getFrameRegister(*MF))),
+              TheCPU);
+          if (TargetFP != EncodedFramePtrReg::None)
+            EncFP = TargetFP;
+        }
+        // If there is an FP, parameters are always relative to it.
+        CurFn->EncodedParamFramePtrReg = EncFP;
+        if (CurFn->HasStackRealignment) {
+          // If the stack needs realignment, locals are relative to SP or VFRAME.
+          CurFn->EncodedLocalFramePtrReg = EncodedFramePtrReg::StackPtr;
+        } else {
+          // Otherwise, locals are relative to the frame pointer, and we probably
+          // have VLAs or other stack adjustments.
+          CurFn->EncodedLocalFramePtrReg = EncFP;
+        }
       }
     }
   }
@@ -1943,7 +1980,7 @@ TypeIndex CodeViewDebug::lowerType(const DIType *Ty, const DIType *ClassTy) {
   case dwarf::DW_TAG_restrict_type:
   case dwarf::DW_TAG_const_type:
   case dwarf::DW_TAG_volatile_type:
-  // TODO: add support for DW_TAG_atomic_type here
+  case dwarf::DW_TAG_atomic_type:
     return lowerTypeModifier(cast<DIDerivedType>(Ty));
   case dwarf::DW_TAG_subroutine_type:
     if (ClassTy) {
@@ -2260,7 +2297,18 @@ TypeIndex CodeViewDebug::lowerTypeMemberPointer(const DIDerivedType *Ty,
 
 /// Given a DWARF calling convention, get the CodeView equivalent. If we don't
 /// have a translation, use the NearC convention.
-static CallingConvention dwarfCCToCodeView(unsigned DwarfCC) {
+static CallingConvention dwarfCCToCodeView(unsigned DwarfCC, CPUType CPU) {
+  switch (CPU) {
+  case CPUType::PPC601:
+  case CPUType::PPC603:
+  case CPUType::PPC604:
+  case CPUType::PPC620:
+  case CPUType::PPCFP:
+  case CPUType::PPCBE:
+    return CallingConvention::PpcCall;
+  default:
+    break;
+  }
   switch (DwarfCC) {
   case dwarf::DW_CC_normal:             return CallingConvention::NearC;
   case dwarf::DW_CC_BORLAND_msfastcall: return CallingConvention::NearFast;
@@ -2278,7 +2326,7 @@ TypeIndex CodeViewDebug::lowerTypeModifier(const DIDerivedType *Ty) {
   bool IsModifier = true;
   const DIType *BaseTy = Ty;
   while (IsModifier && BaseTy) {
-    // FIXME: Need to add DWARF tags for __unaligned and _Atomic
+    // FIXME: Need to add a DWARF tag for __unaligned.
     switch (BaseTy->getTag()) {
     case dwarf::DW_TAG_const_type:
       Mods |= ModifierOptions::Const;
@@ -2292,6 +2340,10 @@ TypeIndex CodeViewDebug::lowerTypeModifier(const DIDerivedType *Ty) {
       // Only pointer types be marked with __restrict. There is no known flag
       // for __restrict in LF_MODIFIER records.
       PO |= PointerOptions::Restrict;
+      break;
+    case dwarf::DW_TAG_atomic_type:
+      // CodeView LF_MODIFIER has no atomic qualifier bit; unwrap to preserve
+      // the underlying type and any surrounding qualifiers.
       break;
     default:
       IsModifier = false;
@@ -2350,7 +2402,7 @@ TypeIndex CodeViewDebug::lowerTypeFunction(const DISubroutineType *Ty) {
   ArgListRecord ArgListRec(TypeRecordKind::ArgList, ArgTypeIndices);
   TypeIndex ArgListIndex = TypeTable.writeLeafType(ArgListRec);
 
-  CallingConvention CC = dwarfCCToCodeView(Ty->getCC());
+  CallingConvention CC = dwarfCCToCodeView(Ty->getCC(), TheCPU);
 
   FunctionOptions FO = getFunctionOptions(Ty);
   ProcedureRecord Procedure(ReturnTypeIndex, CC, FO, ArgTypeIndices.size(),
@@ -2399,7 +2451,7 @@ TypeIndex CodeViewDebug::lowerTypeMemberFunction(const DISubroutineType *Ty,
   ArgListRecord ArgListRec(TypeRecordKind::ArgList, ArgTypeIndices);
   TypeIndex ArgListIndex = TypeTable.writeLeafType(ArgListRec);
 
-  CallingConvention CC = dwarfCCToCodeView(Ty->getCC());
+  CallingConvention CC = dwarfCCToCodeView(Ty->getCC(), TheCPU);
 
   MemberFunctionRecord MFR(ReturnTypeIndex, ClassType, ThisTypeIndex, CC, FO,
                            ArgTypeIndices.size(), ArgListIndex, ThisAdjustment);
@@ -2629,10 +2681,11 @@ void CodeViewDebug::collectMemberInfo(ClassInfo &Info,
   uint64_t Offset = DDTy->getOffsetInBits();
   const DIType *Ty = DDTy->getBaseType();
   bool FullyResolved = false;
-  while (!FullyResolved) {
+  while (!FullyResolved && Ty) {
     switch (Ty->getTag()) {
     case dwarf::DW_TAG_const_type:
     case dwarf::DW_TAG_volatile_type:
+    case dwarf::DW_TAG_atomic_type:
       // FIXME: we should apply the qualifier types to the indirect fields
       // rather than dropping them.
       Ty = cast<DIDerivedType>(Ty)->getBaseType();
@@ -2643,7 +2696,7 @@ void CodeViewDebug::collectMemberInfo(ClassInfo &Info,
     }
   }
 
-  const DICompositeType *DCTy = dyn_cast<DICompositeType>(Ty);
+  const DICompositeType *DCTy = dyn_cast_or_null<DICompositeType>(Ty);
   if (!DCTy)
     return;
 

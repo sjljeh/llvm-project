@@ -321,9 +321,13 @@ static Expected<COFF::MachineTypes> getCOFFFileMachine(MemoryBufferRef MB) {
     return Obj.takeError();
 
   uint16_t Machine = (*Obj)->getMachine();
-  if (Machine != COFF::IMAGE_FILE_MACHINE_I386 &&
+  if (Machine != COFF::IMAGE_FILE_MACHINE_ALPHA &&
+      Machine != COFF::IMAGE_FILE_MACHINE_ALPHA64 &&
+      Machine != COFF::IMAGE_FILE_MACHINE_I386 &&
       Machine != COFF::IMAGE_FILE_MACHINE_AMD64 &&
+      Machine != COFF::IMAGE_FILE_MACHINE_IA64 &&
       Machine != COFF::IMAGE_FILE_MACHINE_R4000 &&
+      Machine != COFF::IMAGE_FILE_MACHINE_POWERPC &&
       Machine != COFF::IMAGE_FILE_MACHINE_ARMNT && !COFF::isAnyArm64(Machine)) {
     return createStringError(inconvertibleErrorCode(),
                              "unknown machine: " + std::to_string(Machine));
@@ -339,10 +343,16 @@ static Expected<COFF::MachineTypes> getBitcodeFileMachine(MemoryBufferRef MB) {
 
   Triple T(*TripleStr);
   switch (T.getArch()) {
+  case Triple::alpha32:
+    return COFF::IMAGE_FILE_MACHINE_ALPHA;
+  case Triple::alpha:
+    return COFF::IMAGE_FILE_MACHINE_ALPHA64;
   case Triple::x86:
     return COFF::IMAGE_FILE_MACHINE_I386;
   case Triple::x86_64:
     return COFF::IMAGE_FILE_MACHINE_AMD64;
+  case Triple::ia64:
+    return COFF::IMAGE_FILE_MACHINE_IA64;
   case Triple::arm:
   case Triple::thumb:
     return COFF::IMAGE_FILE_MACHINE_ARMNT;
@@ -351,6 +361,8 @@ static Expected<COFF::MachineTypes> getBitcodeFileMachine(MemoryBufferRef MB) {
                                 : COFF::IMAGE_FILE_MACHINE_ARM64;
   case Triple::mipsel:
     return COFF::IMAGE_FILE_MACHINE_R4000;
+  case Triple::ppcle:
+    return COFF::IMAGE_FILE_MACHINE_POWERPC;
   default:
     return createStringError(inconvertibleErrorCode(),
                              "unknown arch in target triple: " + *TripleStr);
