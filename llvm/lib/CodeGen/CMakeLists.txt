@@ -94,6 +94,7 @@ add_llvm_component_library(LLVMCodeGen
   GlobalMergeFunctions.cpp
   HardwareLoops.cpp
   IfConversion.cpp
+  IfConversionHyperblock.cpp
   ImplicitNullChecks.cpp
   IndirectBrExpandPass.cpp
   InitUndef.cpp
@@ -164,7 +165,10 @@ add_llvm_component_library(LLVMCodeGen
   MachinePassManager.cpp
   MachinePipeliner.cpp
   MachinePostDominators.cpp
+  MachinePredicateAnalysis.cpp
+  MachinePredicateRenamer.cpp
   MachineRegionInfo.cpp
+  MachineRegionScheduler.cpp
   MachineRegisterInfo.cpp
   MachineScheduler.cpp
   MachineSink.cpp
