@@ -637,6 +637,12 @@ Error objdump::getCOFFRelocationValueString(const COFFObjectFile *Obj,
                                             const RelocationRef &Rel,
                                             SmallVectorImpl<char> &Result) {
   symbol_iterator SymI = Rel.getSymbol();
+  if (SymI == Obj->symbol_end()) {
+    const coff_relocation *CR = Obj->getCOFFRelocation(Rel);
+    raw_svector_ostream OS(Result);
+    OS << format_hex(static_cast<uint32_t>(CR->SymbolTableIndex), 0);
+    return Error::success();
+  }
   Expected<StringRef> SymNameOrErr = SymI->getName();
   if (!SymNameOrErr)
     return SymNameOrErr.takeError();

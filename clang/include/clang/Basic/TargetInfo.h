@@ -384,7 +384,13 @@ public:
     //    int* __va_reg;
     //    int __va_ndx;
     //} va_list;
-    XtensaABIBuiltinVaList
+    XtensaABIBuiltinVaList,
+
+    // typedef struct __va_list_tag {
+    //    char *__base;
+    //    int __offset;
+    // } va_list;
+    AlphaABIBuiltinVaList
   };
 
 protected:
@@ -1700,7 +1706,11 @@ public:
     return getTriple().isOSWindows() &&
            (getTriple().isX86() ||
             getTriple().getArch() == llvm::Triple::aarch64 ||
-            getTriple().isThumb());
+            getTriple().isThumb() || getTriple().isIA64() ||
+            (getTriple().isWindowsMSVCEnvironment() &&
+             (getTriple().getArch() == llvm::Triple::ppcle ||
+              getTriple().isAlpha() ||
+              getTriple().getArch() == llvm::Triple::mipsel)));
   }
 
   /// Return true if {|} are normal characters in the asm string.

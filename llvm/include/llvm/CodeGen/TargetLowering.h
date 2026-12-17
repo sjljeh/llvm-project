@@ -432,6 +432,11 @@ public:
     return MVT::getIntegerVT(DL.getPointerSizeInBits(AS));
   }
 
+  /// Return true if pointers whose in-memory size is narrower than their
+  /// register size should be sign-extended rather than zero-extended when
+  /// promoted to registers.
+  virtual bool shouldSignExtendPointers() const { return false; }
+
   /// Return the type for frame index, which is determined by
   /// the alloca address space specified through the data layout.
   MVT getFrameIndexTy(const DataLayout &DL) const {
@@ -6018,8 +6023,8 @@ public:
 
   /// Expands an unaligned load to 2 half-size loads for an integer, and
   /// possibly more for vectors.
-  std::pair<SDValue, SDValue> expandUnalignedLoad(LoadSDNode *LD,
-                                                  SelectionDAG &DAG) const;
+  virtual std::pair<SDValue, SDValue>
+  expandUnalignedLoad(LoadSDNode *LD, SelectionDAG &DAG) const;
 
   /// Expands an unaligned store to 2 half-size stores for integer values, and
   /// possibly more for vectors.
