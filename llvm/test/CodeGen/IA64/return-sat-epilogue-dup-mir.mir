@@ -1,0 +1,326 @@
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -start-before=ia64-rse-frame-finalizer -verify-machineinstrs %s -o - \
+# RUN:   | FileCheck %s
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -start-before=ia64-rse-frame-finalizer -verify-machineinstrs %s -o %t.s
+# RUN: llvm-ias -N so -F COFF32_PLUS -X explicit -o %t.obj %t.s
+# RUN: llvm-readobj --unwind %t.obj | FileCheck %s --check-prefix=UNWIND
+
+# UNWIND: UnwindInformation [
+# UNWIND:   R1: prologue(rlen=
+# UNWIND:   P7: pfs_when(t=
+# UNWIND:   P7: rp_when(t=
+# UNWIND:   R1: body(rlen=
+
+--- |
+  declare void @ext_callee()
+  define i64 @defer_sp_restore_into_ret_bundle() { ret i64 0 }
+  define i64 @dup_uncond_epilogue_multi_cycle_early_i0() { ret i64 0 }
+  define i64 @no_dup_epilogue_past_cond_branch() { ret i64 0 }
+  define i64 @fold_const_leaf_ret_dead_r8() { ret i64 0 }
+  define i64 @no_fold_const_leaf_ret_live_r8() { ret i64 0 }
+  define i64 @hoist_suffix_slot_cap_preserves_mbb() { ret i64 0 }
+  define i64 @dup_single_pred_jump_target_merge() { ret i64 0 }
+...
+---
+# 1. Return-cycle saturation: defer `frame-destroy adds r12 = 32, r12` into the
+#    final return cycle so `adds r8; mov.ret b0 ;; mov pr ;;` fuses into `.mi;i`
+#    and the return bundle is a full 3-op `.mib` (`adds r12; mov.i ar.pfs; br.ret`).
+name:            defer_sp_restore_into_ret_bundle
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1
+    liveins: $p1, $r1, $b0, $r12, $ar64
+
+    frame-setup PSEUDO_PFS_SAVE implicit $ar64
+    frame-setup PSEUDO_RP_SAVE implicit $b0
+    frame-setup PSEUDO_PR_SAVE implicit killed $p1
+    $r12 = frame-setup ADDS -32, $r12, $p0
+    PSEUDO_GP_SAVE implicit $r1
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit-def dead $r1
+    PSEUDO_GP_RESTORE implicit-def $r1
+
+  bb.1:
+    liveins: $r1, $r12
+
+    $r8 = ADDS 68, $r0, $p0
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    frame-destroy PSEUDO_PR_RESTORE implicit-def $p1
+    frame-destroy PSEUDO_RP_RESTORE implicit-def $b0
+    frame-destroy PSEUDO_PFS_RESTORE implicit-def $ar64
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+...
+# CHECK-LABEL: .proc .defer_sp_restore_into_ret_bundle
+# CHECK:       mov.ret.sptk{{[[:space:]]+}}b0 = r{{[0-9]+}}
+# CHECK:       mov pr = r{{[0-9]+}},
+# CHECK:       { .mib
+# CHECK-NEXT:    adds r12 = 32, r12
+# CHECK-NEXT:    mov.i ar.pfs = r{{[0-9]+}}
+# CHECK-NEXT:    br.ret.sptk.many b0 ;;
+# CHECK-NEXT:  }
+---
+# 2. Multi-cycle unconditional-jump epilogue duplication + early `mov.ret b0`
+#    scheduling: bb.1 (2-cycle tail ending in sole-terminator `br.cond bb.3`)
+#    absorbs the 4-op epilogue bb.3, floating `mov.ret b0` into Cycle 0 and
+#    packing `adds r12; mov.i ar.pfs; br.ret` into the final cycle.
+name:            dup_uncond_epilogue_multi_cycle_early_i0
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $r32, $r33, $r1, $b0, $r12, $ar64
+
+    frame-setup PSEUDO_PFS_SAVE implicit $ar64
+    frame-setup PSEUDO_RP_SAVE implicit $b0
+    $r12 = frame-setup ADDS -32, $r12, $p0
+    PSEUDO_GP_SAVE implicit $r1
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit-def dead $r1
+    PSEUDO_GP_RESTORE implicit-def $r1
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p6
+
+  bb.1:
+    successors: %bb.3
+    liveins: $r33, $r1, $r12
+
+    $r14 = ADD $r33, $r33, $p0
+    $r15 = ADDS 7, killed $r14, $p0
+    $r8 = ADD killed $r15, $r33, $p0
+    BR_UNCOND_SPTK_FEW %bb.3
+
+  bb.2:
+    successors: %bb.3
+    liveins: $r32, $r8, $r1, $r12
+
+    ST8 $r8, $r32, $p0
+    $r8 = ADDS 1, killed $r8, $p0
+    BR_UNCOND_SPTK_FEW %bb.3
+
+  bb.3:
+    successors:
+    liveins: $r8, $r1, $r12
+
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    frame-destroy PSEUDO_RP_RESTORE implicit-def $b0
+    frame-destroy PSEUDO_PFS_RESTORE implicit-def $ar64
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+...
+# CHECK-LABEL: .proc .dup_uncond_epilogue_multi_cycle_early_i0
+# CHECK:       add r14 = r33, r33
+# CHECK:       mov.ret.sptk{{[[:space:]]+}}b0 = r{{[0-9]+}}
+# CHECK:       adds r12 = 32, r12
+# CHECK:       mov.i ar.pfs = r{{[0-9]+}}
+# CHECK:       br.ret.sptk.many b0 ;;
+---
+# 3. Conditional-terminator safety: bb.1 ends in `(p6) br.cond bb.2; br.cond bb.3`
+#    (2 terminators). `tailDuplicateTinyEpilogues` MUST NOT inline `adds r12`
+#    from bb.3 into bb.1 ahead of `(p6) br.cond bb.2`!
+name:            no_dup_epilogue_past_cond_branch
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1
+    liveins: $r32, $r1, $b0, $r12, $ar64
+
+    frame-setup PSEUDO_PFS_SAVE implicit $ar64
+    frame-setup PSEUDO_RP_SAVE implicit $b0
+    $r12 = frame-setup ADDS -32, $r12, $p0
+    PSEUDO_GP_SAVE implicit $r1
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit-def dead $r1, implicit-def $r8
+    PSEUDO_GP_RESTORE implicit-def $r1
+
+  bb.1:
+    successors: %bb.2, %bb.3
+    liveins: $r32, $r8, $r1, $r12
+
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p6
+    BR_UNCOND_SPTK_FEW %bb.3
+
+  bb.2:
+    successors: %bb.3
+    liveins: $r32, $r8, $r1, $r12
+
+    ST8 $r8, $r32, $p0
+    $r8 = ADDS 1, killed $r8, $p0
+    BR_UNCOND_SPTK_FEW %bb.3
+
+  bb.3:
+    successors:
+    liveins: $r8, $r1, $r12
+
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    frame-destroy PSEUDO_RP_RESTORE implicit-def $b0
+    frame-destroy PSEUDO_PFS_RESTORE implicit-def $ar64
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+...
+# CHECK-LABEL: .proc .no_dup_epilogue_past_cond_branch
+# CHECK:       cmp.eq.unc p6, p0 = 0, r32
+# CHECK-NOT:   adds r12 = 32, r12
+# CHECK:       (p6) br.cond.dpnt.few
+# CHECK:       br.cond.sptk.few
+---
+# 4. 2-op zero-frame constant-return folding (`adds r8 = 87, r0; br.ret b0`):
+#    When `$r8` is dead on bb.1 (the fallthrough path), fold `(p6) br.cond bb.2`
+#    into unpredicated `adds r8 = 87, r0` + `(p6) br.ret.dpnt.many b0` in one
+#    cycle and delete bb.2.
+name:            fold_const_leaf_ret_dead_r8
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.2, %bb.1
+    liveins: $r32, $r33, $b0, $ar64
+
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p6
+
+  bb.1:
+    liveins: $r32, $r33, $b0, $ar64
+
+    $r8 = ADD killed $r32, killed $r33, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+
+  bb.2:
+    liveins: $b0, $ar64
+
+    $r8 = ADDS 87, $r0, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+...
+# CHECK-LABEL: .proc .fold_const_leaf_ret_dead_r8
+# CHECK:       adds r8 = 87, r0
+# CHECK:       (p6) br.ret.dpnt.many b0 ;;
+---
+# 5. Negative safety for 2-op zero-frame constant-return folding:
+#    When `$r8` is live-in to bb.1 (the alternate exit), `(p6) br.cond bb.2`
+#    MUST NOT insert unpredicated `adds r8 = 87, r0` into bb.0!
+name:            no_fold_const_leaf_ret_live_r8
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.2, %bb.1
+    liveins: $r32, $r8, $b0, $ar64
+
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p6
+
+  bb.1:
+    liveins: $r32, $r8, $b0, $ar64
+
+    $r8 = ADD killed $r8, killed $r32, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+
+  bb.2:
+    liveins: $b0, $ar64
+
+    $r8 = ADDS 87, $r0, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+...
+# CHECK-LABEL: .proc .no_fold_const_leaf_ret_live_r8
+# CHECK:       cmp.eq.unc p6, p0 = 0, r32
+# CHECK-NOT:   adds r8 = 87, r0
+# CHECK:       (p6) br.cond.dpnt.few
+---
+# 6. Per-suffix-cycle 6-op cap during cross-branch hoisting (`hasSuffixSlotRoom`):
+#    bb.0 has a load (`r14`) feeding `cmp` + 2 branches (`(p7) br.cond bb.1;
+#    br.cond bb.2`) in Cycle 1. bb.1 has 4 independent `adds` ops that all read
+#    `r14` (so all 4 must land in Cycle 1). `hasSuffixSlotRoom` hoists at most
+#    3 of them (filling Cycle 1 to 6 ops) so both branches stay co-issued in
+#    `.mbb` instead of stranding `br.cond bb.2` in a standalone 1-op stop group.
+name:            hoist_suffix_slot_cap_preserves_mbb
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1(0x70000000), %bb.2(0x10000000)
+    liveins: $r32, $r33, $b0, $ar64
+
+    $r14 = LD8 $r32, $p0
+    $p0, $p7 = CMP_EQ_UNC_IMM 0, $r14, $p0
+    BR_COND_DPTK_FEW %bb.1, killed $p7
+    BR_UNCOND_SPTK_FEW %bb.2
+
+  bb.1:
+    liveins: $r14, $r33, $b0, $ar64
+
+    $r15 = ADDS 8, $r14, $p0
+    $r16 = ADDS 16, $r14, $p0
+    $r17 = ADDS 24, $r14, $p0
+    $r18 = ADDS 32, killed $r14, $p0
+    ST8 $r15, $r33, $p0
+    ST8 $r16, $r33, $p0
+    ST8 $r17, $r33, $p0
+    ST8 $r18, $r33, $p0
+    $r8 = ADDS 1, $r0, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+
+  bb.2:
+    successors:
+    liveins: $r33, $b0, $ar64
+
+    $r8 = LD8 $r33, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+...
+# CHECK-LABEL: .proc .hoist_suffix_slot_cap_preserves_mbb
+# CHECK:       { .mbb
+# CHECK:         (p7) br.cond.dptk.few
+# CHECK-NEXT:    br.cond.sptk.few
+# CHECK-NEXT:  }
+---
+# 7. Single-predecessor unconditional-jump target merge:
+#    bb.1 jumps unconditionally to single-predecessor bb.3 (ending in uncond
+#    `br.cond bb.2`), so bb.3 merges directly into bb.1 and disappears.
+name:            dup_single_pred_jump_target_merge
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $r32, $r33, $b0, $ar64
+
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p6
+
+  bb.1:
+    successors: %bb.3
+    liveins: $r32, $r33, $b0, $ar64
+
+    $r14 = ADDS 1, $r32, $p0
+    BR_UNCOND_SPTK_FEW %bb.3
+
+  bb.2:
+    successors:
+    liveins: $r33, $b0, $ar64
+
+    $r8 = ADDS 0, killed $r33, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+
+  bb.3:
+    successors: %bb.2
+    liveins: $r14, $r33, $b0, $ar64
+
+    $r33 = ADD killed $r33, killed $r14, $p0
+    BR_UNCOND_SPTK_FEW %bb.2
+...
+# CHECK-LABEL: .proc .dup_single_pred_jump_target_merge
+# CHECK:       adds r14 = 1, r32
+# CHECK:       add r33 = r33, r14
+# CHECK:       mov{{[[:space:]]+}}r8 = r33
+# CHECK:       br.ret.sptk.many b0 ;;

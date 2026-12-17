@@ -1,0 +1,35 @@
+//===----------------------------------------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// This file is used as the registry of passes that are part of the IA-64
+// (Intel Itanium) backend.
+//
+//===----------------------------------------------------------------------===//
+
+// NOTE: NO INCLUDE GUARD DESIRED!
+
+#ifndef MODULE_PASS
+#define MODULE_PASS(NAME, CREATE_PASS)
+#endif
+MODULE_PASS("ia64-asm-printer-begin", IA64AsmPrinterBeginPass())
+MODULE_PASS("ia64-asm-printer-end", IA64AsmPrinterEndPass())
+#undef MODULE_PASS
+
+#ifndef MACHINE_FUNCTION_PASS
+#define MACHINE_FUNCTION_PASS(NAME, CREATE_PASS)
+#endif
+MACHINE_FUNCTION_PASS("ia64-asm-printer", IA64AsmPrinterPass())
+MACHINE_FUNCTION_PASS("ia64-expand-pseudo", IA64ExpandPseudoPass())
+MACHINE_FUNCTION_PASS("ia64-isel", IA64DAGToDAGISelPass(*this))
+MACHINE_FUNCTION_PASS("ia64-opt-ext", IA64OptExtPass())
+MACHINE_FUNCTION_PASS("ia64-post-inc-fold", IA64PostIncFoldPass())
+MACHINE_FUNCTION_PASS("ia64-prepare-ifcvt", IA64PrepareIfCvtPass())
+MACHINE_FUNCTION_PASS("ia64-rse-frame-finalizer", IA64RSEFrameFinalizerPass())
+MACHINE_FUNCTION_PASS("ia64-vliw-bundler-scheduler",
+                      IA64VLIWBundlerSchedulerPass())
+#undef MACHINE_FUNCTION_PASS
