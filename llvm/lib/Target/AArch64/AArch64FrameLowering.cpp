@@ -225,6 +225,7 @@
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/CFIInstBuilder.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
@@ -662,7 +663,16 @@ MachineBasicBlock::iterator AArch64FrameLowering::eliminateCallFramePseudoInstr(
   bool IsDestroy = Opc == TII->getCallFrameDestroyOpcode();
   uint64_t CalleePopAmount = IsDestroy ? I->getOperand(1).getImm() : 0;
 
-  if (!hasReservedCallFrame(MF)) {
+  bool ReserveCallFrame = hasReservedCallFrame(MF);
+  if (!ReserveCallFrame && isInWinEHFunclet(MF, MBB)) {
+    // Win64 EH funclets never execute dynamic allocas and always pre-allocate
+    // MaxCallFrameSize in their prologue (via getWinEHFuncletFrameSize).
+    // Emitting post-prologue sub/add sp inside a Win64 EH funclet violates
+    // the Win64 unwind ABI because the funclet has no set_fp record.
+    ReserveCallFrame = true;
+  }
+
+  if (!ReserveCallFrame) {
     int64_t Amount = I->getOperand(0).getImm();
     Amount = alignTo(Amount, getStackAlign());
     if (!IsDestroy)
