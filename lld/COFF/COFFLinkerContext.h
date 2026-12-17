@@ -154,6 +154,11 @@ public:
   std::unique_ptr<TargetInfo> target;
 
   DynamicRelocsChunk *dynamicRelocs = nullptr;
+
+  // MIPS global pointer RVA (defined at StartOf(.sdata/.sbss) + 0x8000, or by
+  // an explicit _gp symbol). Used by IMAGE_REL_MIPS_GPREL / LITERAL and PE's
+  // GLOBAL_PTR directory.
+  std::optional<uint32_t> mipsGlobalPointerRVA;
 };
 
 } // namespace lld::coff

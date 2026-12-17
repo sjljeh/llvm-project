@@ -701,43 +701,118 @@ static void applyRelARM64(COFFLinkerContext &ctx, const SectionChunk &sec, uint8
   }
 }
 
-static void applyMipsBranch(uint8_t *off, int64_t v) {
+static void applyMipsImm16(uint8_t *off, uint16_t v) { write16le(off, v); }
+
+static void applyMipsJmpAddr(uint8_t *off, uint64_t v, uint64_t pcPlus4,
+                             const Twine &file) {
   if (v & 3)
-    error("misaligned jmp offset");
-  add32(off, (v >> 2) & 0x03FFFFFC);
+    error("misaligned jmp offset in " + file);
+  if ((pcPlus4 & 0xf0000000ULL) != (v & 0xf0000000ULL))
+    error("MIPS JMPADDR relocation crosses 256 MB segment boundary in " + file);
+  uint32_t inst = read32le(off);
+  write32le(off, (inst & 0xfc000000) | ((v >> 2) & 0x03ffffff));
 }
 
-static void applyRelMIPS(COFFLinkerContext &ctx, const SectionChunk &sec, uint8_t *off, uint16_t type, OutputSection *os,
-                                uint64_t s, uint64_t p,
-                                uint64_t imageBase) {
-  switch (type) {
-  case IMAGE_REL_MIPS_REFWORD:
-    add32(off, s + imageBase);
-    break;
-  case IMAGE_REL_MIPS_JMPADDR:
-    applyMipsBranch(off, s + imageBase);
-    break;
-  case IMAGE_REL_MIPS_REFHI:
-    add16(off, (s + imageBase) >> 16);
-    break;
-  case IMAGE_REL_MIPS_REFLO:
-    add16(off, s + imageBase);
-    break;
+static void applyRelMIPS(COFFLinkerContext &ctx, const TargetInfo &target,
+                         const SectionChunk &sec, uint8_t *off,
+                         const coff_relocation &rel, OutputSection *os,
+                         uint64_t s, uint64_t p, uint64_t imageBase) {
+  uint64_t va = s + imageBase;
+  switch (rel.Type) {
+  case IMAGE_REL_MIPS_ABSOLUTE:
   case IMAGE_REL_MIPS_PAIR:
-    // Nothing to do
+    break;
+  case IMAGE_REL_MIPS_REFHALF:
+    add16(off, (va >> 16) & 0xffff);
+    break;
+  case IMAGE_REL_MIPS_REFWORD:
+    add32(off, va);
     break;
   case IMAGE_REL_MIPS_REFWORDNB:
     add32(off, s);
     break;
+  case IMAGE_REL_MIPS_JMPADDR: {
+    uint64_t targetRVA =
+        static_cast<uint32_t>(s + (read32le(off) & 0x03ffffff) * 4);
+    applyMipsJmpAddr(off, targetRVA + imageBase, p + imageBase + 4,
+                     toString(sec.file));
+    break;
+  }
+  case IMAGE_REL_MIPS_REFHI: {
+    uint64_t v = va + (uint64_t(SignExtend64<16>(read16le(off))) << 16) +
+                 target.getPairAddend(sec, rel);
+    applyMipsImm16(off, ((v + 0x8000) >> 16) & 0xffff);
+    break;
+  }
+  case IMAGE_REL_MIPS_REFLO:
+    applyMipsImm16(off, (va + SignExtend64<16>(read16le(off))) & 0xffff);
+    break;
+  case IMAGE_REL_MIPS_GPREL:
+  case IMAGE_REL_MIPS_LITERAL: {
+    if (!ctx.mipsGlobalPointerRVA) {
+      error("MIPS GP-relative relocation without global pointer in " +
+            toString(sec.file));
+      break;
+    }
+    int64_t delta = int64_t(s) - int64_t(*ctx.mipsGlobalPointerRVA) +
+                    SignExtend64<16>(read16le(off));
+    if (!isInt<16>(delta)) {
+      error("MIPS GP-relative relocation out of range in " +
+            toString(sec.file));
+      break;
+    }
+    applyMipsImm16(off, uint64_t(delta) & 0xffff);
+    break;
+  }
   case IMAGE_REL_MIPS_SECTION:
     applySecIdx(off, os, ctx.outputSections.size());
     break;
   case IMAGE_REL_MIPS_SECREL:
     applySecRel(&sec, off, os, s);
     break;
+  case IMAGE_REL_MIPS_SECRELLO:
+    if (checkSecRel(&sec, os))
+      applyMipsImm16(
+          off, (s - os->getRVA() + SignExtend64<16>(read16le(off))) & 0xffff);
+    break;
+  case IMAGE_REL_MIPS_SECRELHI:
+    if (checkSecRel(&sec, os)) {
+      uint64_t v = s - os->getRVA() +
+                   (uint64_t(SignExtend64<16>(read16le(off))) << 16) +
+                   target.getPairAddend(sec, rel);
+      applyMipsImm16(off, ((v + 0x8000) >> 16) & 0xffff);
+    }
+    break;
   default:
-    error("unsupported relocation type 0x" + Twine::utohexstr(type) + " in " +
-          toString(sec.file));
+    error("unsupported relocation type 0x" + Twine::utohexstr(rel.Type) +
+          " in " + toString(sec.file));
+  }
+}
+
+static std::optional<BaserelInfo>
+getBaserelMIPS(COFFLinkerContext &ctx, const TargetInfo &target,
+               const SectionChunk &sec, const coff_relocation &rel,
+               uint64_t targetRVA, std::optional<uint16_t> relocationValue) {
+  switch (rel.Type) {
+  case IMAGE_REL_MIPS_REFHALF:
+    return BaserelInfo{rel.VirtualAddress, IMAGE_REL_BASED_HIGH};
+  case IMAGE_REL_MIPS_REFWORD:
+    return BaserelInfo{rel.VirtualAddress, IMAGE_REL_BASED_HIGHLOW};
+  case IMAGE_REL_MIPS_REFHI: {
+    if (!relocationValue)
+      return std::nullopt;
+    uint64_t v = targetRVA + ctx.config.imageBase +
+                 (uint64_t(SignExtend64<16>(*relocationValue)) << 16) +
+                 target.getPairAddend(sec, rel);
+    return BaserelInfo{rel.VirtualAddress, IMAGE_REL_BASED_HIGHADJ,
+                       static_cast<uint16_t>(v & 0xffff)};
+  }
+  case IMAGE_REL_MIPS_REFLO:
+    return BaserelInfo{rel.VirtualAddress, IMAGE_REL_BASED_LOW};
+  case IMAGE_REL_MIPS_JMPADDR:
+    return BaserelInfo{rel.VirtualAddress, IMAGE_REL_BASED_MIPS_JMPADDR};
+  default:
+    return std::nullopt;
   }
 }
 
@@ -848,16 +923,40 @@ class MIPSTargetInfo final : public TargetInfo {
 public:
   using TargetInfo::TargetInfo;
 
+  bool isMetadataRelocation(const coff_relocation &rel) const override {
+    return rel.Type == IMAGE_REL_MIPS_PAIR;
+  }
+
+  bool isAddendRelocation(const coff_relocation &rel) const override {
+    return rel.Type == IMAGE_REL_MIPS_PAIR;
+  }
+
+  int64_t getPairAddend(const SectionChunk &sec,
+                        const coff_relocation &rel) const override {
+    assert(rel.Type == IMAGE_REL_MIPS_REFHI ||
+           rel.Type == IMAGE_REL_MIPS_SECRELHI);
+    ArrayRef<coff_relocation> relocs = sec.getRelocs();
+    const coff_relocation *next = &rel + 1;
+    if (&rel < relocs.data() || next >= relocs.end() ||
+        next->Type != IMAGE_REL_MIPS_PAIR) {
+      error("MIPS HI16 relocation without matching PAIR relocation in " +
+            toString(sec.file));
+      return 0;
+    }
+    return SignExtend64<16>(next->SymbolTableIndex & 0xffff);
+  }
+
   void applyRelocation(const SectionChunk &sec, uint8_t *off,
                        const coff_relocation &rel, OutputSection *os,
                        uint64_t s, uint64_t p) const override {
-    applyRelMIPS(ctx, sec, off, rel.Type, os, s, p, ctx.config.imageBase);
+    applyRelMIPS(ctx, *this, sec, off, rel, os, s, p, ctx.config.imageBase);
   }
 
-  std::optional<BaserelInfo> getBaserel(const SectionChunk &,
-                                        const coff_relocation &, uint64_t,
-                                        std::optional<uint16_t>) const override {
-    return std::nullopt;
+  std::optional<BaserelInfo>
+  getBaserel(const SectionChunk &sec, const coff_relocation &rel,
+             uint64_t targetRVA,
+             std::optional<uint16_t> relocationValue) const override {
+    return getBaserelMIPS(ctx, *this, sec, rel, targetRVA, relocationValue);
   }
 };
 
