@@ -93,6 +93,11 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
   /// 16-byte HandlerType, and shared parent FuncInfo for catch funclets).
   void emitPPCCXXFrameHandlerTable(const MachineFunction *MF);
 
+  /// Emit Windows Alpha32 / Alpha64 _CxxFrameHandler tables (#pragma pack(4)
+  /// with absolute VAs: 32/44-byte FuncInfo, 8/12-byte UnwindMapEntry,
+  /// 16/20-byte TryBlockMapEntry without CatchHigh, and 16/24-byte HandlerType).
+  void emitAlphaCXXFrameHandlerTable(const MachineFunction *MF);
+
   /// Emit compact x64 C++ EH data for __CxxFrameHandler4.
   void emitCXXFrameHandler4Table(const MachineFunction *MF);
 
