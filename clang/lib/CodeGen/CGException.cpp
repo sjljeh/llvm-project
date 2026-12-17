@@ -2383,19 +2383,44 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
                        HasCapturedVLASize);
   Finder.Visit(OutlinedStmt);
   bool HasBailoutSlot = SEHFinallyBailoutParentAlloca.isValid();
+  CGBuilderTy Builder(CGM, AllocaInsertPt);
+
+  llvm::Value *PPCEntryFP = nullptr;
+  const llvm::Triple &Triple = CGM.getTarget().getTriple();
+  if (IsFilter && Triple.isOSWindows() && Triple.isPPC32()) {
+    llvm::Metadata *RegName = llvm::MDNode::get(
+        getLLVMContext(), llvm::MDString::get(getLLVMContext(), "r2"));
+    llvm::Value *RegNameValue =
+        llvm::MetadataAsValue::get(getLLVMContext(), RegName);
+    // Windows NT PowerPC enters the filter directly at its code address with
+    // the parent's establisher frame pointer in r2 (not a TOC). Save it and
+    // materialize this image's TOC into r2 before evaluating the filter body.
+    llvm::Function *ReadRegister =
+        CGM.getIntrinsic(llvm::Intrinsic::read_register, Int32Ty);
+    llvm::Value *EntryFPInt =
+        Builder.CreateCall(ReadRegister, {RegNameValue}, "seh.entryfp");
+    PPCEntryFP = Builder.CreateIntToPtr(EntryFPInt, Int8PtrTy);
+
+    llvm::Value *TOC = Builder.CreatePtrToInt(
+        CGM.CreateRuntimeVariable(Int8Ty, ".toc"), Int32Ty);
+    llvm::Function *WriteRegister =
+        CGM.getIntrinsic(llvm::Intrinsic::write_register, Int32Ty);
+    Builder.CreateCall(WriteRegister, {RegNameValue, TOC});
+  }
 
   // We can exit early on x86_64 when there are no captures. We just have to
   // save the exception code in filters so that __exception_code() works.
   if (!Finder.foundCaptures() && !HasBailoutSlot &&
-      CGM.getTarget().getTriple().getArch() != llvm::Triple::x86) {
+      Triple.getArch() != llvm::Triple::x86) {
     if (IsFilter)
       EmitSEHExceptionCodeSave(ParentCGF, nullptr, nullptr);
     return;
   }
 
   llvm::Value *EntryFP = nullptr;
-  CGBuilderTy Builder(CGM, AllocaInsertPt);
-  if (IsFilter) {
+  if (PPCEntryFP) {
+    EntryFP = PPCEntryFP;
+  } else if (IsFilter) {
     EntryFP = emitSEHFilterEntryFP(Builder);
   } else {
     // For all SEH finally functions, the immediate parent FP is the second
@@ -2925,14 +2950,15 @@ void CodeGenFunction::EnterSEHTryStmt(const SEHTryStmt &S) {
 
   // If the filter is known to evaluate to 1, then we can use the clause
   // "catch i8* null". We can't do this on x86 because the filter has to save
-  // the exception code, nor on Windows NT MIPS because __C_specific_handler
-  // calls HandlerAddress unconditionally without checking for literal 1.
+  // the exception code, nor on Windows NT MIPS/PowerPC because
+  // __C_specific_handler calls HandlerAddress unconditionally without checking
+  // for literal 1.
   llvm::Constant *C =
     ConstantEmitter(*this).tryEmitAbstract(Except->getFilterExpr(),
                                            getContext().IntTy);
   const llvm::Triple &Triple = CGM.getTarget().getTriple();
-  if (Triple.getArch() != llvm::Triple::x86 && !Triple.isMIPS() && C &&
-      C->isOneValue()) {
+  if (Triple.getArch() != llvm::Triple::x86 && !Triple.isMIPS() &&
+      !Triple.isPPC32() && C && C->isOneValue()) {
     CatchScope->setCatchAllHandler(0, createBasicBlock("__except"));
   } else {
     // In general, we have to emit an outlined filter function. Use the function

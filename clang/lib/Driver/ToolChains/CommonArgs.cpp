@@ -762,6 +762,24 @@ static std::string getLanaiTargetCPU(const ArgList &Args) {
   return "";
 }
 
+static std::string getClangCLPPCTargetCPU(const Driver &D, const ArgList &Args,
+                                          const Arg *A) {
+  A->claim();
+  StringRef Value = A->getValue();
+  std::string CPU = llvm::StringSwitch<std::string>(Value.lower())
+                        .Case("601", "601")
+                        .Case("603", "603")
+                        .Case("603e", "603e")
+                        .Case("604", "604")
+                        .Case("604e", "604e")
+                        .Case("620", "620")
+                        .Case("750", "750")
+                        .Default("");
+  if (CPU.empty())
+    D.Diag(diag::err_drv_invalid_value) << A->getAsString(Args) << Value;
+  return CPU;
+}
+
 /// Get the (LLVM) name of the WebAssembly cpu we are targeting.
 static StringRef getWebAssemblyTargetCPU(const ArgList &Args) {
   // If we have -mcpu=, use that.
@@ -852,11 +870,23 @@ std::string tools::getCPUName(const Driver &D, const ArgList &Args,
   case llvm::Triple::ppc:
   case llvm::Triple::ppcle:
   case llvm::Triple::ppc64:
-  case llvm::Triple::ppc64le:
-    if (Arg *A = Args.getLastArg(options::OPT_mcpu_EQ))
-      return std::string(
-          llvm::PPC::getNormalizedPPCTargetCPU(T, A->getValue()));
+  case llvm::Triple::ppc64le: {
+    const Arg *CPUArg =
+        D.IsCLMode()
+            ? Args.getLastArg(options::OPT_mcpu_EQ, options::OPT__SLASH_QP)
+            : Args.getLastArg(options::OPT_mcpu_EQ);
+    if (CPUArg) {
+      if (CPUArg->getOption().matches(options::OPT__SLASH_QP)) {
+        if (std::string CPU = getClangCLPPCTargetCPU(D, Args, CPUArg);
+            !CPU.empty())
+          return CPU;
+      } else {
+        return std::string(
+            llvm::PPC::getNormalizedPPCTargetCPU(T, CPUArg->getValue()));
+      }
+    }
     return std::string(llvm::PPC::getNormalizedPPCTargetCPU(T));
+  }
 
   case llvm::Triple::csky:
     if (const Arg *A = Args.getLastArg(options::OPT_mcpu_EQ))
