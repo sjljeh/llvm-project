@@ -2693,7 +2693,7 @@ static void ARM64EmitUnwindInfoForSegment(MCStreamer &streamer,
   //    prolog nor epilog.
   if (info->Segments.size() == 1 && PackedEpilogOffset >= 0 &&
       uint32_t(PackedEpilogOffset) < PrologCodeBytes &&
-      !info->HandlesExceptions && SegLength <= 0x7ff && TryPacked) {
+      !info->ExceptionHandler && SegLength <= 0x7ff && TryPacked) {
     // Matching prolog/epilog and no exception handlers; check if the
     // prolog matches the patterns that can be described by the packed
     // format.
@@ -2724,7 +2724,7 @@ static void ARM64EmitUnwindInfoForSegment(MCStreamer &streamer,
     row1 |= (EpilogCount & 0x1F) << 22;
     row1 |= (CodeWords & 0x1F) << 27;
   }
-  if (info->HandlesExceptions) // X
+  if (info->ExceptionHandler) // X
     row1 |= 1 << 20;
   if (PackedEpilogOffset >= 0) // E
     row1 |= 1 << 21;
@@ -2783,7 +2783,7 @@ static void ARM64EmitUnwindInfoForSegment(MCStreamer &streamer,
   for (int i = 0; i < BytesMod; i++)
     streamer.emitInt8(0xE3);
 
-  if (info->HandlesExceptions)
+  if (info->ExceptionHandler)
     streamer.emitValue(
         MCSymbolRefExpr::create(info->ExceptionHandler,
                                 MCSymbolRefExpr::VK_COFF_IMGREL32, context),
@@ -2879,7 +2879,7 @@ static void ARM64EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
   ARM64FindSegmentsInFunction(streamer, info, RawFuncLength);
 
   info->PrologCodeBytes = ARM64CountOfUnwindCodes(info->Instructions);
-  if (info->HandlesExceptions && HandlerData && info->Segments.size() > 1) {
+  if (info->ExceptionHandler && HandlerData && info->Segments.size() > 1) {
     ARM64EmitUnwindInfoForSegment(streamer, info, info->Segments[0], TryPacked);
     info->NextSegmentToEmit = 1;
     MCSymbol *HDStart = streamer.getContext().createTempSymbol();
@@ -3771,7 +3771,7 @@ static void ARMEmitSplitSegment(MCStreamer &streamer, WinEH::FrameInfo *info,
     SegRow1Flags |= (SegEpilogCount & 0x1F) << 23;
     SegRow1Flags |= (SegCodeWords & 0x0F) << 28;
   }
-  if (info->HandlesExceptions)
+  if (info->ExceptionHandler)
     SegRow1Flags |= 1 << 20;
   if (info->Fragment || !Seg.HasProlog) // F (Fragment)
     SegRow1Flags |= 1 << 22;
@@ -3838,7 +3838,7 @@ static void ARMEmitSplitSegment(MCStreamer &streamer, WinEH::FrameInfo *info,
   for (int i = 0; i < SegPad; ++i)
     streamer.emitInt8(0xFB);
 
-  if (info->HandlesExceptions)
+  if (info->ExceptionHandler)
     streamer.emitValue(
         MCSymbolRefExpr::create(info->ExceptionHandler,
                                 MCSymbolRefExpr::VK_COFF_IMGREL32, context),
@@ -4117,7 +4117,7 @@ static void ARMEmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
       info->Segments.push_back(std::move(LastSeg));
     }
 
-    if (info->HandlesExceptions && HandlerData && info->Segments.size() > 1) {
+    if (info->ExceptionHandler && HandlerData && info->Segments.size() > 1) {
       ARMEmitSplitSegment(streamer, info, 0, Label);
       info->NextSegmentToEmit = 1;
       MCSymbol *HDStart = context.createTempSymbol();
@@ -4135,7 +4135,7 @@ static void ARMEmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
   uint32_t PrologCodeBytes = ARMCountOfUnwindCodes(info->Instructions);
   uint32_t TotalCodeBytes = PrologCodeBytes;
 
-  if (!info->HandlesExceptions && RawFuncLength && FuncLength <= 0x7ff &&
+  if (!info->ExceptionHandler && RawFuncLength && FuncLength <= 0x7ff &&
       TryPacked) {
     // No exception handlers; check if the prolog and epilog matches the
     // patterns that can be described by the packed format. If we don't
@@ -4206,7 +4206,7 @@ static void ARMEmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
     row1 |= (EpilogCount & 0x1F) << 23;
     row1 |= (CodeWords & 0x0F) << 28;
   }
-  if (info->HandlesExceptions) // X
+  if (info->ExceptionHandler) // X
     row1 |= 1 << 20;
   if (PackedEpilogOffset >= 0) // E
     row1 |= 1 << 21;
@@ -4284,7 +4284,7 @@ static void ARMEmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
   for (int i = 0; i < BytesMod; i++)
     streamer.emitInt8(0xFB);
 
-  if (info->HandlesExceptions)
+  if (info->ExceptionHandler)
     streamer.emitValue(
         MCSymbolRefExpr::create(info->ExceptionHandler,
                                 MCSymbolRefExpr::VK_COFF_IMGREL32, context),
