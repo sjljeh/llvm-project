@@ -256,6 +256,8 @@ perTargetRuntimeDirForMachineType(MachineTypes mt) {
             "thumbv7-pc-windows-msvc"};
   case AMD64:
     return {"x86_64-pc-windows-msvc"};
+  case IA64:
+    return {"ia64-pc-windows-msvc"};
   case I386:
     return {"i686-pc-windows-msvc", "i386-pc-windows-msvc"};
   default:
@@ -928,7 +930,8 @@ void LinkerDriver::setMachine(MachineTypes machine) {
 
   ctx.config.machine = machine;
   ctx.target = createTargetInfo(ctx, machine);
-  if (isAnyAlpha(machine) && !ctx.config.alignSet)
+  if ((isAnyAlpha(machine) || machine == IMAGE_FILE_MACHINE_IA64) &&
+      !ctx.config.alignSet)
     ctx.config.align = 8192;
 
   if (!isArm64EC(machine)) {
@@ -3435,7 +3438,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     symtab.addSynthetic(symtab.mangle("__ImageBase"), nullptr);
     if (symtab.machine == IMAGE_FILE_MACHINE_POWERPC)
       symtab.addSynthetic(".toc", nullptr);
-    if (symtab.machine == IMAGE_FILE_MACHINE_R4000)
+    if (symtab.machine == IMAGE_FILE_MACHINE_R4000 ||
+        symtab.machine == IMAGE_FILE_MACHINE_IA64)
       symtab.addSynthetic("_gp", nullptr);
     if (symtab.machine == I386) {
       symtab.addAbsolute("___safe_se_handler_table", 0);
@@ -3882,7 +3886,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         Warn(ctx, 4108) << "/section:" << kv.first << ",ALIGN=" << secAlign
                         << " specified without /driver; image may not run "
                            "[LNK4108]";
-      const uint32_t pageSize = isAnyAlpha(config->machine) ? 8192 : 4096;
+      const uint32_t pageSize =
+          (isAnyAlpha(config->machine) || config->machine == IA64) ? 8192
+                                                                   : 4096;
       if (secAlign > pageSize)
         Warn(ctx, 4226) << "/section:" << kv.first << ",ALIGN=" << secAlign
                         << " exceeds " << pageSize << " [LNK4226]";
