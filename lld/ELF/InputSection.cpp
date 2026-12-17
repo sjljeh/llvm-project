@@ -461,7 +461,8 @@ InputSectionBase *InputSection::getRelocatedSection() const {
 template <class ELFT, class RelTy>
 void InputSection::copyRelocations(Ctx &ctx, uint8_t *buf) {
   bool linkerRelax =
-      ctx.arg.relax && is_contained({EM_RISCV, EM_LOONGARCH}, ctx.arg.emachine);
+      ctx.arg.relax &&
+      is_contained({EM_RISCV, EM_LOONGARCH, EM_IA_64}, ctx.arg.emachine);
   if (!ctx.arg.relocatable && (linkerRelax || ctx.arg.branchToBranch)) {
     // On LoongArch and RISC-V, relaxation might change relocations: copy
     // from internal ones that are updated by relaxation.
@@ -796,8 +797,11 @@ static int64_t getTlsTpOffset(Ctx &ctx, const Symbol &s) {
     return 0;
   switch (ctx.arg.emachine) {
     // Variant 1.
+  case EM_ALPHA:
+  case EM_ALPHA_STD:
   case EM_ARM:
   case EM_AARCH64:
+  case EM_IA_64:
     return s.getVA(ctx, 0) + ctx.arg.wordsize * 2 +
            ((tls->p_vaddr - ctx.arg.wordsize * 2) & (tls->p_align - 1));
   case EM_MIPS:
@@ -968,6 +972,11 @@ uint64_t InputSectionBase::getRelocTargetVA(Ctx &ctx, const Relocation &r,
         dest = p;
       else if (ctx.arg.emachine == EM_RISCV)
         dest = getRISCVUndefinedRelativeWeakVA(r.type, p) + a;
+      else if (ctx.arg.emachine == EM_IA_64 &&
+               (r.type == R_IA_64_PCREL21B || r.type == R_IA_64_PCREL21BI ||
+                r.type == R_IA_64_PCREL21M || r.type == R_IA_64_PCREL21F ||
+                r.type == R_IA_64_PCREL22 || r.type == R_IA_64_PCREL60B))
+        dest = p & ~3ULL;
       else
         dest = r.sym->getVA(ctx, a);
     } else {
@@ -1054,6 +1063,57 @@ uint64_t InputSectionBase::getRelocTargetVA(Ctx &ctx, const Relocation &r,
     return ctx.in.got->getTlsIndexOff() + a;
   case R_TLSLD_PC:
     return ctx.in.got->getTlsIndexVA() + a - p;
+  case RE_IA64_GP:
+    return getIA64Gp(ctx) + a;
+  case RE_IA64_GPREL:
+    return r.sym->getVA(ctx, a) - getIA64Gp(ctx);
+  case RE_IA64_LTOFF:
+    return ctx.in.ia64Got->getEntryVA(IA64GotSection::Val, r.sym, a) -
+           getIA64Gp(ctx);
+  case RE_IA64_LTOFF_FPTR:
+    return ctx.in.ia64Got->getEntryVA(IA64GotSection::Fptr, r.sym, a) -
+           getIA64Gp(ctx);
+  case RE_IA64_LTOFF_TPREL:
+    return ctx.in.ia64Got->getEntryVA(IA64GotSection::TpRel, r.sym, a) -
+           getIA64Gp(ctx);
+  case RE_IA64_LTOFF_DTPMOD:
+    return ctx.in.ia64Got->getEntryVA(
+               IA64GotSection::DtpMod,
+               r.sym->isPreemptible ? r.sym : nullptr, 0) -
+           getIA64Gp(ctx);
+  case RE_IA64_LTOFF_DTPREL:
+    return ctx.in.ia64Got->getEntryVA(IA64GotSection::DtpRel, r.sym, a) -
+           getIA64Gp(ctx);
+  case RE_IA64_PLTOFF:
+    return ctx.in.ia64PltOff->getEntryVA(*r.sym, a) - getIA64Gp(ctx);
+  case RE_IA64_FPTR:
+    if (r.sym->isUndefined() && !r.sym->isPreemptible)
+      return 0;
+    return ctx.in.ia64Opd->getEntryVA(*r.sym, a);
+  case RE_IA64_SEGREL: {
+    if (r.sym->isUndefined() && !r.sym->isPreemptible)
+      return a;
+    uint64_t segBase = 0;
+    if (OutputSection *os = r.sym->getOutputSection();
+        os && os->ptLoad && os->ptLoad->firstSec) {
+      segBase = os->ptLoad->firstSec->addr;
+    } else {
+      for (const std::unique_ptr<PhdrEntry> &ph : ctx.phdrs)
+        if (ph->p_type == PT_LOAD && ph->firstSec) {
+          segBase = ph->firstSec->addr;
+          break;
+        }
+    }
+    return r.sym->getVA(ctx, a) - segBase;
+  }
+  case RE_IA64_SECREL: {
+    uint64_t secBase = 0;
+    if (OutputSection *os = r.sym->getOutputSection())
+      secBase = os->addr;
+    return r.sym->getVA(ctx, a) - secBase;
+  }
+  case RE_IA64_LDXMOV:
+    return 0;
   default:
     llvm_unreachable("invalid expression");
   }
@@ -1127,7 +1187,8 @@ void InputSection::relocateNonAlloc(Ctx &ctx, uint8_t *buf) {
       return;
     }
 
-    if (tombstone && (expr == R_ABS || expr == R_DTPREL)) {
+    if (tombstone &&
+        (expr == R_ABS || expr == R_DTPREL || expr == RE_IA64_SECREL)) {
       // Resolve relocations in .debug_* referencing (discarded symbols or ICF
       // folded section symbols) to a tombstone value. Resolving to addend is
       // unsatisfactory because the result address range may collide with a
@@ -1182,6 +1243,13 @@ void InputSection::relocateNonAlloc(Ctx &ctx, uint8_t *buf) {
         expr == RE_RISCV_ADD || expr == RE_ARM_SBREL) {
       target.relocateNoSym(bufLoc, type,
                            SignExtend64<bits>(sym.getVA(ctx, addend)));
+      continue;
+    }
+
+    if (expr == RE_IA64_SECREL) {
+      OutputSection *os = sym.getOutputSection();
+      uint64_t val = sym.getVA(ctx, addend) - (os ? os->addr : 0);
+      target.relocateNoSym(bufLoc, type, SignExtend64<bits>(val));
       continue;
     }
 
