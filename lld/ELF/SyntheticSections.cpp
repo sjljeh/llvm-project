@@ -1425,6 +1425,11 @@ DynamicSection<ELFT>::computeContents() {
     }
   }
 
+  // DT_ALPHA_PLTRO advertises the secure read-only PLT layout required by
+  // OpenBSD ld.so and supported by Linux glibc.
+  if (ctx.arg.emachine == EM_ALPHA || ctx.arg.emachine == EM_ALPHA_STD)
+    addInt(DT_ALPHA_PLTRO, 1);
+
   // DT_PPC_GOT indicates to glibc Secure PLT is used. If DT_PPC_GOT is absent,
   // glibc assumes the old-style BSS PLT layout which we don't support.
   if (ctx.arg.emachine == EM_PPC)
@@ -4713,6 +4718,8 @@ template <class ELFT> void elf::createSyntheticSections(Ctx &ctx) {
     else
       ctx.in.got->hasGotOffRel = true;
   }
+  if (ctx.sym.alphaGp)
+    ctx.in.got->hasGotOffRel = true;
 
   // We always need to add rel[a].plt to output if it has entries.
   // Even for static linking it can contain R_[*]_IRELATIVE relocations.

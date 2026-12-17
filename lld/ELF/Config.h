@@ -707,6 +707,9 @@ struct Ctx : CommonLinkerContext {
     Defined *mipsGpDisp;
     Defined *mipsLocalGp;
 
+    // _gp symbol for Alpha.
+    Defined *alphaGp;
+
     // __global_pointer$ for RISC-V.
     Defined *riscvGlobalPointer;
 
