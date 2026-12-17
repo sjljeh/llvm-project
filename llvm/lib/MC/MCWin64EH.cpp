@@ -119,8 +119,8 @@ public:
 
 // NOTE: All relocations generated here are 4-byte image-relative.
 
-static uint8_t CountOfUnwindCodes(std::vector<WinEH::Instruction> &Insns) {
-  uint8_t Count = 0;
+static size_t CountOfUnwindCodes(std::vector<WinEH::Instruction> &Insns) {
+  size_t Count = 0;
   for (const auto &I : Insns) {
     switch (static_cast<Win64EH::UnwindOpcodes>(I.Operation)) {
     default:
@@ -1204,7 +1204,7 @@ static void EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info) {
   streamer.emitLabel(Label);
   info->Symbol = Label;
 
-  uint8_t numCodes = CountOfUnwindCodes(info->Instructions);
+  size_t numCodes = CountOfUnwindCodes(info->Instructions);
   bool LastEpilogIsAtEnd = false;
   bool AddPaddingEpilogCode = false;
   uint8_t EpilogSize = 0;
@@ -1260,7 +1260,7 @@ static void EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info) {
     }
 
     // Too many epilogs to handle.
-    if ((size_t)numCodes + numEpilogCodes > UINT8_MAX) {
+    if (numCodes + numEpilogCodes > UINT8_MAX) {
       context.reportError(info->FunctionLoc,
                           "Too many unwind codes with Unwind v2 enabled in " +
                               info->Function->getName());
@@ -1268,6 +1268,12 @@ static void EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info) {
     }
 
     numCodes += numEpilogCodes;
+  }
+
+  if (numCodes > UINT8_MAX) {
+    context.reportError(info->FunctionLoc,
+                        "Too many unwind codes in " + info->Function->getName());
+    return;
   }
 
   // Upper 3 bits are the version number.
@@ -1328,8 +1334,8 @@ static void EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info) {
     streamer.emitInt16(Win64EH::UOP_Epilog << 8);
 
   // Emit unwind instructions (in reverse order).
-  uint8_t numInst = info->Instructions.size();
-  for (uint8_t c = 0; c < numInst; ++c) {
+  size_t numInst = info->Instructions.size();
+  for (size_t c = 0; c < numInst; ++c) {
     WinEH::Instruction inst = info->Instructions.back();
     info->Instructions.pop_back();
     EmitUnwindCode(streamer, info->Begin, inst);
@@ -3781,6 +3787,13 @@ static void ARMEmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
     for (auto &I : EpilogInfo) {
       MCSymbol *EpilogStart = I.first;
       uint32_t EpilogIndex = I.second;
+      if (EpilogIndex > 0xFF) {
+        context.reportError(
+            info->FunctionLoc,
+            "Epilogue start index exceeds 8-bit ARMNT .xdata limit in " +
+                info->Function->getName());
+        return;
+      }
 
       std::optional<int64_t> MaybeEpilogOffset =
           GetOptionalAbsDifference(streamer, EpilogStart, info->Begin);
@@ -3797,7 +3810,7 @@ static void ARMEmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
 
       uint32_t row3 = EpilogOffset;
       row3 |= Condition << 20;
-      row3 |= (EpilogIndex & 0x3FF) << 24;
+      row3 |= (EpilogIndex & 0xFF) << 24;
       if (MaybeEpilogOffset)
         streamer.emitInt32(row3);
       else
@@ -3809,8 +3822,8 @@ static void ARMEmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
   }
 
   // Emit prolog unwind instructions (in reverse order).
-  uint8_t numInst = info->Instructions.size();
-  for (uint8_t c = 0; c < numInst; ++c) {
+  size_t numInst = info->Instructions.size();
+  for (size_t c = 0; c < numInst; ++c) {
     WinEH::Instruction inst = info->Instructions.back();
     info->Instructions.pop_back();
     ARMEmitUnwindCode(streamer, inst);
