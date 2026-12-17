@@ -503,6 +503,12 @@ std::string Triple::computeDataLayout(StringRef ABIName) const {
   case Triple::arc:
     return "e-m:e-p:32:32-i1:8:32-i8:8:32-i16:16:32-i32:32:32-"
            "f32:32:32-i64:32-f64:32-a:0:32-n32";
+  case Triple::alpha:
+    if (isOSWindows())
+      return "e-m:w-p:64:64-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f64:64-n64-S128";
+    return "e-m:e-p:64:64-i64:64-i128:128-f128:128:128-n64-S128";
+  case Triple::alpha32:
+    return "e-m:w-p:32:32-p270:32:32-p271:32:32-p272:64:64-i64:64-f64:64-n64-S128";
   case Triple::avr:
     return "e-P1-p:16:8-i8:8-i16:8-i32:8-i64:8-f32:8-f64:8-n8:16-a:8";
   case Triple::bpfel:
@@ -517,6 +523,10 @@ std::string Triple::computeDataLayout(StringRef ABIName) const {
     return "e-m:e-p:32:32:32-a:0-n16:32-"
            "i64:64:64-i32:32:32-i16:16:16-i1:8:8-f32:32:32-f64:64:64-"
            "v32:32:32-v64:64:64-v512:512:512-v1024:1024:1024-v2048:2048:2048";
+  case Triple::ia64:
+    if (isOSWindowsOrUEFI())
+      return "e-m:w-p:64:64-i64:64-i128:128-n64-S128";
+    return "e-m:e-p:64:64-i64:64-i128:128-f80:128-n64-S128";
   case Triple::loongarch32:
   case Triple::loongarch64:
     return computeLoongArchDataLayout(*this);

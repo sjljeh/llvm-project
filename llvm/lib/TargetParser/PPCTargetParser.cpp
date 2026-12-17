@@ -102,7 +102,9 @@ StringRef getNormalizedPPCTargetCPU(const Triple &T, StringRef CPUName) {
     }
 
     StringRef CPU = normalizeCPUName(CPUName);
-    if (CPU != "generic" && CPU != "native")
+    if (CPU != "generic" && CPU != "native" &&
+        !(T.isOSWindows() && T.isArch32Bit() &&
+          (CPU == "ppc" || CPU == "ppc32")))
       return CPU;
   }
 
@@ -110,6 +112,8 @@ StringRef getNormalizedPPCTargetCPU(const Triple &T, StringRef CPUName) {
   // default to a more generic option for each architecture. (except on AIX)
   if (T.isOSAIX())
     return "pwr7";
+  else if (T.isOSWindows() && T.isArch32Bit())
+    return "601";
   else if (T.getArch() == Triple::ppc64le)
     return "ppc64le";
   else if (T.getArch() == Triple::ppc64)
@@ -124,6 +128,12 @@ StringRef getNormalizedPPCTuneCPU(const Triple &T, StringRef CPUName) {
 
 std::optional<StringMap<bool>> getPPCDefaultTargetFeatures(const Triple &T,
                                                            StringRef CPU) {
+  // Windows NT 32-bit PowerPC targets ISA 1.x processors (601/603/604/750)
+  // which do not implement ISA 2.00 lwsync. Map the generic/ppc default to 601.
+  if (T.isOSWindows() && T.isArch32Bit() &&
+      (CPU.empty() || CPU == "generic" || CPU == "ppc" || CPU == "ppc32"))
+    CPU = "601";
+
   std::optional<StringMap<bool>> FeaturesOpt = getCPUDefaultTargetFeatures(
       CPU, BasicFeatureStrTab, BasicPPCSubTypeKV, BasicPPCFeatureKV);
 

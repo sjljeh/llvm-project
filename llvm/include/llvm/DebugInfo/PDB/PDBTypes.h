@@ -125,6 +125,8 @@ using PDB_Cpu = codeview::CPUType;
 enum class PDB_Machine {
   Invalid = 0xffff,
   Unknown = 0x0,
+  Alpha = 0x184,
+  Alpha64 = 0x284,
   Am33 = 0x13,
   Amd64 = 0x8664,
   Arm = 0x1C0,
