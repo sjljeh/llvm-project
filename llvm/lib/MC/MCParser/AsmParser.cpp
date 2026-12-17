@@ -2084,7 +2084,13 @@ bool AsmParser::parseStatement(ParseStatementInfo &Info,
           IDVal.equals_insensitive(".tdata") ||
           IDVal.equals_insensitive(".tbss") ||
           IDVal.equals_insensitive(".section") ||
+          IDVal.equals_insensitive(".new_section") ||
           IDVal.equals_insensitive(".csect") ||
+          IDVal.equals_insensitive(".rdata") ||
+          IDVal.equals_insensitive(".ydata") ||
+          IDVal.equals_insensitive(".pdata") ||
+          IDVal.equals_insensitive(".reldata") ||
+          IDVal.equals_insensitive(".debug$S") ||
           IDVal.equals_insensitive(".const") ||
           IDVal.equals_insensitive(".const_data") ||
           IDVal.equals_insensitive(".cstring") ||
