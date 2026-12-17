@@ -216,8 +216,9 @@ static int addUnwindMapEntry(WinEHFuncInfo &FuncInfo, int ToState,
 static void recognizeFH4DirectCleanup(const CleanupPadInst *CleanupPad,
                                       CxxUnwindMapEntry &UME) {
   const BasicBlock *BB = CleanupPad->getParent();
-  if (BB->getParent()->getParent()->getTargetTriple().getArch() !=
-      Triple::x86_64)
+  Triple::ArchType Arch =
+      BB->getParent()->getParent()->getTargetTriple().getArch();
+  if (Arch != Triple::x86_64 && Arch != Triple::riscv64)
     return;
   const auto *CleanupRet = dyn_cast<CleanupReturnInst>(BB->getTerminator());
   if (!CleanupRet || CleanupRet->getCleanupPad() != CleanupPad)

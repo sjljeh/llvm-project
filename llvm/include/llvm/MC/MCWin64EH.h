@@ -73,6 +73,13 @@ public:
   void EmitUnwindInfo(MCStreamer &Streamer, WinEH::FrameInfo *FI,
                       bool HandlerData) const override;
 };
+
+class LLVM_ABI RISCV64UnwindEmitter : public WinEH::UnwindEmitter {
+public:
+  void Emit(MCStreamer &Streamer) const override;
+  void EmitUnwindInfo(MCStreamer &Streamer, WinEH::FrameInfo *FI,
+                      bool HandlerData) const override;
+};
 /// Encode a single WinEH::Instruction as V3 WOD bytes.
 /// Appends encoded bytes to Out.
 LLVM_ABI void EncodeWOD(const WinEH::Instruction &Inst,

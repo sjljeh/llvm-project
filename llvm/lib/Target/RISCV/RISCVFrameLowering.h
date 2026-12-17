@@ -35,6 +35,13 @@ public:
 
   StackOffset getFrameIndexReference(const MachineFunction &MF, int FI,
                                      Register &FrameReg) const override;
+  StackOffset getFrameIndexReferencePreferSP(const MachineFunction &MF, int FI,
+                                             Register &FrameReg,
+                                             bool IgnoreSPUpdates) const override;
+  StackOffset getNonLocalFrameIndexReference(const MachineFunction &MF,
+                                             int FI) const override;
+  unsigned getWinEHParentFrameOffset(const MachineFunction &MF) const override;
+  unsigned getWinEHFuncletFrameSize(const MachineFunction &MF) const;
 
   DwarfFrameBase getDwarfFrameBase(const MachineFunction &MF) const override;
 

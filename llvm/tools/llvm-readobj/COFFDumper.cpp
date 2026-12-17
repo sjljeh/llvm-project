@@ -14,6 +14,7 @@
 #include "ARMWinEHPrinter.h"
 #include "IA64WinEHDumper.h"
 #include "ObjDumper.h"
+#include "RISCVWinEHPrinter.h"
 #include "StackMapPrinter.h"
 #include "Win64EHDumper.h"
 #include "llvm-readobj.h"
@@ -2125,6 +2126,11 @@ void COFFDumper::printUnwindInfo() {
     ARM::WinEH::Decoder Decoder(W, Obj->getMachine() !=
                                        COFF::IMAGE_FILE_MACHINE_ARMNT);
     // TODO Propagate the error.
+    consumeError(Decoder.dumpProcedureData(*Obj));
+    break;
+  }
+  case COFF::IMAGE_FILE_MACHINE_RISCV64: {
+    RISCV::WinEH::Decoder Decoder(W);
     consumeError(Decoder.dumpProcedureData(*Obj));
     break;
   }

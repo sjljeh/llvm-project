@@ -8,8 +8,8 @@ declare void @use_ptr(ptr)
 define void @test_frame_record() "frame-pointer"="all" {
 ; CHECK-LABEL: test_frame_record:
 ; CHECK:         addi sp, sp, -16
-; CHECK:         sd ra, 8(sp)
 ; CHECK:         sd s0, 0(sp)
+; CHECK:         sd ra, 8(sp)
 ; CHECK:         mv s0, sp
 ; CHECK:         call use_ptr
 ; CHECK:         ld ra, 8(sp)
@@ -25,14 +25,14 @@ define void @test_frame_record() "frame-pointer"="all" {
 define void @test_large_frame_split_sp() "frame-pointer"="all" {
 ; CHECK-LABEL: test_large_frame_split_sp:
 ; CHECK:         addi sp, sp, -16
-; CHECK:         sd ra, 8(sp)
 ; CHECK:         sd s0, 0(sp)
+; CHECK:         sd ra, 8(sp)
 ; CHECK:         mv s0, sp
 ; CHECK:         lui t1, 2
 ; CHECK:         call t0, __chkstk
 ; CHECK:         sub sp, sp, t1
 ; CHECK:         call use_ptr
-; CHECK:         sh3add sp, {{.*}}, sp
+; CHECK:         mv sp, s0
 ; CHECK:         ld ra, 8(sp)
 ; CHECK:         ld s0, 0(sp)
 ; CHECK:         addi sp, sp, 16

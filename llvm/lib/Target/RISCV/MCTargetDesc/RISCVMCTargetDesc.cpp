@@ -359,6 +359,8 @@ createRISCVObjectTargetStreamer(MCStreamer &S, const MCSubtargetInfo &STI) {
   const Triple &TT = STI.getTargetTriple();
   if (TT.isOSBinFormatELF())
     return new RISCVTargetELFStreamer(S, STI);
+  if (TT.isOSBinFormatCOFF())
+    return new RISCVTargetWinCOFFStreamer(S);
   return new RISCVTargetStreamer(S);
 }
 

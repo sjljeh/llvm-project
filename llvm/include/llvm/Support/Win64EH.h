@@ -119,6 +119,39 @@ enum UnwindOpcodes {
   // V3-only x86_64 opcodes. They are documented at
   // https://learn.microsoft.com/en-us/cpp/build/x64-unwind-information-v3
   UOP_Push2, // PUSH2 — two registers in one instruction
+
+  // The following set of unwind opcodes is for RISC-V 64-bit Windows.
+  UOP_RV_AllocSmallC,        // 0x00-0x1F (1B stream, 2B c.addi16sp)
+  UOP_RV_AllocSmall,         // 0x20-0x3F (1B stream, 4B addi)
+  UOP_RV_SaveRegC,           // 0x40-0x4C (2B stream, 2B c.sdsp/c.ldsp)
+  UOP_RV_SaveReg,            // 0x50-0x5C (2B stream, 4B sd/ld)
+  UOP_RV_SaveFRegC,          // 0x60-0x6B (2B stream, 2B c.fsdsp/c.fldsp)
+  UOP_RV_SaveFReg,           // 0x70-0x7B (2B stream, 4B fsd/fld)
+  UOP_RV_AllocMedium,        // 0x80-0x8F (2B stream, w=0: 4B, w=1: 8B)
+  UOP_RV_AddFP,              // 0x90-0x9F (2B stream, w=0: 4B, w=1: 8B)
+  UOP_RV_SetFPC,             // 0xA0 (1B stream, 2B c.mv)
+  UOP_RV_SetFP,              // 0xA1 (1B stream, 4B addi)
+  UOP_RV_SaveNextC,          // 0xA2 (1B stream, 2B)
+  UOP_RV_SaveNext,           // 0xA3 (1B stream, 4B)
+  UOP_RV_SaveRegFar,         // 0xA4 (4B stream, w=0: 8B, w=1: 12B)
+  UOP_RV_AllocLarge,         // 0xA5 (4B stream, 8B)
+  UOP_RV_AllocChkStk,        // 0xA6 (4B stream, 4B)
+  // 0xA7 is permanently reserved (Zcmp is incompatible with RVA22/RVA23 Zcd).
+  UOP_RV_SSPushRA,           // 0xA8 (1B stream, 4B sspush/sspopchk)
+  UOP_RV_SSPushRAC,          // 0xA9 (1B stream, 2B c.sspush/c.sspopchk)
+  UOP_RV_Lpad,               // 0xAA (1B stream, 4B prolog / 0B epilog)
+  UOP_RV_AllocV,             // 0xAC (2B stream, 4B)
+  UOP_RV_SaveVReg,           // 0xAD (3B stream, 4B)
+  UOP_RV_TrapFrame,          // 0xE0 (1B stream, 0B)
+  UOP_RV_MachineFrame,       // 0xE1 (1B stream, 0B)
+  UOP_RV_Context,            // 0xE2 (1B stream, 0B)
+  UOP_RV_NopC,               // 0xE3 (1B stream, 2B)
+  UOP_RV_Nop,                // 0xE4 (1B stream, 4B)
+  UOP_RV_End,                // 0xE5 (1B stream, 0B)
+  UOP_RV_EndChain,           // 0xE6 (1B stream, 0B)
+  UOP_RV_ClearUnwoundToCall, // 0xE7 (1B stream, 0B)
+  UOP_RV_EndRetC,            // 0xE8 (1B stream, 0B prolog / 2B epilog)
+  UOP_RV_EndRet,             // 0xE9 (1B stream, 0B prolog / 4B epilog)
 };
 
 /// UnwindCode - This union describes a single operation in a function prolog,
@@ -320,6 +353,75 @@ LLVM_ABI Expected<DecodedWOD> decodeWOD(ArrayRef<uint8_t> Pool,
 /// Returns an error on malformed data.
 LLVM_ABI Expected<DecodedUnwindInfoV3>
 decodeUnwindInfoV3(ArrayRef<uint8_t> Data);
+
+//===----------------------------------------------------------------------===//
+// RISC-V 64-bit Windows Unwind Constants (.pdata / .xdata)
+//===----------------------------------------------------------------------===//
+namespace RISCV64 {
+
+enum PackedFlag : uint8_t {
+  PF_Unpacked = 0,
+  PF_Packed = 1,
+  PF_PackedFragment = 2,
+  PF_Reserved = 3,
+};
+
+enum PackedCR : uint8_t {
+  CR_Leaf = 0,
+  CR_SaveRA = 1,
+  CR_ChainedZicfiss = 2,
+  CR_Chained = 3,
+};
+
+enum XDataOpcode : uint8_t {
+  OP_ALLOC_S_C_BASE = 0x00,   // 0x00..0x1F
+  OP_ALLOC_S_BASE = 0x20,     // 0x20..0x3F
+  OP_SAVE_REG_C_BASE = 0x40,  // 0x40..0x4C
+  OP_SAVE_REG_BASE = 0x50,    // 0x50..0x5C
+  OP_SAVE_FREG_C_BASE = 0x60, // 0x60..0x6B
+  OP_SAVE_FREG_BASE = 0x70,   // 0x70..0x7B
+  OP_ALLOC_M_BASE = 0x80,     // 0x80..0x8F
+  OP_ADD_FP_BASE = 0x90,      // 0x90..0x9F
+  OP_SET_FP_C = 0xA0,
+  OP_SET_FP = 0xA1,
+  OP_SAVE_NEXT_C = 0xA2,
+  OP_SAVE_NEXT = 0xA3,
+  OP_SAVE_REG_FAR = 0xA4,
+  OP_ALLOC_L = 0xA5,
+  OP_ALLOC_CHKSTK = 0xA6,
+  // 0xA7 permanently reserved.
+  OP_SSPUSH_RA = 0xA8,
+  OP_SSPUSH_RA_C = 0xA9,
+  OP_LPAD = 0xAA,
+  OP_ALLOC_V = 0xAC,
+  OP_SAVE_VREG = 0xAD,
+  OP_TRAP_FRAME = 0xE0,
+  OP_MACHINE_FRAME = 0xE1,
+  OP_CONTEXT = 0xE2,
+  OP_NOP_C = 0xE3,
+  OP_NOP = 0xE4,
+  OP_END = 0xE5,
+  OP_END_CHAIN = 0xE6,
+  OP_CLEAR_UNWOUND_TO_CALL = 0xE7,
+  OP_END_RET_C = 0xE8,
+  OP_END_RET = 0xE9,
+};
+
+inline StringRef getIntRegName(unsigned RegIdx) {
+  static constexpr StringRef Names[13] = {"ra", "fp", "s1",  "s2", "s3",
+                                          "s4", "s5", "s6",  "s7", "s8",
+                                          "s9", "s10", "s11"};
+  return RegIdx < 13 ? Names[RegIdx] : "<invalid>";
+}
+
+inline StringRef getFPRegName(unsigned RegIdx) {
+  static constexpr StringRef Names[12] = {"fs0", "fs1", "fs2",  "fs3",
+                                          "fs4", "fs5", "fs6",  "fs7",
+                                          "fs8", "fs9", "fs10", "fs11"};
+  return RegIdx < 12 ? Names[RegIdx] : "<invalid>";
+}
+
+} // namespace RISCV64
 
 } // End of namespace Win64EH
 } // End of namespace llvm

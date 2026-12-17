@@ -81,6 +81,7 @@ WinException::WinException(AsmPrinter *A) : EHStreamer(A) {
   // absolute virtual addresses.
   useImageRel32 = !usesAbsolutePointerWinEH(*A);
   isAArch64 = Asm->TM.getTargetTriple().isAArch64();
+  isRISCV64 = Asm->TM.getTargetTriple().isRISCV64();
 }
 
 WinException::~WinException() = default;
@@ -204,6 +205,43 @@ WinException::getWin64AArch64GSCookieOffset(const MachineFunction &MF) {
   return static_cast<int>(Off.getFixed());
 }
 
+/// Return the /GS cookie slot offset for a Win64 RISC-V64 function when its
+/// unwind handler (__GSHandlerCheck, __GSHandlerCheck_SEH, or
+/// __GSHandlerCheck_EH4) can validate the cookie.
+/// Without stack realignment, the offset is signed and relative to
+/// EstablisherFrame (sp_entry / CFA). With stack realignment, GS_HAS_ALIGN is
+/// set with AlignedBaseOffset = -StackSize and Alignment = MaxAlign, and the
+/// returned offset is relative to the realigned base (BP).
+std::optional<int>
+WinException::getWin64RISCV64GSCookieOffset(const MachineFunction &MF) {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  for (int I = MFI.getObjectIndexBegin(), E = MFI.getObjectIndexEnd(); I != E;
+       ++I) {
+    if (MFI.getStackID(I) == TargetStackID::ScalableVector)
+      return std::nullopt;
+  }
+  int FI = MFI.getStackProtectorIndex();
+  if (MFI.getStackID(FI) != TargetStackID::Default)
+    return std::nullopt;
+  if (MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF)) {
+    uint64_t Alignment = MFI.getMaxAlign().value();
+    if (Alignment == 0 || Alignment > 0x40000000ULL)
+      return std::nullopt;
+    int64_t AlignedBaseOff = -static_cast<int64_t>(MFI.getStackSize());
+    if (!isInt<32>(AlignedBaseOff))
+      return std::nullopt;
+    int64_t Off = MFI.getObjectOffset(FI) +
+                  static_cast<int64_t>(MFI.getStackSize());
+    if (Off < 0 || !isInt<32>(Off) || (Off & 7) != 0)
+      return std::nullopt;
+    return static_cast<int>(Off);
+  }
+  int64_t Off = MFI.getObjectOffset(FI);
+  if (!isInt<32>(Off) || (Off & 7) != 0)
+    return std::nullopt;
+  return static_cast<int>(Off);
+}
+
 /// Return the /GS cookie slot offset for a Windows ARM32 (Thumb-2) function.
 /// Windows ARM32 establishes frames at incoming SP (SP_entry), so the cookie
 /// offset is the signed 4-byte-aligned SP_entry-relative object offset.
@@ -259,6 +297,8 @@ WinException::getWin64GSCookieOffset(const MachineFunction &MF) {
     return getWin64AArch64GSCookieOffset(MF);
   if (TT.isARM() || TT.isThumb())
     return getWin64ARMGSCookieOffset(MF);
+  if (TT.isRISCV64())
+    return getWin64RISCV64GSCookieOffset(MF);
   if (IsWin64IA64)
     return getWin64IA64GSCookieOffset(MF);
   return std::nullopt;
@@ -354,19 +394,30 @@ void WinException::emitWin64GSHandlerData() {
   const bool HasWin64X86Align =
       Asm->TM.getTargetTriple().isX86_64() &&
       MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF);
-  if (HasWin64X86Align)
+  const bool HasWin64RISCV64Align =
+      isRISCV64 &&
+      MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF);
+  if (HasWin64X86Align || HasWin64RISCV64Align)
     GSFlags |= 0x4u; // GS_HAS_ALIGN
 
   if (OS.isVerboseAsm())
     OS.AddComment("GS handler data (cookie offset | flags)");
   OS.emitInt32(static_cast<uint32_t>(*GSCookieOffset) | GSFlags);
-  if (HasWin64X86Align) {
+  if (HasWin64X86Align || HasWin64RISCV64Align) {
+    int32_t AlignedBaseOff =
+        HasWin64RISCV64Align
+            ? -static_cast<int32_t>(MF.getFrameInfo().getStackSize())
+            : 0;
+    uint32_t StackAlignVal =
+        HasWin64RISCV64Align
+            ? static_cast<uint32_t>(MF.getFrameInfo().getMaxAlign().value())
+            : static_cast<uint32_t>(getWin64X86StackAlignment(MF).value());
     if (OS.isVerboseAsm())
       OS.AddComment("GS aligned base offset");
-    OS.emitInt32(0);
+    OS.emitInt32(AlignedBaseOff);
     if (OS.isVerboseAsm())
       OS.AddComment("GS stack alignment");
-    OS.emitInt32(static_cast<uint32_t>(getWin64X86StackAlignment(MF).value()));
+    OS.emitInt32(StackAlignVal);
   }
 }
 
@@ -459,7 +510,7 @@ void WinException::beginFunction(const MachineFunction *MF) {
 }
 
 void WinException::markFunctionEnd() {
-  if (isAArch64 && CurrentFuncletEntry &&
+  if ((isAArch64 || isRISCV64) && CurrentFuncletEntry &&
       (shouldEmitMoves || shouldEmitPersonality) &&
       (!HasExplicitWinCFIRanges || Asm->OutStreamer->hasActiveWinCFI()))
     Asm->OutStreamer->emitWinCFIFuncletOrFuncEnd();
@@ -696,7 +747,7 @@ void WinException::beginFunclet(const MachineBasicBlock &MBB, MCSymbol *Sym) {
 }
 
 void WinException::endFunclet() {
-  if (isAArch64 && CurrentFuncletEntry &&
+  if ((isAArch64 || isRISCV64) && CurrentFuncletEntry &&
       (shouldEmitMoves || shouldEmitPersonality)) {
     Asm->OutStreamer->switchSection(CurrentFuncletTextSection);
     Asm->OutStreamer->emitWinCFIFuncletOrFuncEnd();
@@ -1273,7 +1324,7 @@ void WinException::emitCSpecificHandlerTable(const MachineFunction *MF) {
 
   OS.emitLabel(TableEnd);
 
-  if (Asm->TM.getTargetTriple().isX86_64() || isAArch64) {
+  if (Asm->TM.getTargetTriple().isX86_64() || isAArch64 || isRISCV64) {
     StringRef FLinkageName =
         GlobalValue::dropLLVMManglingEscape(MF->getFunction().getName());
     MCSymbol *ParentFrameAlignMask = Ctx.getOrCreateSymbol(
@@ -1356,8 +1407,9 @@ void WinException::emitSEHActionsForRange(const WinEHFuncInfo &FuncInfo,
 }
 
 void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
-  if (Asm->TM.getTargetTriple().getArch() != Triple::x86_64)
-    report_fatal_error("__CxxFrameHandler4 is only supported on x86_64");
+  if (Asm->TM.getTargetTriple().getArch() != Triple::x86_64 && !isRISCV64)
+    report_fatal_error(
+        "__CxxFrameHandler4 is only supported on x86_64 and riscv64");
 
   const Function &F = MF->getFunction();
   MCStreamer &OS = *Asm->OutStreamer;
@@ -1553,8 +1605,13 @@ void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
           EntryOffset += 4;
           int ObjectOffset =
               getFrameIndexOffset(UME.Object.FrameIndex, FuncInfo);
-          assert(ObjectOffset >= 0 && "negative FH4 destructor object offset");
-          EntryOffset += OS.emitWinEH4IntValue(ObjectOffset);
+          if (isRISCV64)
+            assert(ObjectOffset < 0 &&
+                   "RISC-V64 FH4 destructor object offset must be below CFA");
+          else
+            assert(ObjectOffset >= 0 && "negative FH4 destructor object offset");
+          EntryOffset +=
+              OS.emitWinEH4IntValue(static_cast<uint32_t>(ObjectOffset));
         }
       }
     }
@@ -1632,7 +1689,11 @@ void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
                 getFrameIndexOffset(HT.CatchObj.FrameIndex, FuncInfo);
             assert(CatchObjOffset != 0 && "illegal FH4 catch object offset");
           }
-          assert(CatchObjOffset >= 0 && "negative FH4 catch object offset");
+          if (isRISCV64)
+            assert(CatchObjOffset <= 0 &&
+                   "RISC-V64 FH4 catch object offset must be below CFA");
+          else
+            assert(CatchObjOffset >= 0 && "negative FH4 catch object offset");
 
           uint8_t HandlerHeader = 0;
           if (HT.Adjectives)
@@ -1650,7 +1711,7 @@ void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
           if (HT.TypeDescriptor)
             OS.emitValue(create32bitRef(HT.TypeDescriptor), 4);
           if (CatchObjOffset)
-            OS.emitWinEH4IntValue(CatchObjOffset);
+            OS.emitWinEH4IntValue(static_cast<uint32_t>(CatchObjOffset));
 
           MCSymbol *HandlerSym = getMCSymbolForMBB(
               Asm, dyn_cast_if_present<MachineBasicBlock *>(HT.Handler));

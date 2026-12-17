@@ -248,6 +248,7 @@ class RISCVAsmParser : public MCTargetAsmParser {
   bool parseDirectiveAttribute();
   bool parseDirectiveInsn(SMLoc L);
   bool parseDirectiveVariantCC();
+  ParseStatus parseDirectiveWinSEH(StringRef IDVal, SMLoc L);
 
   /// Helper to reset target features for a new arch string. It
   /// also records the new arch string that is expanded by RISCVISAInfo
@@ -2246,6 +2247,7 @@ ParseStatus RISCVAsmParser::parseCallSymbol(OperandVector &Operands) {
     SMLoc Loc = getLoc();
     if (getParser().parseIdentifier(PLT) || PLT != "plt")
       return Error(Loc, "@ (except the deprecated/ignored @plt) is disallowed");
+    E = SMLoc::getFromPointer(Loc.getPointer() + PLT.size());
   } else if (!getLexer().peekTok().is(AsmToken::EndOfStatement)) {
     // Avoid parsing the register in `call rd, foo` as a call symbol.
     return ParseStatus::NoMatch;
@@ -2253,7 +2255,6 @@ ParseStatus RISCVAsmParser::parseCallSymbol(OperandVector &Operands) {
     Lex();
   }
 
-  SMLoc E = SMLoc::getFromPointer(S.getPointer() + Identifier.size());
   RISCV::Specifier Kind = RISCV::S_CALL_PLT;
 
   MCSymbol *Sym = getContext().getOrCreateSymbol(Identifier);
@@ -2284,6 +2285,7 @@ ParseStatus RISCVAsmParser::parseTailCallSymbol(OperandVector &Operands) {
     SMLoc Loc = getLoc();
     if (getParser().parseIdentifier(PLT) || PLT != "plt")
       return Error(Loc, "@ (except the deprecated/ignored @plt) is disallowed");
+    E = SMLoc::getFromPointer(Loc.getPointer() + PLT.size());
   } else if (!getLexer().peekTok().is(AsmToken::EndOfStatement) &&
              !getLexer().peekTok().is(AsmToken::Comma)) {
     return ParseStatus::NoMatch;
@@ -2291,7 +2293,6 @@ ParseStatus RISCVAsmParser::parseTailCallSymbol(OperandVector &Operands) {
     Lex();
   }
 
-  SMLoc E = SMLoc::getFromPointer(S.getPointer() + Identifier.size());
   RISCV::Specifier Kind = RISCV::S_CALL_PLT;
 
   MCSymbol *Sym = getContext().getOrCreateSymbol(Identifier);
@@ -3037,6 +3038,368 @@ ParseStatus RISCVAsmParser::parseDirective(AsmToken DirectiveID) {
     return parseDirectiveInsn(DirectiveID.getLoc());
   if (IDVal == ".variant_cc")
     return parseDirectiveVariantCC();
+
+  if (getSTI().getTargetTriple().isOSBinFormatCOFF() && isRV64() &&
+      IDVal.starts_with(".seh_"))
+    return parseDirectiveWinSEH(IDVal, DirectiveID.getLoc());
+
+  return ParseStatus::NoMatch;
+}
+
+static std::optional<unsigned> mapWinSEHIntReg(MCRegister Reg) {
+  switch (Reg.id()) {
+  case RISCV::X1:
+    return 0;
+  case RISCV::X8:
+    return 1;
+  case RISCV::X9:
+    return 2;
+  case RISCV::X18:
+    return 3;
+  case RISCV::X19:
+    return 4;
+  case RISCV::X20:
+    return 5;
+  case RISCV::X21:
+    return 6;
+  case RISCV::X22:
+    return 7;
+  case RISCV::X23:
+    return 8;
+  case RISCV::X24:
+    return 9;
+  case RISCV::X25:
+    return 10;
+  case RISCV::X26:
+    return 11;
+  case RISCV::X27:
+    return 12;
+  default:
+    return std::nullopt;
+  }
+}
+
+static std::optional<unsigned> mapWinSEHFPReg(MCRegister Reg) {
+  switch (Reg.id()) {
+  case RISCV::F8_D:
+  case RISCV::F8_F:
+  case RISCV::F8_H:
+    return 0;
+  case RISCV::F9_D:
+  case RISCV::F9_F:
+  case RISCV::F9_H:
+    return 1;
+  case RISCV::F18_D:
+  case RISCV::F18_F:
+  case RISCV::F18_H:
+    return 2;
+  case RISCV::F19_D:
+  case RISCV::F19_F:
+  case RISCV::F19_H:
+    return 3;
+  case RISCV::F20_D:
+  case RISCV::F20_F:
+  case RISCV::F20_H:
+    return 4;
+  case RISCV::F21_D:
+  case RISCV::F21_F:
+  case RISCV::F21_H:
+    return 5;
+  case RISCV::F22_D:
+  case RISCV::F22_F:
+  case RISCV::F22_H:
+    return 6;
+  case RISCV::F23_D:
+  case RISCV::F23_F:
+  case RISCV::F23_H:
+    return 7;
+  case RISCV::F24_D:
+  case RISCV::F24_F:
+  case RISCV::F24_H:
+    return 8;
+  case RISCV::F25_D:
+  case RISCV::F25_F:
+  case RISCV::F25_H:
+    return 9;
+  case RISCV::F26_D:
+  case RISCV::F26_F:
+  case RISCV::F26_H:
+    return 10;
+  case RISCV::F27_D:
+  case RISCV::F27_F:
+  case RISCV::F27_H:
+    return 11;
+  default:
+    return std::nullopt;
+  }
+}
+
+static std::optional<unsigned> mapWinSEHVReg(MCRegister Reg) {
+  if (Reg.id() >= RISCV::V0 && Reg.id() <= RISCV::V31)
+    return Reg.id() - RISCV::V0;
+  return std::nullopt;
+}
+
+ParseStatus RISCVAsmParser::parseDirectiveWinSEH(StringRef IDVal, SMLoc L) {
+  MCAsmParser &Parser = getParser();
+  RISCVTargetStreamer &RTS = getTargetStreamer();
+
+  auto ParseRegTok = [&](MCRegister &OutReg, SMLoc &RegLoc) -> bool {
+    if (getTok().isNot(AsmToken::Identifier))
+      return Error(getLoc(), "expected register name");
+    RegLoc = getLoc();
+    StringRef Name = getTok().getString();
+    OutReg = MatchRegisterName(Name);
+    if (!OutReg)
+      OutReg = MatchRegisterAltName(Name);
+    if (!OutReg)
+      return Error(RegLoc, "invalid register name '" + Name + "'");
+    Parser.Lex();
+    return false;
+  };
+
+  auto ExpectEOL = [&]() -> bool {
+    if (Parser.parseEOL())
+      return true;
+    return false;
+  };
+
+  if (IDVal == ".seh_stackalloc_c" || IDVal == ".seh_stackalloc" ||
+      IDVal == ".seh_stackalloc_w" || IDVal == ".seh_stackalloc_l" ||
+      IDVal == ".seh_stackalloc_chkstk") {
+    int64_t Size = 0;
+    SMLoc SizeLoc = getLoc();
+    if (Parser.parseAbsoluteExpression(Size) || ExpectEOL())
+      return ParseStatus::Failure;
+    if (Size <= 0 || (Size % 16) != 0)
+      return Error(SizeLoc, "stack allocation must be a positive multiple of 16");
+    if (IDVal == ".seh_stackalloc_c") {
+      bool InEpilog = getStreamer().isInEpilogCFI();
+      int64_t MaxSize = InEpilog ? 496 : 512;
+      if (Size > MaxSize)
+        return Error(SizeLoc,
+                     InEpilog
+                         ? ".seh_stackalloc_c size in epilogue must be in [16, 496]"
+                         : ".seh_stackalloc_c size must be in [16, 512]");
+      RTS.emitRISCVWinCFIAllocStackC(static_cast<unsigned>(Size));
+    } else if (IDVal == ".seh_stackalloc") {
+      if (Size > 0xFFFFFF * 16LL)
+        return Error(SizeLoc, ".seh_stackalloc size out of range");
+      RTS.emitRISCVWinCFIAllocStack(static_cast<unsigned>(Size));
+    } else if (IDVal == ".seh_stackalloc_w") {
+      if (Size > 32752)
+        return Error(SizeLoc, ".seh_stackalloc_w size must be <= 32752");
+      RTS.emitRISCVWinCFIAllocStackW(static_cast<unsigned>(Size));
+    } else if (IDVal == ".seh_stackalloc_l") {
+      if (Size > 0xFFFFFF * 16LL)
+        return Error(SizeLoc, ".seh_stackalloc_l size out of range");
+      RTS.emitRISCVWinCFIAllocStackL(static_cast<unsigned>(Size));
+    } else {
+      if (Size > 0xFFFFFF * 16LL)
+        return Error(SizeLoc, ".seh_stackalloc_chkstk size out of range");
+      RTS.emitRISCVWinCFIAllocChkStk(static_cast<unsigned>(Size));
+    }
+    return ParseStatus::Success;
+  }
+
+  if (IDVal == ".seh_save_reg_c" || IDVal == ".seh_save_reg") {
+    MCRegister Reg;
+    SMLoc RegLoc;
+    int64_t Off = 0;
+    if (ParseRegTok(Reg, RegLoc) || parseToken(AsmToken::Comma, "expected ','"))
+      return ParseStatus::Failure;
+    SMLoc OffLoc = getLoc();
+    if (Parser.parseAbsoluteExpression(Off) || ExpectEOL())
+      return ParseStatus::Failure;
+    auto RegIdx = mapWinSEHIntReg(Reg);
+    if (!RegIdx)
+      return Error(RegLoc, "expected callee-saved integer register or ra");
+    if (Off < 0 || (Off % 8) != 0)
+      return Error(OffLoc, "save offset must be a non-negative multiple of 8");
+    if (IDVal == ".seh_save_reg_c") {
+      if (Off > 504)
+        return Error(OffLoc, ".seh_save_reg_c offset must be <= 504");
+      RTS.emitRISCVWinCFISaveRegC(*RegIdx, static_cast<unsigned>(Off));
+    } else {
+      if (Off > 2040)
+        return Error(OffLoc, ".seh_save_reg offset must be <= 2040");
+      RTS.emitRISCVWinCFISaveReg(*RegIdx, static_cast<unsigned>(Off));
+    }
+    return ParseStatus::Success;
+  }
+
+  if (IDVal == ".seh_save_freg_c" || IDVal == ".seh_save_freg") {
+    MCRegister Reg;
+    SMLoc RegLoc;
+    int64_t Off = 0;
+    if (ParseRegTok(Reg, RegLoc) || parseToken(AsmToken::Comma, "expected ','"))
+      return ParseStatus::Failure;
+    SMLoc OffLoc = getLoc();
+    if (Parser.parseAbsoluteExpression(Off) || ExpectEOL())
+      return ParseStatus::Failure;
+    auto FRegIdx = mapWinSEHFPReg(Reg);
+    if (!FRegIdx)
+      return Error(RegLoc, "expected callee-saved floating-point register fs0-fs11");
+    if (Off < 0 || (Off % 8) != 0)
+      return Error(OffLoc, "save offset must be a non-negative multiple of 8");
+    if (IDVal == ".seh_save_freg_c") {
+      if (Off > 504)
+        return Error(OffLoc, ".seh_save_freg_c offset must be <= 504");
+      RTS.emitRISCVWinCFISaveFRegC(*FRegIdx, static_cast<unsigned>(Off));
+    } else {
+      if (Off > 2040)
+        return Error(OffLoc, ".seh_save_freg offset must be <= 2040");
+      RTS.emitRISCVWinCFISaveFReg(*FRegIdx, static_cast<unsigned>(Off));
+    }
+    return ParseStatus::Success;
+  }
+
+  if (IDVal == ".seh_save_reg_far") {
+    MCRegister Reg;
+    SMLoc RegLoc;
+    int64_t Off = 0;
+    int64_t Wide = 0;
+    if (ParseRegTok(Reg, RegLoc) || parseToken(AsmToken::Comma, "expected ','"))
+      return ParseStatus::Failure;
+    SMLoc OffLoc = getLoc();
+    if (Parser.parseAbsoluteExpression(Off))
+      return ParseStatus::Failure;
+    if (parseOptionalToken(AsmToken::Comma)) {
+      if (Parser.parseAbsoluteExpression(Wide))
+        return ParseStatus::Failure;
+    }
+    if (ExpectEOL())
+      return ParseStatus::Failure;
+    bool IsFP = false;
+    unsigned RegIdx = 0;
+    if (auto Idx = mapWinSEHIntReg(Reg)) {
+      RegIdx = *Idx;
+    } else if (auto FIdx = mapWinSEHFPReg(Reg)) {
+      RegIdx = *FIdx;
+      IsFP = true;
+    } else {
+      return Error(RegLoc, "expected callee-saved integer or FP register");
+    }
+    if (Off < 0 || (Off % 8) != 0 || Off > 0xFFFF * 8LL)
+      return Error(OffLoc, ".seh_save_reg_far offset out of range");
+    RTS.emitRISCVWinCFISaveRegFar(RegIdx, static_cast<unsigned>(Off), IsFP,
+                                  Wide != 0);
+    return ParseStatus::Success;
+  }
+
+  if (IDVal == ".seh_add_fp" || IDVal == ".seh_add_fp_w") {
+    int64_t Off = 0;
+    SMLoc OffLoc = getLoc();
+    if (Parser.parseAbsoluteExpression(Off) || ExpectEOL())
+      return ParseStatus::Failure;
+    if (Off < 0 || (Off % 8) != 0 || Off > 2047 * 8)
+      return Error(OffLoc, ".seh_add_fp offset must be a multiple of 8 in [0, 16376]");
+    bool IsWide = (IDVal == ".seh_add_fp_w");
+    RTS.emitRISCVWinCFIAddFP(static_cast<unsigned>(Off), IsWide);
+    return ParseStatus::Success;
+  }
+
+  if (IDVal == ".seh_alloc_v") {
+    int64_t Count = 0;
+    SMLoc CountLoc = getLoc();
+    if (Parser.parseAbsoluteExpression(Count) || ExpectEOL())
+      return ParseStatus::Failure;
+    if (Count < 0 || Count > 255)
+      return Error(CountLoc, ".seh_alloc_v count must be in [0, 255]");
+    RTS.emitRISCVWinCFIAllocV(static_cast<unsigned>(Count));
+    return ParseStatus::Success;
+  }
+
+  if (IDVal == ".seh_save_vreg") {
+    MCRegister Reg;
+    SMLoc RegLoc;
+    int64_t LMUL = 1;
+    int64_t Off = 0;
+    if (ParseRegTok(Reg, RegLoc) || parseToken(AsmToken::Comma, "expected ','"))
+      return ParseStatus::Failure;
+    SMLoc LMULLoc = getLoc();
+    if (Parser.parseAbsoluteExpression(LMUL) ||
+        parseToken(AsmToken::Comma, "expected ','"))
+      return ParseStatus::Failure;
+    SMLoc OffLoc = getLoc();
+    if (Parser.parseAbsoluteExpression(Off) || ExpectEOL())
+      return ParseStatus::Failure;
+    auto VIdx = mapWinSEHVReg(Reg);
+    if (!VIdx)
+      return Error(RegLoc, "expected vector register v0-v31");
+    unsigned LMULLog2 = 0;
+    if (LMUL == 1)
+      LMULLog2 = 0;
+    else if (LMUL == 2)
+      LMULLog2 = 1;
+    else if (LMUL == 4)
+      LMULLog2 = 2;
+    else if (LMUL == 8)
+      LMULLog2 = 3;
+    else
+      return Error(LMULLoc, ".seh_save_vreg LMUL must be 1, 2, 4, or 8");
+    if (Off < 0 || Off > 255)
+      return Error(OffLoc, ".seh_save_vreg offset must be in [0, 255]");
+    RTS.emitRISCVWinCFISaveVReg(*VIdx, LMULLog2, static_cast<unsigned>(Off));
+    return ParseStatus::Success;
+  }
+
+  if (IDVal == ".seh_end_chain") {
+    MCSymbol *ParentSym = nullptr;
+    if (getLexer().isNot(AsmToken::EndOfStatement)) {
+      if (Parser.parseSymbol(ParentSym))
+        return ParseStatus::Failure;
+    }
+    if (ExpectEOL())
+      return ParseStatus::Failure;
+    RTS.emitRISCVWinCFIEndChain(ParentSym);
+    return ParseStatus::Success;
+  }
+
+  // Zero-operand RISC-V64 SEH directives.
+  auto EmitZeroOp = [&](auto Fn) -> ParseStatus {
+    if (ExpectEOL())
+      return ParseStatus::Failure;
+    Fn();
+    return ParseStatus::Success;
+  };
+
+  if (IDVal == ".seh_save_next_c")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFISaveNextC(); });
+  if (IDVal == ".seh_save_next")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFISaveNext(); });
+  if (IDVal == ".seh_set_fp_c")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFISetFPC(); });
+  if (IDVal == ".seh_set_fp")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFISetFP(); });
+  if (IDVal == ".seh_sspush_ra_c")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFISSPushRAC(); });
+  if (IDVal == ".seh_sspush_ra")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFISSPushRA(); });
+  if (IDVal == ".seh_lpad")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFILpad(); });
+  if (IDVal == ".seh_trap_frame")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFITrapFrame(); });
+  if (IDVal == ".seh_pushframe" || IDVal == ".seh_machine_frame")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFIMachineFrame(); });
+  if (IDVal == ".seh_context")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFIContext(); });
+  if (IDVal == ".seh_nop_c")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFINopC(); });
+  if (IDVal == ".seh_nop")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFINop(); });
+  if (IDVal == ".seh_endprologue")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFIPrologEnd(); });
+  if (IDVal == ".seh_clear_unwound_to_call")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFIClearUnwoundToCall(); });
+  if (IDVal == ".seh_startepilogue")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFIEpilogStart(); });
+  if (IDVal == ".seh_endepilogue")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFIEpilogEnd(); });
+  if (IDVal == ".seh_endepilogue_c")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFIEpilogEndRetC(); });
+  if (IDVal == ".seh_endepilogue_w")
+    return EmitZeroOp([&] { RTS.emitRISCVWinCFIEpilogEndRet(); });
 
   return ParseStatus::NoMatch;
 }

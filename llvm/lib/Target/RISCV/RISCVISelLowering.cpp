@@ -42,6 +42,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/IntrinsicsRISCV.h"
+#include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCCodeEmitter.h"
 #include "llvm/MC/MCInstBuilder.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -13495,6 +13496,47 @@ SDValue RISCVTargetLowering::LowerINTRINSIC_WO_CHAIN(SDValue Op,
   case Intrinsic::thread_pointer: {
     EVT PtrVT = getPointerTy(DAG.getDataLayout());
     return DAG.getRegister(RISCV::X4, PtrVT);
+  }
+  case Intrinsic::localaddress: {
+    MachineFunction &MF = DAG.getMachineFunction();
+    MF.getFrameInfo().setFrameAddressIsTaken(true);
+    const RISCVRegisterInfo *RegInfo = Subtarget.getRegisterInfo();
+    Register Reg = RegInfo->getLocalAddressRegister(MF);
+    return DAG.getCopyFromReg(DAG.getEntryNode(), DL, Reg,
+                              Op.getSimpleValueType());
+  }
+  case Intrinsic::eh_recoverfp: {
+    SDValue FnOp = Op.getOperand(1);
+    SDValue IncomingFPOp = Op.getOperand(2);
+    auto *GSD = dyn_cast<GlobalAddressSDNode>(FnOp);
+    auto *Fn = dyn_cast_or_null<Function>(GSD ? GSD->getGlobal() : nullptr);
+    if (!Fn)
+      report_fatal_error(
+          "llvm.eh.recoverfp must take a function as the first argument");
+    if (!Fn->hasPersonalityFn())
+      return IncomingFPOp;
+
+    MachineFunction &MF = DAG.getMachineFunction();
+    MCContext &Ctx = MF.getContext();
+    StringRef FLinkageName = GlobalValue::dropLLVMManglingEscape(Fn->getName());
+    MVT PtrVT = IncomingFPOp.getValueType().getSimpleVT();
+
+    // Compute (IncomingFP + ParentFrameOffset) & ParentFrameAlignMask.
+    // On Windows RISC-V64, IncomingFP (a1) is the EstablisherFrame (CFA /
+    // sp_entry); adding $parent_frame_offset and masking with
+    // $parent_frame_align_mask recovers parent's fp (or BP if realigned).
+    MCSymbol *OffsetSym = Ctx.getOrCreateParentFrameOffsetSymbol(FLinkageName);
+    SDValue ParentFrameOffset = DAG.getNode(
+        ISD::LOCAL_RECOVER, DL, PtrVT, DAG.getMCSymbol(OffsetSym, PtrVT));
+    SDValue Recovered =
+        DAG.getNode(ISD::ADD, DL, PtrVT, IncomingFPOp, ParentFrameOffset);
+
+    MCSymbol *AlignMaskSym = Ctx.getOrCreateSymbol(
+        Ctx.getAsmInfo().getInternalSymbolPrefix() + FLinkageName +
+        "$parent_frame_align_mask");
+    SDValue AlignMask = DAG.getNode(
+        ISD::LOCAL_RECOVER, DL, PtrVT, DAG.getMCSymbol(AlignMaskSym, PtrVT));
+    return DAG.getNode(ISD::AND, DL, PtrVT, Recovered, AlignMask);
   }
   case Intrinsic::riscv_pmul_00:
   case Intrinsic::riscv_pmul_01:
@@ -29523,6 +29565,17 @@ RISCVTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     assert(!Subtarget.is64Bit() &&
            "ReadCounterWide is only to be used on riscv32");
     return emitReadCounterWidePseudo(MI, BB);
+  case RISCV::CATCHRET: {
+    MachineBasicBlock *TargetMBB = MI.getOperand(0).getMBB();
+    const TargetInstrInfo *TII = Subtarget.getInstrInfo();
+    // Windows C++ FH4 catch funclets return the continuation PC in a0 (x10).
+    BuildMI(*BB, MI, MI.getDebugLoc(), TII->get(RISCV::PseudoLLA), RISCV::X10)
+        .addMBB(TargetMBB);
+    TargetMBB->setMachineBlockAddressTaken();
+    MI.addOperand(MachineOperand::CreateReg(RISCV::X10, /*IsDef=*/false,
+                                            /*IsImplicit=*/true));
+    return BB;
+  }
   case RISCV::Select_GPR_Using_CC_GPR:
   case RISCV::Select_GPR_Using_CC_Imm5_Zibi:
   case RISCV::Select_GPR_Using_CC_SImm5_CV:
@@ -31881,6 +31934,10 @@ Register RISCVTargetLowering::getExceptionPointerRegister(
 Register RISCVTargetLowering::getExceptionSelectorRegister(
     ExceptionHandling EH, const Constant *PersonalityFn) const {
   return RISCV::X11;
+}
+
+bool RISCVTargetLowering::needsFixedCatchObjects() const {
+  return Subtarget.isTargetWindows();
 }
 
 bool RISCVTargetLowering::shouldExtendTypeInLibCall(EVT Type) const {
