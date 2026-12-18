@@ -10350,10 +10350,12 @@ SDValue ARMTargetLowering::LowerFSETCC(SDValue Op, SelectionDAG &DAG) const {
 }
 
 SDValue ARMTargetLowering::LowerSPONENTRY(SDValue Op, SelectionDAG &DAG) const {
-  MachineFrameInfo &MFI = DAG.getMachineFunction().getFrameInfo();
+  MachineFunction &MF = DAG.getMachineFunction();
+  MachineFrameInfo &MFI = MF.getFrameInfo();
 
   EVT VT = getPointerTy(DAG.getDataLayout());
   int FI = MFI.CreateFixedObject(4, 0, false);
+  MF.getInfo<ARMFunctionInfo>()->addSPOnEntryFrameIndex(FI);
   return DAG.getFrameIndex(FI, VT);
 }
 

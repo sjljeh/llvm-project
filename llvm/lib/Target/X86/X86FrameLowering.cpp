@@ -3031,7 +3031,7 @@ StackOffset X86FrameLowering::getFrameIndexReference(const MachineFunction &MF,
     uint64_t NumBytes = FrameSize - CSSize;
 
     uint64_t SEHFrameOffset = calculateSetFPREG(MF, NumBytes);
-    if (FI && FI == X86FI->getFAIndex())
+    if (X86FI->isFAIndex(FI))
       return StackOffset::getFixed(-SEHFrameOffset);
 
     // FPDelta is the offset from the "traditional" FP location of the old base

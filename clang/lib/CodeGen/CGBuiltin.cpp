@@ -1806,13 +1806,18 @@ static RValue EmitMSVCRTSetJmp(CodeGenFunction &CGF, MSVCSetJmpKind SJKind,
     Name = SJKind == MSVCSetJmpKind::_setjmp ? "_setjmp" : "_setjmpex";
     Arg1Ty = CGF.Int8PtrTy;
     const llvm::Triple &T = CGF.getTarget().getTriple();
+    SmallVector<llvm::OperandBundleDef, 1> Bundles;
+    if (CGF.CurrentFuncletPad)
+      Bundles.emplace_back("funclet", CGF.CurrentFuncletPad);
     if (T.getArch() == llvm::Triple::aarch64 || T.isARM() || T.isThumb()) {
       Arg1 = CGF.Builder.CreateCall(
-          CGF.CGM.getIntrinsic(Intrinsic::sponentry, CGF.AllocaInt8PtrTy));
-    } else
+          CGF.CGM.getIntrinsic(Intrinsic::sponentry, CGF.AllocaInt8PtrTy), {},
+          Bundles);
+    } else {
       Arg1 = CGF.Builder.CreateCall(
           CGF.CGM.getIntrinsic(Intrinsic::frameaddress, CGF.AllocaInt8PtrTy),
-          llvm::ConstantInt::get(CGF.Int32Ty, 0));
+          {llvm::ConstantInt::get(CGF.Int32Ty, 0)}, Bundles);
+    }
   }
 
   // Mark the call site and declaration with ReturnsTwice.

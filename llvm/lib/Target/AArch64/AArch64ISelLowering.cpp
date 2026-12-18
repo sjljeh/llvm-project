@@ -14092,10 +14092,12 @@ SDValue AArch64TargetLowering::LowerFRAMEADDR(SDValue Op,
 
 SDValue AArch64TargetLowering::LowerSPONENTRY(SDValue Op,
                                               SelectionDAG &DAG) const {
-  MachineFrameInfo &MFI = DAG.getMachineFunction().getFrameInfo();
+  MachineFunction &MF = DAG.getMachineFunction();
+  MachineFrameInfo &MFI = MF.getFrameInfo();
 
   EVT VT = getPointerTy(DAG.getDataLayout());
   int FI = MFI.CreateFixedObject(4, 0, false);
+  MF.getInfo<AArch64FunctionInfo>()->addSPOnEntryFrameIndex(FI);
   return DAG.getFrameIndex(FI, VT);
 }
 

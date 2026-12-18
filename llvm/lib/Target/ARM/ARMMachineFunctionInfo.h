@@ -53,6 +53,9 @@ class ARMFunctionInfo : public MachineFunctionInfo {
   /// ReturnRegsCount - Number of registers used up in the return.
   unsigned ReturnRegsCount = 0;
 
+  /// Fixed frame indices created by LowerSPONENTRY (llvm.sponentry).
+  SmallVector<int, 2> SPOnEntryFrameIndices;
+
   /// HasStackFrame - True if this function has a stack frame. Set by
   /// determineCalleeSaves().
   bool HasStackFrame = false;
@@ -192,6 +195,11 @@ public:
 
   unsigned getArgRegsSaveSize() const { return ArgRegsSaveSize; }
   void setArgRegsSaveSize(unsigned s) { ArgRegsSaveSize = s; }
+
+  void addSPOnEntryFrameIndex(int FI) { SPOnEntryFrameIndices.push_back(FI); }
+  bool isSPOnEntryFrameIndex(int FI) const {
+    return llvm::is_contained(SPOnEntryFrameIndices, FI);
+  }
 
   unsigned getReturnRegsCount() const { return ReturnRegsCount; }
   void setReturnRegsCount(unsigned s) { ReturnRegsCount = s; }

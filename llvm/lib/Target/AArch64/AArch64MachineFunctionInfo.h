@@ -137,6 +137,9 @@ class AArch64FunctionInfo final : public MachineFunctionInfo {
   /// callee-saved registers so LR is saved before __chkstk probes the frame.
   bool WinEHCatchObjsBelowCSR = false;
 
+  /// Fixed frame indices created by LowerSPONENTRY (llvm.sponentry).
+  SmallVector<int, 2> SPOnEntryFrameIndices;
+
   /// SRetReturnReg - sret lowering includes returning the value of the
   /// returned struct in a register. This field holds the virtual register into
   /// which the sret argument is passed.
@@ -345,6 +348,10 @@ public:
   }
   bool hasWinEHCatchObjsBelowCSR() const { return WinEHCatchObjsBelowCSR; }
   void setWinEHCatchObjsBelowCSR(bool s) { WinEHCatchObjsBelowCSR = s; }
+  void addSPOnEntryFrameIndex(int FI) { SPOnEntryFrameIndices.push_back(FI); }
+  bool isSPOnEntryFrameIndex(int FI) const {
+    return llvm::is_contained(SPOnEntryFrameIndices, FI);
+  }
   bool isSplitCSR() const { return IsSplitCSR; }
   void setIsSplitCSR(bool s) { IsSplitCSR = s; }
 

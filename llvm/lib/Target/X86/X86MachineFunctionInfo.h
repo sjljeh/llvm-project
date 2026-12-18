@@ -102,6 +102,12 @@ class X86MachineFunctionInfo : public MachineFunctionInfo {
   /// FrameIndex for return slot.
   int FrameAddrIndex = 0;
 
+  /// FrameIndices created for llvm.frameaddress(0) in functions with WinEH
+  /// funclets (distinct from FrameAddrIndex used by parent-frame references
+  /// like llvm.seh.localunwind) so MachineCSE does not merge parent and
+  /// funclet accesses and funclets resolve them to the funclet's own RSP.
+  SmallVector<int, 2> FuncletFrameAddrIndices;
+
   /// TailCallReturnAddrDelta - The number of bytes by which return address
   /// stack slot is moved as the result of tail call optimization.
   int TailCallReturnAddrDelta = 0;
@@ -248,6 +254,16 @@ public:
 
   int getFAIndex() const { return FrameAddrIndex; }
   void setFAIndex(int Index) { FrameAddrIndex = Index; }
+  void addFuncletFAIndex(int Index) {
+    FuncletFrameAddrIndices.push_back(Index);
+  }
+  bool isFuncletFAIndex(int Index) const {
+    return Index && llvm::is_contained(FuncletFrameAddrIndices, Index);
+  }
+  bool isFAIndex(int Index) const {
+    return Index && (Index == FrameAddrIndex ||
+                     llvm::is_contained(FuncletFrameAddrIndices, Index));
+  }
 
   int getTCReturnAddrDelta() const { return TailCallReturnAddrDelta; }
   void setTCReturnAddrDelta(int delta) {TailCallReturnAddrDelta = delta;}

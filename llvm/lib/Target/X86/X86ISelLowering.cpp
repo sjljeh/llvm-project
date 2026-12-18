@@ -29287,6 +29287,20 @@ SDValue X86TargetLowering::LowerFRAMEADDR(SDValue Op, SelectionDAG &DAG) const {
     // Depth > 0 makes no sense on targets which use Windows unwind codes.  It
     // is not possible to crawl up the stack without looking at the unwind codes
     // simultaneously.
+    // A second non-zero operand requests the parent function's EstablisherFrame
+    // (used by llvm.seh.localunwind -> _local_unwind).
+    bool ForParentFrame =
+        Op.getNumOperands() > 1 && Op.getConstantOperandVal(1) != 0;
+    if (MF.hasEHFunclets() && !ForParentFrame) {
+      // Allocate a distinct fixed frame object per call site so MachineCSE
+      // cannot merge a parent llvm.frameaddress(0) with one inside a funclet,
+      // and so funclets resolve it to their own RSP.
+      unsigned SlotSize = RegInfo->getSlotSize();
+      int FrameAddrIndex = MF.getFrameInfo().CreateFixedObject(
+          SlotSize, /*SPOffset=*/0, /*IsImmutable=*/false);
+      FuncInfo->addFuncletFAIndex(FrameAddrIndex);
+      return DAG.getFrameIndex(FrameAddrIndex, VT);
+    }
     int FrameAddrIndex = FuncInfo->getFAIndex();
     if (!FrameAddrIndex) {
       // Set up a frame object for the return address.

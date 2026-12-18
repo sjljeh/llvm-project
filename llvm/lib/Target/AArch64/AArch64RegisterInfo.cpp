@@ -21,12 +21,14 @@
 #include "MCTargetDesc/AArch64InstPrinter.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/BinaryFormat/Dwarf.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/LiveRegMatrix.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/RegisterScavenging.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
+#include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Function.h"
@@ -1031,6 +1033,14 @@ bool AArch64RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     FrameReg = AArch64::SP;
     Offset = StackOffset::getFixed(MFI.getObjectOffset(FrameIndex) +
                                    (int64_t)MFI.getStackSize());
+  } else if (MF.getInfo<AArch64FunctionInfo>()->isSPOnEntryFrameIndex(
+                 FrameIndex) &&
+             isInWinEHFunclet(MF, MBB)) {
+    // Inside a Win64 ARM64 EH funclet, llvm.sponentry() (used by _setjmpex)
+    // must yield the funclet's own entry SP (SP + FuncletFrameSize), not the
+    // parent function's entry SP.
+    FrameReg = AArch64::SP;
+    Offset = StackOffset::getFixed(TFI->getWinEHFuncletFrameSize(MF));
   } else {
     Offset = TFI->resolveFrameIndexReference(
         MF, FrameIndex, FrameReg, /*PreferFP=*/false, /*ForSimm=*/true);
