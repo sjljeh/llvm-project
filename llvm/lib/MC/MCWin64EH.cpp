@@ -179,7 +179,7 @@ static void EmitAbsDifference16(MCStreamer &Streamer, const MCSymbol *LHS,
 }
 
 static void EmitUnwindCode(MCStreamer &streamer, const MCSymbol *begin,
-                           WinEH::Instruction &inst) {
+                           const WinEH::Instruction &inst) {
   uint8_t b2;
   uint16_t w;
   b2 = (inst.Operation & 0x0F);
@@ -1295,9 +1295,18 @@ static void EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info) {
 
   streamer.emitInt8(numCodes);
 
+  // Windows ntdll!RtlVirtualUnwind and CRT __GSHandlerCheckCommon read
+  // FrameRegister and FrameOffset directly from the leaf (chained) UNWIND_INFO
+  // header without walking UNW_FLAG_CHAININFO. Propagate any active frame
+  // pointer definition from the chained parent chain so chained fragments keep
+  // the right EstablisherFrame and GS cookie frame offset.
+  const WinEH::FrameInfo *FrameSource = info;
+  while (FrameSource && FrameSource->LastFrameInst < 0)
+    FrameSource = FrameSource->ChainedParent;
   uint8_t frame = 0;
-  if (info->LastFrameInst >= 0) {
-    WinEH::Instruction &frameInst = info->Instructions[info->LastFrameInst];
+  if (FrameSource) {
+    const WinEH::Instruction &frameInst =
+        FrameSource->Instructions[FrameSource->LastFrameInst];
     assert(frameInst.Operation == Win64EH::UOP_SetFPReg);
     frame = (frameInst.Register & 0x0F) | (frameInst.Offset & 0xF0);
   }
@@ -1333,13 +1342,10 @@ static void EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info) {
   if (AddPaddingEpilogCode)
     streamer.emitInt16(Win64EH::UOP_Epilog << 8);
 
-  // Emit unwind instructions (in reverse order).
-  size_t numInst = info->Instructions.size();
-  for (size_t c = 0; c < numInst; ++c) {
-    WinEH::Instruction inst = info->Instructions.back();
-    info->Instructions.pop_back();
+  // Emit unwind instructions (in reverse order). Keep info->Instructions
+  // intact so chained child fragments can inspect ChainedParent's LastFrameInst.
+  for (const WinEH::Instruction &inst : llvm::reverse(info->Instructions))
     EmitUnwindCode(streamer, info->Begin, inst);
-  }
 
   // For alignment purposes, the instruction array will always have an even
   // number of entries, with the final entry potentially unused (in which case

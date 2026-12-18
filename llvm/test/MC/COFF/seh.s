@@ -99,8 +99,8 @@
 // CHECK-NEXT:         ChainInfo
 // CHECK-NEXT:       ]
 // CHECK-NEXT:       PrologSize: 0
-// CHECK-NEXT:       FrameRegister: -
-// CHECK-NEXT:       FrameOffset: -
+// CHECK-NEXT:       FrameRegister: RBX
+// CHECK-NEXT:       FrameOffset: 0x0
 // CHECK-NEXT:       UnwindCodeCount: 0
 // CHECK-NEXT:       UnwindCodes [
 // CHECK-NEXT:       ]
