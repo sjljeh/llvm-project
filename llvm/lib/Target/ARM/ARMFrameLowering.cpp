@@ -1211,7 +1211,9 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
   if (!IsFunclet && PushPopSplit == ARMSubtarget::SplitR11WindowsSEH && HasFP)
     NeedsWinCFIStackAlloc = false;
 
+  bool EmittedWindowsStackProbe = false;
   if (STI.isTargetWindows() && WindowsRequiresStackProbe(MF, NumBytes)) {
+    EmittedWindowsStackProbe = true;
     uint32_t NumWords = NumBytes >> 2;
 
     if (NumWords < 65536) {
@@ -1275,6 +1277,14 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
     if (NeedsWinCFIStackAlloc) {
       SEH = BuildMI(MF, dl, TII.get(ARM::SEH_StackAlloc))
                 .addImm(NumBytes)
+                .addImm(/*Wide=*/1)
+                .setMIFlags(MachineInstr::FrameSetup);
+      MBB.insertAfter(Instr, SEH);
+    } else if (NeedsWinCFI) {
+      // FP (r11) was already saved via SEH_SaveSP; emit SEH_Nop for the SP
+      // decrement so bl __chkstk and sub.w sp, sp, r4 stay inside the SEH
+      // prologue before SEH_PrologEnd.
+      SEH = BuildMI(MF, dl, TII.get(ARM::SEH_Nop))
                 .addImm(/*Wide=*/1)
                 .setMIFlags(MachineInstr::FrameSetup);
       MBB.insertAfter(Instr, SEH);
@@ -1372,7 +1382,9 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
   // instructions below don't need to be replayed to unwind the stack.
   if (NeedsWinCFI && MBBI != MBB.begin()) {
     MachineBasicBlock::iterator End = MBBI;
-    if (!IsFunclet && HasFP && PushPopSplit == ARMSubtarget::SplitR11WindowsSEH)
+    if (!IsFunclet && HasFP &&
+        PushPopSplit == ARMSubtarget::SplitR11WindowsSEH &&
+        !EmittedWindowsStackProbe)
       End = AfterPush;
     insertSEHRange(MBB, {}, End, TII, MachineInstr::FrameSetup);
     BuildMI(MBB, End, dl, TII.get(ARM::SEH_PrologEnd))

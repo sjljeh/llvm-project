@@ -17,10 +17,13 @@
 ; CHECK-NEXT:         .seh_save_regs_w        {r11, lr}
 ; CHECK-NEXT:         mov     r11, sp
 ; CHECK-NEXT:         .seh_save_sp    r11
-; CHECK-NEXT:         .seh_endprologue
 ; CHECK-NEXT:         movw    r4, #1254
+; CHECK-NEXT:         .seh_nop_w
 ; CHECK-NEXT:         bl      __chkstk
+; CHECK-NEXT:         .seh_nop_w
 ; CHECK-NEXT:         sub.w   sp, sp, r4
+; CHECK-NEXT:         .seh_nop_w
+; CHECK-NEXT:         .seh_endprologue
 ; CHECK-NEXT:         mov     r4, sp
 ; CHECK-NEXT:         bfc     r4, #0, #4
 ; CHECK-NEXT:         mov     sp, r4
@@ -76,10 +79,13 @@ declare arm_aapcs_vfpcc void @other(i32 noundef, ptr noundef, ptr noundef)
 ; CHECK-NEXT:         .seh_save_regs_w        {r11, lr}
 ; CHECK-NEXT:         mov     r11, sp
 ; CHECK-NEXT:         .seh_save_sp    r11
-; CHECK-NEXT:         .seh_endprologue
 ; CHECK-NEXT:         movw    r4, #1256
+; CHECK-NEXT:         .seh_nop_w
 ; CHECK-NEXT:         bl      __chkstk
+; CHECK-NEXT:         .seh_nop_w
 ; CHECK-NEXT:         sub.w   sp, sp, r4
+; CHECK-NEXT:         .seh_nop_w
+; CHECK-NEXT:         .seh_endprologue
 ; CHECK-NEXT:         mov     r4, sp
 ; CHECK-NEXT:         bfc     r4, #0, #4
 ; CHECK-NEXT:         mov     sp, r4
@@ -131,10 +137,13 @@ entry:
 ; CHECK-NEXT:         .seh_save_regs_w        {r11, lr}
 ; CHECK-NEXT:         mov     r11, sp
 ; CHECK-NEXT:         .seh_save_sp    r11
-; CHECK-NEXT:         .seh_endprologue
 ; CHECK-NEXT:         movw    r4, #1257
+; CHECK-NEXT:         .seh_nop_w
 ; CHECK-NEXT:         bl      __chkstk
+; CHECK-NEXT:         .seh_nop_w
 ; CHECK-NEXT:         sub.w   sp, sp, r4
+; CHECK-NEXT:         .seh_nop_w
+; CHECK-NEXT:         .seh_endprologue
 ; CHECK-NEXT:         mov     r4, sp
 ; CHECK-NEXT:         bfc     r4, #0, #4
 ; CHECK-NEXT:         mov     sp, r4

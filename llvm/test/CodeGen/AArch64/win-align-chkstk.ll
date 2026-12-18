@@ -19,10 +19,13 @@ declare dso_local void @other(ptr noundef)
 ; CHECK-NEXT: .seh_save_fplr 8
 ; CHECK-NEXT: add x29, sp, #8
 ; CHECK-NEXT: .seh_add_fp 8
-; CHECK-NEXT: .seh_endprologue
 ; CHECK-NEXT: mov x15, #513
+; CHECK-NEXT: .seh_nop
 ; CHECK-NEXT: bl __chkstk
+; CHECK-NEXT: .seh_nop
 ; CHECK-NEXT: sub sp, sp, x15, lsl #4
+; CHECK-NEXT: .seh_nop
+; CHECK-NEXT: .seh_endprologue
 ; CHECK-NEXT: add x15, sp, #16
 ; CHECK-NEXT: and sp, x15, #0xffffffffffffffe0
 
@@ -43,10 +46,13 @@ entry:
 ; CHECK-NEXT: .seh_save_fplr 8
 ; CHECK-NEXT: add x29, sp, #8
 ; CHECK-NEXT: .seh_add_fp 8
-; CHECK-NEXT: .seh_endprologue
 ; CHECK-NEXT: mov x15, #1533
+; CHECK-NEXT: .seh_nop
 ; CHECK-NEXT: bl __chkstk
+; CHECK-NEXT: .seh_nop
 ; CHECK-NEXT: sub sp, sp, x15, lsl #4
+; CHECK-NEXT: .seh_nop
+; CHECK-NEXT: .seh_endprologue
 ; CHECK-NEXT: mov x16, #8176
 ; CHECK-NEXT: add x15, sp, x16
 ; CHECK-NEXT: and sp, x15, #0xffffffffffffe000

@@ -804,17 +804,6 @@ void AArch64PrologueEmitter::emitPrologue() {
     ++AfterGPRSavesI;
   }
 
-  // For funclets the FP belongs to the containing function. Only set up FP if
-  // we actually need to.
-  if (!IsFunclet && HasFP)
-    emitFramePointerSetup(AfterGPRSavesI, DL, FixedObject);
-
-  // Now emit the moves for whatever callee saved regs we have (including FP,
-  // LR if those are saved). Frame instructions for SVE register are emitted
-  // later, after the instruction which actually save SVE regs.
-  if (EmitAsyncCFI)
-    emitCalleeSavedGPRLocations(AfterGPRSavesI);
-
   // Alignment is required for the parent frame, not the funclet
   const bool NeedsRealignment =
       NumBytes && !IsFunclet && RegInfo.hasStackRealignment(MF);
@@ -822,8 +811,23 @@ void AArch64PrologueEmitter::emitPrologue() {
       (NeedsRealignment && MFI.getMaxAlign() > Align(16))
           ? MFI.getMaxAlign().value() - 16
           : 0;
+  const bool NeedsStackProbe =
+      AFL.windowsRequiresStackProbe(MF, NumBytes + RealignmentPadding);
 
-  if (AFL.windowsRequiresStackProbe(MF, NumBytes + RealignmentPadding))
+  // For funclets the FP belongs to the containing function. Only set up FP if
+  // we actually need to. If a Windows stack probe follows, defer SEH_PrologEnd
+  // until after __chkstk and the SP decrement so STATUS_STACK_OVERFLOW inside
+  // __chkstk unwinds within the prologue without invoking /GS or EH handlers.
+  if (!IsFunclet && HasFP)
+    emitFramePointerSetup(AfterGPRSavesI, DL, FixedObject, NeedsStackProbe);
+
+  // Now emit the moves for whatever callee saved regs we have (including FP,
+  // LR if those are saved). Frame instructions for SVE register are emitted
+  // later, after the instruction which actually save SVE regs.
+  if (EmitAsyncCFI)
+    emitCalleeSavedGPRLocations(AfterGPRSavesI);
+
+  if (NeedsStackProbe)
     emitWindowsStackProbe(AfterGPRSavesI, DL, NumBytes, RealignmentPadding);
 
   StackOffset NonSVELocalsSize = StackOffset::getFixed(NumBytes);
@@ -1068,7 +1072,7 @@ void AArch64PrologueEmitter::emitEmptyStackFramePrologue(
 
 void AArch64PrologueEmitter::emitFramePointerSetup(
     MachineBasicBlock::iterator MBBI, const DebugLoc &DL,
-    unsigned FixedObject) {
+    unsigned FixedObject, bool DeferWinCFIPrologEnd) {
   int64_t FPOffset = AFI->getCalleeSaveBaseToFrameRecordOffset();
   if (CombineSPBump)
     FPOffset += AFI->getLocalStackSize();
@@ -1110,7 +1114,7 @@ void AArch64PrologueEmitter::emitFramePointerSetup(
     emitFrameOffset(MBB, MBBI, DL, AArch64::FP, AArch64::SP,
                     StackOffset::getFixed(FPOffset), TII,
                     MachineInstr::FrameSetup, false, NeedsWinCFI, &HasWinCFI);
-    if (NeedsWinCFI && HasWinCFI) {
+    if (NeedsWinCFI && HasWinCFI && !DeferWinCFIPrologEnd) {
       BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_PrologEnd))
           .setMIFlag(MachineInstr::FrameSetup);
       // After setting up the FP, the rest of the prolog doesn't need to be
@@ -1135,7 +1139,7 @@ void AArch64PrologueEmitter::emitDefineCFAWithFP(
 
 void AArch64PrologueEmitter::emitWindowsStackProbe(
     MachineBasicBlock::iterator MBBI, const DebugLoc &DL, int64_t &NumBytes,
-    int64_t RealignmentPadding) const {
+    int64_t RealignmentPadding) {
   if (AFI->getSVECalleeSavedStackSize())
     report_fatal_error("SVE callee saves not yet supported with stack probing");
 
@@ -1200,7 +1204,7 @@ void AArch64PrologueEmitter::emitWindowsStackProbe(
     // This is at most two instructions, MOVZ followed by MOVK.
     // TODO: Fix to use multiple stack alloc unwind codes for stacks
     // exceeding 256MB in size.
-    if (NumBytes >= (1 << 28))
+    if ((!HasFP || IsFunclet) && NumBytes >= (1 << 28))
       report_fatal_error("Stack size cannot exceed 256MB for stack "
                          "unwinding purposes");
 
@@ -1294,9 +1298,22 @@ void AArch64PrologueEmitter::emitWindowsStackProbe(
       .setMIFlags(MachineInstr::FrameSetup);
   if (NeedsWinCFI) {
     HasWinCFI = true;
-    BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_StackAlloc))
-        .addImm(NumBytes)
-        .setMIFlag(MachineInstr::FrameSetup);
+    if (!IsFunclet && HasFP) {
+      // FP was already established via SEH_AddFP / SEH_SetFP, which restores
+      // SP from FP on unwind. Keep __chkstk and the SP decrement inside the
+      // SEH prologue so STATUS_STACK_OVERFLOW inside __chkstk unwinds with
+      // ControlPc < PrologEnd without invoking /GS or EH handlers on
+      // uninitialized or unprobed stack slots.
+      BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_Nop))
+          .setMIFlag(MachineInstr::FrameSetup);
+      BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_PrologEnd))
+          .setMIFlag(MachineInstr::FrameSetup);
+      NeedsWinCFI = false;
+    } else {
+      BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_StackAlloc))
+          .addImm(NumBytes)
+          .setMIFlag(MachineInstr::FrameSetup);
+    }
   }
   NumBytes = 0;
 

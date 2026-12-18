@@ -55,9 +55,13 @@ define i32 @realigned_stack_probe(i1 %skip) uwtable {
 ; ASM-NEXT: .seh_proc realigned_stack_probe
 ; ASM: add x29, sp, #8
 ; ASM-NEXT: .seh_add_fp 8
-; ASM-NEXT: .seh_endprologue
-; ASM: bl __chkstk
+; ASM-NEXT: mov x15, #517
+; ASM-NEXT: .seh_nop
+; ASM-NEXT: bl __chkstk
+; ASM-NEXT: .seh_nop
 ; ASM-NEXT: sub sp, sp, x15, lsl #4
+; ASM-NEXT: .seh_nop
+; ASM-NEXT: .seh_endprologue
 ; ASM: and sp,
 ; ASM: bl work
 ; ASM: .seh_startepilogue
@@ -67,8 +71,11 @@ define i32 @realigned_stack_probe(i1 %skip) uwtable {
 ; UNWIND: Function: realigned_stack_probe +0xC
 ; UNWIND: FunctionLength: 60
 ; UNWIND: EpiloguePacked: Yes
-; UNWIND-NEXT: EpilogueOffset: 0
+; UNWIND-NEXT: EpilogueOffset: 3
 ; UNWIND: Prologue [
+; UNWIND-NEXT: 0xe3                ; nop
+; UNWIND-NEXT: 0xe3                ; nop
+; UNWIND-NEXT: 0xe3                ; nop
 ; UNWIND-NEXT: 0xe201              ; add fp, sp, #8
 ; UNWIND-NEXT: 0x41                ; stp x29, x30, [sp, #8]
 ; UNWIND-NEXT: 0xd523              ; str x28, [sp, #-32]!

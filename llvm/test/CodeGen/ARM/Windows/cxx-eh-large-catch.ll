@@ -72,9 +72,11 @@ ret.catch:
 ; CHECK-NEXT:  .seh_save_regs_w {r11, lr}
 ; CHECK-NEXT:  mov r11, sp
 ; CHECK-NEXT:  .seh_save_sp r11
-; CHECK-NEXT:  .seh_endprologue
 ; CHECK:       bl __chkstk
-; CHECK:       sub.w sp, sp, r4
+; CHECK-NEXT:  .seh_nop_w
+; CHECK-NEXT:  sub.w sp, sp, r4
+; CHECK-NEXT:  .seh_nop_w
+; CHECK-NEXT:  .seh_endprologue
 ; CHECK:       bfc r4, #0, #6
 ; CHECK:       $cppxdata$eh_realign_and_large_catch:
 ; CHECK:       .long -524320 @ UnwindHelp
@@ -84,5 +86,5 @@ ret.catch:
 ; UNWIND: ByteCodeLength: 16
 ; UNWIND: Routine: __CxxFrameHandler3
 ; UNWIND: Function: eh_realign_and_large_catch
-; UNWIND: ByteCodeLength: 8
+; UNWIND: ByteCodeLength: 12
 ; UNWIND: Routine: __CxxFrameHandler3
