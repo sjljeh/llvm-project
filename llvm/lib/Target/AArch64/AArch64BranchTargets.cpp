@@ -217,14 +217,36 @@ void AArch64BranchTargetsImpl::addBTI(MachineBasicBlock &MBB, bool CouldCall,
   unsigned HintNum = getBTIHintNum(CouldCall, CouldJump);
   auto MBBI = getFirstExecutableInstr(MBB);
 
+  // PATCHABLE_FUNCTION_ENTER sits before the prologue setup instructions when
+  // patchable-function-entry is enabled. Look past it to locate the actual
+  // prologue start so we know whether BTI belongs inside the WinCFI prologue
+  // (and whether a zero-NOP entry leaves PACI[AB]SP as the first instruction).
+  auto FirstPrologI = MBBI;
+  bool SkippedZeroSizePatchableEntry = false;
+  if (FirstPrologI != MBB.end() &&
+      FirstPrologI->getOpcode() == TargetOpcode::PATCHABLE_FUNCTION_ENTER) {
+    const Function &F = MBB.getParent()->getFunction();
+    if (F.hasFnAttribute("patchable-function-entry") &&
+        F.getFnAttributeAsParsedInteger("patchable-function-entry", 1) == 0)
+      SkippedZeroSizePatchableEntry = true;
+    ++FirstPrologI;
+    while (FirstPrologI != MBB.end() &&
+           (FirstPrologI->isMetaInstruction() ||
+            FirstPrologI->getOpcode() == AArch64::EMITBKEY ||
+            FirstPrologI->getOpcode() == AArch64::EMITNONHINTED))
+      ++FirstPrologI;
+  }
+
   // PACI[AB]SP(PC)? are implicitly BTI c so insertion of a BTI can be skipped
-  // in this case. Depending on the runtime value of SCTLR_EL1.BT[01], they are
-  // not equivalent to a BTI jc, which still requires an additional BTI.
-  if (MBBI != MBB.end() && ((HintNum & BTIMask) == BTIC) &&
-      (MBBI->getOpcode() == AArch64::PACIASP ||
-       MBBI->getOpcode() == AArch64::PACIBSP ||
-       MBBI->getOpcode() == AArch64::PACIASPPC ||
-       MBBI->getOpcode() == AArch64::PACIBSPPC))
+  // when PACI[AB]SP(PC)? is the first instruction executed at entry. Depending
+  // on the runtime value of SCTLR_EL1.BT[01], they are not equivalent to a
+  // BTI jc, which still requires an additional BTI.
+  auto EntryI = SkippedZeroSizePatchableEntry ? FirstPrologI : MBBI;
+  if (EntryI != MBB.end() && ((HintNum & BTIMask) == BTIC) &&
+      (EntryI->getOpcode() == AArch64::PACIASP ||
+       EntryI->getOpcode() == AArch64::PACIBSP ||
+       EntryI->getOpcode() == AArch64::PACIASPPC ||
+       EntryI->getOpcode() == AArch64::PACIBSPPC))
     return;
 
   const AArch64InstrInfo *TII = Subtarget->getInstrInfo();
@@ -236,8 +258,8 @@ void AArch64BranchTargetsImpl::addBTI(MachineBasicBlock &MBB, bool CouldCall,
                           .getInstr();
 
   // Keep BTI and its unwind opcode together in the SEH prologue.
-  if (HasWinCFI && MBBI != MBB.end() &&
-      MBBI->getFlag(MachineInstr::FrameSetup)) {
+  if (HasWinCFI && FirstPrologI != MBB.end() &&
+      FirstPrologI->getFlag(MachineInstr::FrameSetup)) {
     BTI->setFlag(MachineInstr::FrameSetup);
     auto AfterBTI = std::next(MachineBasicBlock::iterator(BTI));
     BuildMI(MBB, AfterBTI, DL, TII->get(AArch64::SEH_Nop))
