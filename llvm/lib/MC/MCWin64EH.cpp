@@ -1047,6 +1047,32 @@ static void EmitUnwindInfoV3(
   // fragments, with Fragment 0 carrying the prolog (and exception handler +
   // inline handler data, if any) and subsequent fragments chaining to
   // Fragment 0 via UNW_ChainInfo.
+  //
+  // FrameHandler4 (FuncInfo4) encodes IP-to-state deltas and non-RVA
+  // continuations relative to each .pdata fragment's StartAddress, so an
+  // unannounced MC-only chained split that WinException did not record in
+  // SeparatedIPToStateMap would silently corrupt C++ EH state lookup at
+  // runtime. Diagnose instead of emitting broken metadata.
+  if (!ResumeContinuation) {
+    const WinEH::FrameInfo *RootInfo = Info;
+    while (RootInfo->ChainedParent)
+      RootInfo = RootInfo->ChainedParent;
+    if (RootInfo->ExceptionHandler) {
+      StringRef HandlerName = RootInfo->ExceptionHandler->getName();
+      if (HandlerName == "__CxxFrameHandler4" ||
+          HandlerName == "__GSHandlerCheck_EH4") {
+        Context.reportError(
+            Info->FunctionLoc,
+            "Unwind v3 MC-level chained split is incompatible with "
+            "__CxxFrameHandler4 metadata in " +
+                Info->Function->getName());
+        MCSymbol *Sym = Context.createTempSymbol();
+        Streamer.emitLabel(Sym);
+        Info->Symbol = Sym;
+        return;
+      }
+    }
+  }
   const MCSymbol *CurBeginSym = Info->Begin;
   size_t Idx = 0;
 

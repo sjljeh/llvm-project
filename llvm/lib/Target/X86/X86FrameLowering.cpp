@@ -76,15 +76,67 @@ llvm::estimateWinX64UnwindBlockAlignBytes(const MachineBasicBlock &MBB) {
   return MaxPadding;
 }
 
+static bool inlineAsmHasUnboundedDirective(const char *Str,
+                                           const MCAsmInfo &MAI) {
+  StringRef Sep = MAI.getSeparatorString();
+  StringRef Comment = MAI.getCommentString();
+  bool AtStmtStart = true;
+  for (; *Str; ++Str) {
+    if (*Str == '\n') {
+      AtStmtStart = true;
+      continue;
+    }
+    if (!Sep.empty() && strncmp(Str, Sep.data(), Sep.size()) == 0) {
+      Str += Sep.size() - 1;
+      AtStmtStart = true;
+      continue;
+    }
+    if (!Comment.empty() && strncmp(Str, Comment.data(), Comment.size()) == 0) {
+      while (*Str && *Str != '\n')
+        ++Str;
+      if (!*Str)
+        break;
+      AtStmtStart = true;
+      continue;
+    }
+    if (!AtStmtStart || std::isspace(static_cast<unsigned char>(*Str)))
+      continue;
+    // Scan the leading token to distinguish labels ("foo:" / ".Lfoo:") from
+    // assembler directives (".rept", ".space", ".fill", ".zero", ".align", ...).
+    const char *P = Str;
+    while (*P && !std::isspace(static_cast<unsigned char>(*P)) && *P != ':' &&
+           *P != '\n' &&
+           (Sep.empty() || strncmp(P, Sep.data(), Sep.size()) != 0))
+      ++P;
+    if (*P == ':') {
+      // Label definition; a directive may still follow on the same line.
+      Str = P;
+      continue;
+    }
+    if (*Str == '.')
+      return true;
+    AtStmtStart = false;
+  }
+  return false;
+}
+
 unsigned llvm::estimateWinX64UnwindInstBytes(const MachineInstr &MI,
                                              const TargetInstrInfo &TII,
                                              const MCAsmInfo &MAI) {
   // Architectural maximum instruction length on x86-64 is 15 bytes.
   static constexpr unsigned MaxX86InstBytes = 15;
+  // Unbounded inline-asm directives (.rept, .space N, fill, .fill, .zero,
+  // .align, etc.) cannot be accurately sized in MachineIR; charge 32 KiB so
+  // both Unwind V2 (4 KB limit) and Unwind V3 (32 KB limit) split in MachineIR
+  // before WinException emits FH4 metadata.
+  static constexpr unsigned UnboundedAsmDirectiveBytes = 32768;
   if (MI.isInlineAsm()) {
     const char *AsmStr =
         MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
-    return TII.getInlineAsmLength(AsmStr, MAI, MaxX86InstBytes);
+    unsigned Len = TII.getInlineAsmLength(AsmStr, MAI, MaxX86InstBytes);
+    if (inlineAsmHasUnboundedDirective(AsmStr, MAI))
+      Len = std::max(Len, UnboundedAsmDirectiveBytes);
+    return Len;
   }
   if (MI.getOpcode() == TargetOpcode::PATCHABLE_FUNCTION_ENTER) {
     const Function &F = MI.getParent()->getParent()->getFunction();

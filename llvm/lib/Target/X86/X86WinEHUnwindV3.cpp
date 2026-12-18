@@ -48,6 +48,7 @@ STATISTIC(SubFragmentSplits,
 static constexpr unsigned MaxV3PrologOps = 31;
 static constexpr unsigned MaxV3Epilogs = 7;
 static constexpr unsigned MaxV3EpilogOps = 31;
+static constexpr unsigned MaxV3PayloadBytes = 255 * 2;
 
 /// Approximate byte distance between an epilog and its fragment tail beyond
 /// which the funclet is split into a new chained sub-fragment. The V3
@@ -97,6 +98,7 @@ namespace {
 struct EpilogSplitPoint {
   MachineInstr *BeginEpilog;
   unsigned ApproxBytePos;
+  unsigned OpCount;
 };
 
 /// Per-funclet analysis results.
@@ -195,10 +197,12 @@ static FuncletInfo analyzeFunclet(MachineFunction &MF,
         LLVM_DEBUG(dbgs() << "  epilog " << Info.Epilogs.size()
                           << " begins at approx byte position " << ApproxBytePos
                           << "\n");
-        Info.Epilogs.push_back({&MI, ApproxBytePos});
+        Info.Epilogs.push_back({&MI, ApproxBytePos, /*OpCount=*/0});
         break;
       case X86::SEH_EndEpilogue:
         InEpilog = false;
+        if (!Info.Epilogs.empty())
+          Info.Epilogs.back().OpCount = CurrentEpilogOpCount;
         Info.MaxEpilogOpCount =
             std::max(Info.MaxEpilogOpCount, CurrentEpilogOpCount);
         break;
@@ -305,10 +309,15 @@ static bool runX86WinEHUnwindV3(MachineFunction &MF) {
     };
 
     unsigned EpilogsInFragment = 0;
+    // Conservative upper bound on V3 payload bytes in the current fragment:
+    // 1 byte for optional LARGE header + up to 7 bytes per prolog op (2B IP +
+    // 5B worst-case ALLOC_HUGE WOD), plus 7 + 7 * OpCount per epilog.
+    unsigned FragmentPayloadBytes = 1 + 7 * Info.PrologOpCount;
     const EpilogSplitPoint *LastEpilog = nullptr;
     [[maybe_unused]] unsigned LastEpilogIdx = 0;
     for (unsigned Idx = 0; Idx < Info.Epilogs.size(); ++Idx) {
       const EpilogSplitPoint &Epilog = Info.Epilogs[Idx];
+      unsigned EpilogPayloadBytes = 7 + 7 * Epilog.OpCount;
       // If adding this epilog would exceed a fragment limit or is too far, end
       // the current fragment after the previous epilog and start a new one.
       if (EpilogsInFragment > 0) {
@@ -316,12 +325,16 @@ static bool runX86WinEHUnwindV3(MachineFunction &MF) {
         bool ExceedsDistance =
             Epilog.ApproxBytePos - LastEpilog->ApproxBytePos >=
             EpilogDistanceThreshold;
-        if (ExceedsEpilogCount || ExceedsDistance) {
+        bool ExceedsPayload =
+            FragmentPayloadBytes + EpilogPayloadBytes > MaxV3PayloadBytes;
+        if (ExceedsEpilogCount || ExceedsDistance || ExceedsPayload) {
           LLVM_DEBUG({
             dbgs() << "  splitting after epilog " << LastEpilogIdx
                    << " because adding epilog " << Idx << " would exceed the ";
             if (ExceedsEpilogCount)
               dbgs() << "7-epilog-per-fragment limit\n";
+            else if (ExceedsPayload)
+              dbgs() << "510-byte V3 payload limit\n";
             else
               dbgs() << "epilog distance threshold (gap from previous epilog "
                         "at "
@@ -330,9 +343,11 @@ static bool runX86WinEHUnwindV3(MachineFunction &MF) {
           });
           SplitAfter(*LastEpilog);
           EpilogsInFragment = 0;
+          FragmentPayloadBytes = 0;
         }
       }
       EpilogsInFragment++;
+      FragmentPayloadBytes += EpilogPayloadBytes;
       LastEpilog = &Epilog;
       LastEpilogIdx = Idx;
     }
