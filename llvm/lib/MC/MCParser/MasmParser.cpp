@@ -44,6 +44,7 @@
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
 #include "llvm/MC/MCParser/MasmParser.h"
 #include "llvm/MC/MCSection.h"
+#include "llvm/MC/MCSectionCOFF.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCSymbolCOFF.h"
@@ -464,7 +465,14 @@ private:
   };
   StringMap<PendingPublicInfo> PendingPublics;
   SmallVector<std::string, 8> PendingPublicOrder;
-  SmallVector<std::string, 4> PendingSafeSEHSymbols;
+  struct PendingSafeSEHInfo {
+    std::string Name;
+    SMLoc Loc;
+  };
+  SmallVector<PendingSafeSEHInfo, 4> PendingSafeSEHSymbols;
+  /// Canonical keys of identifiers declared with PROC / NEAR / FAR in EXTERN
+  /// or EXTERNDEF directives (used alongside Prototypes to validate .SAFESEH).
+  StringSet<> DeclaredProcs;
 
   /// Pending EXTERNDEF declarations: promoted to PUBLIC if defined,
   /// materialized as EXTERN if referenced, omitted if neither.
@@ -685,8 +693,8 @@ public:
       StringRef Name, MasmCallingConv CC,
       std::optional<unsigned> ParamBytes = std::nullopt) override;
   MCSymbol *resolveIdentifierSymbol(StringRef Name) override;
-  void addPendingSafeSEHSymbol(StringRef Name) override {
-    PendingSafeSEHSymbols.push_back(Name.str());
+  void addPendingSafeSEHSymbol(StringRef Name, SMLoc Loc) override {
+    PendingSafeSEHSymbols.push_back({Name.str(), Loc});
   }
   bool consumePendingPublic(StringRef Name, MasmCallingConv *OutCC = nullptr,
                             bool *HasExplicitCC = nullptr) override;
@@ -1707,8 +1715,25 @@ void MasmParser::exitProcedure() {
 
 void MasmParser::resolvePendingGlobalLabels() {
   flushPendingPublics();
-  for (const std::string &SafeSEHName : PendingSafeSEHSymbols) {
-    MCSymbol *Sym = resolveIdentifierSymbol(SafeSEHName);
+  for (const PendingSafeSEHInfo &SafeSEH : PendingSafeSEHSymbols) {
+    std::string Key = identifierKey(SafeSEH.Name);
+    bool IsDeclaredProc =
+        Prototypes.contains(Key) || DeclaredProcs.contains(Key);
+    MCSymbol *Sym = lookupSymbolCaseAware(SafeSEH.Name);
+    bool Valid = IsDeclaredProc && Sym && !Sym->isVariable();
+    if (Valid && Sym->isDefined() &&
+        Ctx.getObjectFileType() == MCContext::IsCOFF) {
+      const auto *COFFSec =
+          static_cast<const MCSectionCOFF *>(&Sym->getSection());
+      if (!(COFFSec->getCharacteristics() & COFF::IMAGE_SCN_MEM_EXECUTE))
+        Valid = false;
+    }
+    if (!Valid) {
+      printError(SafeSEH.Loc,
+                 ".SAFESEH argument must be a PROC in an executable segment: " +
+                     SafeSEH.Name);
+      continue;
+    }
     Out.emitCOFFSafeSEH(Sym);
   }
   PendingSafeSEHSymbols.clear();
@@ -6554,9 +6579,14 @@ bool MasmParser::parseDirectiveExtern() {
     std::string Key = identifierKey(Name);
     if (HasDataType)
       KnownType[Key] = Type;
+    else
+      DeclaredProcs.insert(Key);
 
     MCSymbol *Sym = getOrCreateDecoratedSymbol(Name, CC);
     setCOFFSymbolExternal(getContext(), Sym, true);
+    if (!HasDataType && Ctx.getObjectFileType() == MCContext::IsCOFF)
+      static_cast<MCSymbolCOFF *>(Sym)->setType(
+          COFF::IMAGE_SYM_DTYPE_FUNCTION << COFF::SCT_COMPLEX_TYPE_SHIFT);
     getStreamer().emitSymbolAttribute(Sym, MCSA_Extern);
 
     return false;
@@ -6597,6 +6627,8 @@ bool MasmParser::parseDirectiveExternDef() {
     std::string Key = identifierKey(Name);
     if (HasDataType)
       KnownType[Key] = Type;
+    else
+      DeclaredProcs.insert(Key);
 
     auto DecIt = DecoratedSymbols.find(Key);
     if (DecIt != DecoratedSymbols.end()) {

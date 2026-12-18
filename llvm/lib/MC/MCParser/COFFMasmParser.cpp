@@ -2105,11 +2105,12 @@ bool COFFMasmParser::parseDirectiveAssume(StringRef Directive, SMLoc Loc) {
 
 bool COFFMasmParser::parseDirectiveSafeSEH(StringRef Directive, SMLoc Loc) {
   StringRef Name;
+  SMLoc NameLoc = getTok().getLoc();
   if (getParser().parseIdentifier(Name))
     return TokError("expected identifier in directive");
   if (parseEOL())
     return addErrorSuffix(" in '" + Twine(Directive) + "' directive");
-  cast<MCMasmParser>(getParser()).addPendingSafeSEHSymbol(Name);
+  cast<MCMasmParser>(getParser()).addPendingSafeSEHSymbol(Name, NameLoc);
   return false;
 }
 
