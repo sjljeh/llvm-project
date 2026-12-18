@@ -262,8 +262,10 @@ public:
     isExternal = s.isExternal();
   }
 
-  DefinedAbsolute(const COFFLinkerContext &c, StringRef n, uint64_t v)
-      : Defined(DefinedAbsoluteKind, n), va(v), ctx(c) {}
+  DefinedAbsolute(const COFFLinkerContext &c, StringRef n, uint64_t v,
+                  bool isForceUnresolved = false)
+      : Defined(DefinedAbsoluteKind, n), va(v), ctx(c),
+        isForceUnresolved(isForceUnresolved) {}
 
   static bool classof(const Symbol *s) {
     return s->kind() == DefinedAbsoluteKind;
@@ -272,10 +274,12 @@ public:
   uint64_t getRVA();
   void setVA(uint64_t v) { va = v; }
   uint64_t getVA() const { return va; }
+  bool isForceUnresolvedSymbol() const { return isForceUnresolved; }
 
 private:
   uint64_t va;
   const COFFLinkerContext &ctx;
+  bool isForceUnresolved = false;
 };
 
 // This symbol is used for linker-synthesized symbols like __ImageBase and

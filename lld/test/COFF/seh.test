@@ -3,7 +3,7 @@
 # RUN: llvm-objdump -s %t.exe | FileCheck %s
 
 # CHECK: Contents of section .rdata:
-# CHECK:  1000 00200000 02200000
+# CHECK:  2000 00100000 02100000
 
 --- !COFF
 header:
@@ -11,7 +11,7 @@ header:
   Characteristics: [  ]
 sections:
   - Name:            .text
-    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_READ ]
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
     Alignment:       1
     SectionData:     0000000000000000
   - Name:            .sxdata

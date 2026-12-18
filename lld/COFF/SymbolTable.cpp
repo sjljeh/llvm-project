@@ -515,7 +515,8 @@ void SymbolTable::resolveRemainingUndefines(std::vector<Undefined *> &aliases) {
     // Remaining undefined symbols are not fatal if /force is specified.
     // They are replaced with dummy defined symbols.
     if (ctx.config.forceUnresolved)
-      replaceSymbol<DefinedAbsolute>(sym, ctx, name, 0);
+      replaceSymbol<DefinedAbsolute>(sym, ctx, name, 0,
+                                     /*isForceUnresolved=*/true);
     undefs.insert(sym);
   }
 
