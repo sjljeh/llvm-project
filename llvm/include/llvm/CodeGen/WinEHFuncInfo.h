@@ -112,6 +112,10 @@ struct WinEHFuncInfo {
   DenseMap<const FuncletPadInst *, int> FuncletBaseStateMap;
   DenseMap<const InvokeInst *, int> InvokeStateMap;
   DenseMap<MCSymbol *, std::pair<int, MCSymbol *>> LabelToStateMap;
+  /// Maps a MachineBasicBlock that ends with a chained Win64 unwind split
+  /// (.seh_splitchained) to the symbol emitted at the start of the new
+  /// chained fragment. Used by FH4 to emit SeparatedIPToStateMap entries.
+  DenseMap<const MachineBasicBlock *, const MCSymbol *> ChainedSplitSymbols;
   DenseMap<const BasicBlock *, int> BlockToStateMap; // for AsynchEH
   DenseMap<const MachineBasicBlock *, int> EHScopeMembership;
   SmallVector<CxxUnwindMapEntry, 4> CxxUnwindMap;

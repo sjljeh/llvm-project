@@ -1077,7 +1077,11 @@ void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
     MCSymbol *IPToStateXData =
         Asm->OutContext.getOrCreateSymbol(Twine("$ip2state$", Suffix));
 
-    SmallVector<std::pair<const MCExpr *, int>, 4> IPToStateTable;
+    struct IPToStateSegment {
+      const MCSymbol *BeginSym;
+      SmallVector<std::pair<const MCExpr *, int>, 4> Entries;
+    };
+    SmallVector<IPToStateSegment, 2> IPToStateSegments;
     for (MachineFunction::const_iterator FuncletStart = MF->begin(),
                                          FuncletEnd = MF->begin(),
                                          End = MF->end();
@@ -1090,34 +1094,55 @@ void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
         continue;
 
       int BaseState = NullState;
-      const MCSymbol *PreviousLabel = Asm->getFunctionBegin();
+      const MCSymbol *SegBegin = Asm->getFunctionBegin();
       if (FI.Owner) {
         BaseState = FuncInfo.FuncletBaseStateMap.find(FI.Owner)->second;
-        PreviousLabel = getMCSymbolForMBB(Asm, &*FuncletStart);
+        SegBegin = getMCSymbolForMBB(Asm, &*FuncletStart);
       }
 
-      for (const InvokeStateChange &StateChange :
-           InvokeStateChangeIterator::range(FuncInfo, FuncletStart, FuncletEnd,
-                                            BaseState)) {
-        const MCSymbol *ChangeLabel = StateChange.NewStartLabel;
-        if (!ChangeLabel)
-          ChangeLabel = StateChange.PreviousEndLabel;
-        assert(ChangeLabel && "FH4 state change has no location");
+      MachineFunction::const_iterator SegStart = FuncletStart;
+      for (MachineFunction::const_iterator It = FuncletStart; It != FuncletEnd;
+           ++It) {
+        auto SplitIt = FuncInfo.ChainedSplitSymbols.find(&*It);
+        auto NextIt = std::next(It);
+        if (SplitIt == FuncInfo.ChainedSplitSymbols.end() &&
+            NextIt != FuncletEnd)
+          continue;
 
-        int LocalState = NullState;
-        if (auto It = FI.LocalState.find(StateChange.NewState);
-            It != FI.LocalState.end())
-          LocalState = It->second;
-        IPToStateTable.emplace_back(getOffset(ChangeLabel, PreviousLabel),
-                                    LocalState);
-        PreviousLabel = ChangeLabel;
+        IPToStateSegment Segment{SegBegin, {}};
+        const MCSymbol *PreviousLabel = SegBegin;
+        for (const InvokeStateChange &StateChange :
+             InvokeStateChangeIterator::range(FuncInfo, SegStart, NextIt,
+                                              BaseState)) {
+          const MCSymbol *ChangeLabel = StateChange.NewStartLabel;
+          if (!ChangeLabel)
+            ChangeLabel = StateChange.PreviousEndLabel;
+          assert(ChangeLabel && "FH4 state change has no location");
+
+          int LocalState = NullState;
+          if (auto LIt = FI.LocalState.find(StateChange.NewState);
+              LIt != FI.LocalState.end())
+            LocalState = LIt->second;
+          Segment.Entries.emplace_back(getOffset(ChangeLabel, PreviousLabel),
+                                       LocalState);
+          PreviousLabel = ChangeLabel;
+        }
+        IPToStateSegments.push_back(std::move(Segment));
+        if (SplitIt != FuncInfo.ChainedSplitSymbols.end() &&
+            NextIt != FuncletEnd) {
+          SegStart = NextIt;
+          SegBegin = SplitIt->second;
+        }
       }
       break;
     }
 
+    bool IsSeparated = IPToStateSegments.size() > 1;
     uint8_t Header = 0;
     if (FI.Owner)
       Header |= 1 << 0;
+    if (IsSeparated)
+      Header |= 1 << 1;
     if (UnwindMapXData)
       Header |= 1 << 3;
     if (TryBlockMapXData)
@@ -1237,15 +1262,16 @@ void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
           bool EncodeContinuations = HT.Continuations.size() <= 2;
           bool ContinuationsAreRVA =
               EncodeContinuations &&
-              llvm::any_of(
-                  HT.Continuations, [&](const MBBOrBasicBlock &Continuation) {
-                    const MachineBasicBlock *ContMBB =
-                        cast<MachineBasicBlock *>(Continuation);
-                    if (ContMBB->getSectionID() != FI.Entry->getSectionID())
-                      return true;
-                    return MBBLayoutIndex.lookup(ContMBB) <
-                           MBBLayoutIndex.lookup(FI.Entry);
-                  });
+              (IsSeparated ||
+               llvm::any_of(
+                   HT.Continuations, [&](const MBBOrBasicBlock &Continuation) {
+                     const MachineBasicBlock *ContMBB =
+                         cast<MachineBasicBlock *>(Continuation);
+                     if (ContMBB->getSectionID() != FI.Entry->getSectionID())
+                       return true;
+                     return MBBLayoutIndex.lookup(ContMBB) <
+                            MBBLayoutIndex.lookup(FI.Entry);
+                   }));
           unsigned ContinuationCount =
               EncodeContinuations ? HT.Continuations.size() : 0;
           int CatchObjOffset = 0;
@@ -1294,10 +1320,36 @@ void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
     }
 
     OS.emitLabel(IPToStateXData);
-    OS.emitWinEH4IntValue(IPToStateTable.size());
-    for (const auto &[IP, State] : IPToStateTable) {
-      OS.emitWinEH4Value(IP);
-      OS.emitWinEH4IntValue(State + 1);
+    if (IsSeparated) {
+      OS.emitWinEH4IntValue(IPToStateSegments.size());
+      SmallVector<MCSymbol *, 4> SegMapSyms;
+      for (unsigned I = 0; I != IPToStateSegments.size(); ++I) {
+        MCSymbol *SegMapSym = Asm->OutContext.getOrCreateSymbol(
+            Twine("$ip2state$") + Twine(I) + "$" + Suffix);
+        SegMapSyms.push_back(SegMapSym);
+        OS.emitValue(create32bitRef(IPToStateSegments[I].BeginSym), 4);
+        OS.emitValue(create32bitRef(SegMapSym), 4);
+      }
+      for (unsigned I = 0; I != IPToStateSegments.size(); ++I) {
+        OS.emitLabel(SegMapSyms[I]);
+        OS.emitWinEH4IntValue(IPToStateSegments[I].Entries.size());
+        for (const auto &[IP, State] : IPToStateSegments[I].Entries) {
+          OS.emitWinEH4Value(IP);
+          OS.emitWinEH4IntValue(State + 1);
+        }
+      }
+    } else {
+      assert(IPToStateSegments.size() <= 1);
+      ArrayRef<std::pair<const MCExpr *, int>> Entries =
+          IPToStateSegments.empty()
+              ? ArrayRef<std::pair<const MCExpr *, int>>{}
+              : ArrayRef<std::pair<const MCExpr *, int>>(
+                    IPToStateSegments[0].Entries);
+      OS.emitWinEH4IntValue(Entries.size());
+      for (const auto &[IP, State] : Entries) {
+        OS.emitWinEH4Value(IP);
+        OS.emitWinEH4IntValue(State + 1);
+      }
     }
   }
 }
