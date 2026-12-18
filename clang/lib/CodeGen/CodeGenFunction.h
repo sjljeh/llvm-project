@@ -2330,6 +2330,13 @@ public:
 
   bool currentFunctionUsesSEHTry() const { return !!CurSEHParent; }
 
+  /// Return true if EH cleanups in this function must be bounded by
+  /// llvm.seh.scope.{begin,end} intrinsics for asynchronous (SEH) exceptions.
+  bool useAsyncEHScopes() const {
+    return getTarget().getCXXABI().isMicrosoft() &&
+           (getLangOpts().EHAsynch || currentFunctionUsesSEHTry());
+  }
+
   const TargetInfo &getTarget() const { return Target; }
   llvm::LLVMContext &getLLVMContext() { return CGM.getLLVMContext(); }
 

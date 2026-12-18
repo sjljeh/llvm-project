@@ -782,8 +782,8 @@ void CodeGenFunction::LexicalScope::rescopeLabels() {
 void CodeGenFunction::EmitLabelStmt(const LabelStmt &S) {
   EmitLabel(S.getDecl());
 
-  // IsEHa - emit eha.scope.begin if it's a side entry of a scope
-  if (getLangOpts().EHAsynch && S.isSideEntry() && HaveInsertPoint() &&
+  // Emit seh.scope.begin if it's a side entry of an async EH cleanup scope.
+  if (useAsyncEHScopes() && S.isSideEntry() && HaveInsertPoint() &&
       getInvokeDest())
     EmitSehCppScopeBegin();
 

@@ -197,15 +197,13 @@ void *EHScopeStack::pushCleanup(CleanupKind Kind, size_t Size) {
   if (IsStackRestore)
     Scope->setStackRestore();
 
-  // With Windows -EHa, Invoke llvm.seh.scope.begin() for EHCleanup
-  // If exceptions are disabled/ignored and SEH is not in use, then there is no
-  // invoke destination. SEH "works" even if exceptions are off. In practice,
-  // this means that C++ destructors and other EH cleanups don't run, which is
-  // consistent with MSVC's behavior, except in the presence of -EHa.
+  // Under Windows -EHa or inside a function using SEH __try, invoke
+  // llvm.seh.scope.begin() for EHCleanup so hardware faults unwind active
+  // cleanups (e.g., C++ destructors under /EHa, __attribute__((cleanup)), and
+  // magic-static abort cleanups) even when the scope contains no throwing call.
   // Check getInvokeDest() to generate llvm.seh.scope.begin() as needed.
-  if (CGF->getLangOpts().EHAsynch && IsEHCleanup && !IsLifetimeMarker &&
-      !IsSEHFinallyCleanup && CGF->getTarget().getCXXABI().isMicrosoft() &&
-      CGF->getInvokeDest())
+  if (CGF->useAsyncEHScopes() && IsEHCleanup && !IsLifetimeMarker &&
+      !IsSEHFinallyCleanup && CGF->HaveInsertPoint() && CGF->getInvokeDest())
     CGF->EmitSehCppScopeBegin();
 
   return Scope->getCleanupBuffer();
@@ -672,7 +670,7 @@ void CodeGenFunction::PopCleanupBlock(bool FallthroughIsBranchThrough,
   // If we are deactivating a normal cleanup, we need to pretend that the
   // fallthrough is unreachable. We restore this IP before returning.
   CGBuilderTy::InsertPoint NormalDeactivateOrigIP;
-  if (ForDeactivation && (Scope.isNormalCleanup() || !getLangOpts().EHAsynch)) {
+  if (ForDeactivation && (Scope.isNormalCleanup() || !useAsyncEHScopes())) {
     NormalDeactivateOrigIP = Builder.saveAndClearIP();
   }
   // Remember activation information.
@@ -796,9 +794,10 @@ void CodeGenFunction::PopCleanupBlock(bool FallthroughIsBranchThrough,
   if (Scope.isEHCleanup())
     cleanupFlags.setIsEHCleanupKind();
 
-  // Under -EHa, invoke seh.scope.end() to mark scope end before dtor.
-  // Explicit SEH finally scopes also need a seh.try.end marker.
-  bool IsEHa = getLangOpts().EHAsynch && !Scope.isLifetimeMarker() &&
+  // Under -EHa or in a function using SEH __try, invoke seh.scope.end() to
+  // mark scope end before the cleanup runs. Explicit SEH finally scopes also
+  // need a seh.try.end marker.
+  bool IsEHa = useAsyncEHScopes() && !Scope.isLifetimeMarker() &&
                Scope.isEHCleanup();
   bool IsSEHFinallyCleanup = Scope.isSEHFinallyCleanup();
   bool EmitScopeEnd = IsEHa || IsSEHFinallyCleanup;
@@ -1360,18 +1359,18 @@ static void EmitSehScope(CodeGenFunction &CGF,
   CGF.EmitBlock(Cont);
 }
 
-// Invoke a llvm.seh.scope.begin at the beginning of a CPP scope for -EHa
+// Invoke a llvm.seh.scope.begin at the beginning of an async EH cleanup scope.
 void CodeGenFunction::EmitSehCppScopeBegin() {
-  assert(getLangOpts().EHAsynch);
+  assert(useAsyncEHScopes());
   llvm::FunctionCallee SehCppScope =
       CGM.getIntrinsic(llvm::Intrinsic::seh_scope_begin);
   EmitSehScope(*this, SehCppScope);
 }
 
-// Invoke a llvm.seh.scope.end at the end of a CPP scope for -EHa
+// Invoke a llvm.seh.scope.end at the end of an async EH cleanup scope.
 //   llvm.seh.scope.end is emitted before popCleanup, so it's "invoked"
 void CodeGenFunction::EmitSehCppScopeEnd() {
-  assert(getLangOpts().EHAsynch);
+  assert(useAsyncEHScopes());
   llvm::FunctionCallee SehCppScope =
       CGM.getIntrinsic(llvm::Intrinsic::seh_scope_end);
   EmitSehScope(*this, SehCppScope);
