@@ -4590,18 +4590,21 @@ void X86FrameLowering::adjustFrameForMsvcCxxEh(MachineFunction &MF) const {
     for (WinEHHandlerType &H : TBME.HandlerArray) {
       int FrameIndex = H.CatchObj.FrameIndex;
       if ((FrameIndex != INT_MAX) && MFI.getObjectOffset(FrameIndex) == 0) {
-        // Ensure alignment.
-        unsigned Align = MFI.getObjectAlign(FrameIndex).value();
-        MinFixedObjOffset -= std::abs(MinFixedObjOffset) % Align;
+        // Ensure alignment without overlapping prior fixed objects.
+        uint64_t ObjAlign =
+            std::min(MFI.getObjectAlign(FrameIndex), getStackAlign()).value();
         MinFixedObjOffset -= MFI.getObjectSize(FrameIndex);
+        MinFixedObjOffset =
+            -int64_t(alignTo(uint64_t(-MinFixedObjOffset), ObjAlign));
         MFI.setObjectOffset(FrameIndex, MinFixedObjOffset);
       }
     }
   }
 
-  // Ensure alignment.
-  MinFixedObjOffset -= std::abs(MinFixedObjOffset) % 8;
-  int64_t UnwindHelpOffset = MinFixedObjOffset - SlotSize;
+  // Ensure 8-byte alignment for UnwindHelp.
+  MinFixedObjOffset -= SlotSize;
+  int64_t UnwindHelpOffset =
+      -int64_t(alignTo(uint64_t(-MinFixedObjOffset), 8));
   int UnwindHelpFI =
       MFI.CreateFixedObject(SlotSize, UnwindHelpOffset, /*IsImmutable=*/false);
   EHInfo.UnwindHelpFrameIdx = UnwindHelpFI;
