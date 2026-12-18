@@ -47,6 +47,7 @@ struct EpilogInfo {
 };
 
 struct FrameInfo {
+  MachineBasicBlock *EntryMBB;
   unsigned ApproximatePrologCodeCount;
   unsigned ApproximateInstructionCount;
   unsigned ApproximateByteCount;
@@ -110,6 +111,7 @@ DebugLoc findDebugLoc(const MachineBasicBlock &MBB) {
 std::optional<FrameInfo>
 runAnalysisOnFuncOrFunclet(MachineFunction &MF, MachineFunction::iterator &Iter,
                            WinX64EHUnwindMode Mode) {
+  MachineBasicBlock *EntryMBB = &*Iter;
   const TargetFrameLowering &TFL = *MF.getSubtarget().getFrameLowering();
   const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
   const MCAsmInfo &MAI = MF.getTarget().getMCAsmInfo();
@@ -374,8 +376,9 @@ runAnalysisOnFuncOrFunclet(MachineFunction &MF, MachineFunction::iterator &Iter,
       EpilogInfos.back().EndOfBlockBytePosition = ApproximateByteCount;
   }
 
-  return FrameInfo{ApproximatePrologCodeCount, ApproximateInstructionCount,
-                   ApproximateByteCount, EpilogInfos};
+  return FrameInfo{EntryMBB, ApproximatePrologCodeCount,
+                   ApproximateInstructionCount, ApproximateByteCount,
+                   EpilogInfos};
 }
 
 bool runX86WinEHUnwindV2(MachineFunction &MF) {
@@ -445,14 +448,15 @@ bool runX86WinEHUnwindV2(MachineFunction &MF) {
 
       UnwindCodeCount++;
     }
-  }
 
-  // Note that the function is using Unwind v2.
-  MachineBasicBlock &FirstMBB = MF.front();
-  BuildMI(FirstMBB, FirstMBB.front(), findDebugLoc(FirstMBB),
-          TII->get(X86::SEH_UnwindVersion))
-      .addImm(2)
-      .setMIFlag(MachineInstr::FrameSetup);
+    // Stamp Unwind v2 on each frame (main function or EH funclet) that has
+    // epilogs, so funclets emit Version: 2 rather than silently degrading to
+    // Version: 1, and epilog-less (e.g. noreturn) frames remain Version: 1.
+    BuildMI(*FI.EntryMBB, FI.EntryMBB->begin(), findDebugLoc(*FI.EntryMBB),
+            TII->get(X86::SEH_UnwindVersion))
+        .addImm(2)
+        .setMIFlag(MachineInstr::FrameSetup);
+  }
 
   return true;
 }
