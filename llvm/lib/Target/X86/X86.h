@@ -30,8 +30,12 @@ namespace llvm {
 
 class FunctionPass;
 class InstructionSelector;
+class MachineBasicBlock;
 class MachineFunction;
+class MachineInstr;
+class MCAsmInfo;
 class PassRegistry;
+class TargetInstrInfo;
 class X86RegisterBankInfo;
 class X86Subtarget;
 class X86TargetMachine;
@@ -470,6 +474,14 @@ FunctionPass *createX86WinEHUnwindV3LegacyPass();
 /// which V1/V2 cannot encode. Shared by frame lowering and the WinEH Unwind
 /// V2/V3 passes so their decisions cannot disagree.
 bool requireWinX64UnwindV3(const MachineFunction &MF);
+
+/// Conservative upper-bound byte size helpers shared by Win64 Unwind V2 and V3
+/// chained-fragment splitting passes (counting worst-case block alignment,
+/// inline assembly length, patchable entry NOPs, and real x86-64 instructions).
+unsigned estimateWinX64UnwindBlockAlignBytes(const MachineBasicBlock &MBB);
+unsigned estimateWinX64UnwindInstBytes(const MachineInstr &MI,
+                                       const TargetInstrInfo &TII,
+                                       const MCAsmInfo &MAI);
 
 InstructionSelector *createX86InstructionSelector(const X86TargetMachine &TM,
                                                   const X86Subtarget &,

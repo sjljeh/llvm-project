@@ -148,6 +148,8 @@ static FuncletInfo analyzeFunclet(MachineFunction &MF,
   bool InEpilog = false;
   bool SeenProlog = false;
   unsigned CurrentEpilogOpCount = 0;
+  const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+  const MCAsmInfo &MAI = MF.getTarget().getMCAsmInfo();
   const unsigned ApproxBytesPerInstr =
       MF.getSubtarget<X86Subtarget>().getCLOpts().wineh_unwindv3_instr_avg_size;
 
@@ -160,19 +162,16 @@ static FuncletInfo analyzeFunclet(MachineFunction &MF,
       break;
 
     // Account for worst-case scenario of padding inserted to align this block.
-    Align A = MBB.getAlignment();
-    unsigned MaxPadding = A.value() - 1;
-    if (unsigned MaxBytes = MBB.getMaxBytesForAlignment())
-      MaxPadding = std::min(MaxPadding, MaxBytes);
-    ApproxBytePos += MaxPadding;
+    ApproxBytePos += estimateWinX64UnwindBlockAlignBytes(MBB);
 
     for (MachineInstr &MI : MBB) {
-      // Approximate the emitted byte size, mirroring the V2 pass. This
-      // estimates how far each epilog sits from its fragment tail; the exact
-      // byte offsets aren't available until MC layout, so each real
-      // instruction is charged ApproxBytesPerInstr bytes.
+      // Conservatively estimate the emitted byte size (handling real x86-64
+      // instructions up to 15 bytes, inline asm, and patchable entry NOPs) so
+      // V3 sub-fragment splits happen before AsmPrinter / FH4 emission.
+      unsigned InstBytes = estimateWinX64UnwindInstBytes(MI, TII, MAI);
       if (!MI.isPseudo() && !MI.isMetaInstruction())
-        ApproxBytePos += ApproxBytesPerInstr;
+        InstBytes = std::max(InstBytes, ApproxBytesPerInstr);
+      ApproxBytePos += InstBytes;
 
       switch (MI.getOpcode()) {
       case X86::SEH_PushReg:

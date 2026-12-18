@@ -31,6 +31,7 @@
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCObjectFileInfo.h"
@@ -63,6 +64,34 @@ bool llvm::requireWinX64UnwindV3(const MachineFunction &MF) {
   // does not need V3: V1/V2 describe a PUSH2 as two SEH_PushReg codes.)
   return Fn.needsUnwindTableEntry() &&
          MF.getSubtarget<X86Subtarget>().hasEGPR();
+}
+
+unsigned
+llvm::estimateWinX64UnwindBlockAlignBytes(const MachineBasicBlock &MBB) {
+  Align A = MBB.getAlignment();
+  unsigned MaxPadding = A.value() - 1;
+  if (unsigned MaxBytes = MBB.getMaxBytesForAlignment())
+    MaxPadding = std::min(MaxPadding, MaxBytes);
+  return MaxPadding;
+}
+
+unsigned llvm::estimateWinX64UnwindInstBytes(const MachineInstr &MI,
+                                             const TargetInstrInfo &TII,
+                                             const MCAsmInfo &MAI) {
+  // Architectural maximum instruction length on x86-64 is 15 bytes.
+  static constexpr unsigned MaxX86InstBytes = 15;
+  if (MI.isInlineAsm()) {
+    const char *AsmStr =
+        MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+    return TII.getInlineAsmLength(AsmStr, MAI, MaxX86InstBytes);
+  }
+  if (MI.getOpcode() == TargetOpcode::PATCHABLE_FUNCTION_ENTER) {
+    const Function &F = MI.getParent()->getParent()->getFunction();
+    return F.getFnAttributeAsParsedInteger("patchable-function-entry", 0);
+  }
+  if (MI.isPseudo() || MI.isMetaInstruction())
+    return 0;
+  return MaxX86InstBytes;
 }
 
 static const TargetRegisterClass *
