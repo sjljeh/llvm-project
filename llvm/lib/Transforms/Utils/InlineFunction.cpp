@@ -2697,6 +2697,15 @@ llvm::InlineResult llvm::CanInlineCallSite(const CallBase &CB,
       // OK, the inlining site is legal.  What about the target function?
 
       if (IFI.CallSiteEHPad) {
+        if (isFuncletEHPersonality(Personality) &&
+            hasNonInAllocaDynamicAlloca(*CalledFunc)) {
+          // WinEH funclets cannot establish a local frame pointer (the frame
+          // pointer belongs to the parent function) and pre-reserve their
+          // outgoing call frame in the prologue. Inlining a non-inalloca
+          // dynamic alloca into a funclet breaks .xdata unwinding and corrupts
+          // the allocated buffer with outgoing call arguments/shadow space.
+          return InlineResult::failure("dynamic alloca in funclet-based EH");
+        }
         if (Personality == EHPersonality::MSVC_CXX) {
           // The MSVC personality cannot tolerate catches getting inlined into
           // cleanup funclets.

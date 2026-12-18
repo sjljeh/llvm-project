@@ -35,6 +35,7 @@
 #include "llvm/IR/AssemblyAnnotationWriter.h"
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/InlineAsm.h"
@@ -3086,6 +3087,18 @@ std::optional<InlineCostFeatures> llvm::getInliningCostFeatures(
   return CFA.features();
 }
 
+static bool hasDynamicAllocaInWinEHFunclet(const CallBase &Call,
+                                           const Function &Callee) {
+  const Function *Caller = Call.getCaller();
+  if (!Caller || !Caller->hasPersonalityFn())
+    return false;
+  if (!isFuncletEHPersonality(classifyEHPersonality(Caller->getPersonalityFn())))
+    return false;
+  if (!Call.getOperandBundle(LLVMContext::OB_funclet))
+    return false;
+  return hasNonInAllocaDynamicAlloca(Callee);
+}
+
 std::optional<InlineResult> llvm::getAttributeBasedInliningDecision(
     CallBase &Call, Function *Callee, TargetTransformInfo &CallerTTI,
     function_ref<const TargetLibraryInfo &(Function &)> GetTLI) {
@@ -3093,6 +3106,9 @@ std::optional<InlineResult> llvm::getAttributeBasedInliningDecision(
   // Cannot inline indirect calls.
   if (!Callee)
     return InlineResult::failure("indirect call");
+
+  if (hasDynamicAllocaInWinEHFunclet(Call, *Callee))
+    return InlineResult::failure("dynamic alloca in funclet-based EH");
 
   // When callee coroutine function is inlined into caller coroutine function
   // before coro-split pass,

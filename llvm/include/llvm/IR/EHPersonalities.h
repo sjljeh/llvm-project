@@ -107,6 +107,12 @@ inline bool isNoOpWithoutInvoke(EHPersonality Pers) {
   llvm_unreachable("invalid enum");
 }
 
+/// Return true if \p F contains any dynamic alloca not used with `inalloca`.
+/// WinEH funclets cannot safely host such allocas because their frame pointer
+/// belongs to the parent function and their outgoing call frame is pre-reserved
+/// in the funclet prologue.
+LLVM_ABI bool hasNonInAllocaDynamicAlloca(const Function &F);
+
 LLVM_ABI bool canSimplifyInvokeNoUnwind(const Function *F);
 
 typedef TinyPtrVector<BasicBlock *> ColorVector;

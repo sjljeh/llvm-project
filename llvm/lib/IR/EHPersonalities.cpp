@@ -103,6 +103,15 @@ EHPersonality llvm::getDefaultEHPersonality(const Triple &T) {
     return EHPersonality::GNU_C;
 }
 
+bool llvm::hasNonInAllocaDynamicAlloca(const Function &F) {
+  for (const BasicBlock &BB : F)
+    for (const Instruction &I : BB)
+      if (const auto *AI = dyn_cast<AllocaInst>(&I))
+        if (!AI->isStaticAlloca() && !AI->isUsedWithInAlloca())
+          return true;
+  return false;
+}
+
 bool llvm::canSimplifyInvokeNoUnwind(const Function *F) {
   EHPersonality Personality = classifyEHPersonality(F->getPersonalityFn());
   // We can't simplify any invokes to nounwind functions if the personality
