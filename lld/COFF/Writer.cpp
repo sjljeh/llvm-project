@@ -2263,24 +2263,6 @@ void Writer::openFile(StringRef path) {
       "failed to open " + path);
 }
 
-void Writer::createSEHTable() {
-  SymbolRVASet handlers;
-  for (ObjFile *file : ctx.objFileInstances) {
-    if (!file->hasSafeSEH())
-      Err(ctx) << "/safeseh: " << file->getName()
-               << " is not compatible with SEH";
-    markSymbolsForRVATable(file, file->getSXDataChunks(), handlers);
-  }
-
-  // Set the "no SEH" characteristic if there really were no handlers, or if
-  // there is no load config object to point to the table of handlers.
-  setNoSEHCharacteristic =
-      handlers.empty() || !ctx.symtab.findUnderscore("_load_config_used");
-
-  maybeAddRVATable(std::move(handlers), "__safe_se_handler_table",
-                   "__safe_se_handler_count");
-}
-
 // Add a symbol to an RVA set. Two symbols may have the same RVA, but an RVA set
 // cannot contain duplicates. Therefore, the set is uniqued by Chunk and the
 // symbol's offset into that Chunk.
@@ -2292,6 +2274,75 @@ static void addSymbolToRVASet(SymbolRVASet &rvaSet, Defined *s) {
     c = sc->repl; // Look through ICF replacement.
   uint32_t off = s->getRVA() - (c ? c->getRVA() : 0);
   rvaSet.insert({c, off});
+}
+
+void Writer::createSEHTable() {
+  SymbolRVASet handlers;
+  for (ObjFile *file : ctx.objFileInstances) {
+    if (!file->hasSafeSEH())
+      Err(ctx) << "/safeseh: " << file->getName()
+               << " is not compatible with SEH";
+    for (SectionChunk *c : file->getSXDataChunks()) {
+      if (!c->live)
+        continue;
+      ArrayRef<uint8_t> data = c->getContents();
+      if (data.size() % 4 != 0) {
+        Err(ctx) << "LNK1279: invalid or corrupt file: " << file->getName()
+                 << " contains invalid .sxdata contributions";
+        continue;
+      }
+      ArrayRef<ulittle32_t> symIndices(
+          reinterpret_cast<const ulittle32_t *>(data.data()), data.size() / 4);
+      ArrayRef<Symbol *> objSymbols = file->getSymbols();
+      for (uint32_t symIndex : symIndices) {
+        if (symIndex >= objSymbols.size()) {
+          Err(ctx) << "LNK1279: invalid or corrupt file: " << file->getName()
+                   << " contains invalid .sxdata contributions";
+          continue;
+        }
+        Symbol *s = objSymbols[symIndex];
+        if (!s)
+          continue; // Discarded COMDAT section symbol.
+        Defined *d = s->getDefined();
+        if (!d) {
+          if (ctx.config.forceUnresolved && isa<Undefined>(s))
+            continue;
+          Err(ctx) << "LNK1279: invalid or corrupt file: " << file->getName()
+                   << " contains invalid .sxdata contributions ('"
+                   << s->getName() << "')";
+          continue;
+        }
+        if (auto *reg = dyn_cast<DefinedRegular>(d)) {
+          SectionChunk *sc = reg->getChunk();
+          if (!sc || !(sc->getOutputCharacteristics() & IMAGE_SCN_MEM_EXECUTE)) {
+            Err(ctx) << "LNK1279: invalid or corrupt file: " << file->getName()
+                     << " contains invalid .sxdata contributions ('"
+                     << s->getName() << "' is not in an executable section)";
+            continue;
+          }
+          if (reg->isLive())
+            addSymbolToRVASet(handlers, reg);
+        } else if (isa<DefinedImportThunk>(d)) {
+          if (d->isLive())
+            addSymbolToRVASet(handlers, d);
+        } else {
+          // Reject absolute symbols, IAT data symbols (__imp_*), common data,
+          // and synthetic non-code symbols in .sxdata.
+          Err(ctx) << "LNK1279: invalid or corrupt file: " << file->getName()
+                   << " contains invalid .sxdata contributions ('"
+                   << s->getName() << "')";
+        }
+      }
+    }
+  }
+
+  // Set the "no SEH" characteristic if there really were no handlers, or if
+  // there is no load config object to point to the table of handlers.
+  setNoSEHCharacteristic =
+      handlers.empty() || !ctx.symtab.findUnderscore("_load_config_used");
+
+  maybeAddRVATable(std::move(handlers), "__safe_se_handler_table",
+                   "__safe_se_handler_count");
 }
 
 // Given a symbol, add it to the GFIDs table if it is a live, defined, function
