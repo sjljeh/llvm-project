@@ -2226,13 +2226,12 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
   if (IsWin64Prologue && !IsFunclet && TRI->hasStackRealignment(MF))
     AlignedNumBytes = alignTo(AlignedNumBytes, MaxAlign);
 
-  auto EmitSEHStackAlloc = [&]() {
-    BuildMI(MBB, MBBI, DL, TII.get(X86::SEH_StackAlloc))
-        .addImm(NumBytes)
+  auto EmitSEHStackAlloc = [&](MachineBasicBlock::iterator InsertPos,
+                               uint64_t Size) {
+    BuildMI(MBB, InsertPos, DL, TII.get(X86::SEH_StackAlloc))
+        .addImm(Size)
         .setMIFlag(MachineInstr::FrameSetup);
   };
-  if (NumBytes)
-    EmitSEHBefore(EmitSEHStackAlloc);
 
   if (AlignedNumBytes >= StackProbeSize && EmitStackProbeCall) {
     assert(!X86FI->getUsesRedZone() &&
@@ -2243,10 +2242,14 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
 
     if (isEAXAlive) {
       if (Is64Bit) {
-        // Save RAX
+        // Save RAX and describe its 8-byte stack allocation immediately at the
+        // push so unwinding a stack overflow inside __chkstk sees the exact RSP
+        // adjustment.
+        EmitSEHBefore([&]() { EmitSEHStackAlloc(MBBI, 8); });
         BuildMI(MBB, MBBI, DL, TII.get(X86::PUSH64r))
             .addReg(X86::RAX, RegState::Kill)
             .setMIFlag(MachineInstr::FrameSetup);
+        EmitSEHAfter([&]() { EmitSEHStackAlloc(MBBI, 8); });
       } else {
         // Save EAX
         BuildMI(MBB, MBBI, DL, TII.get(X86::PUSH32r))
@@ -2255,10 +2258,11 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
       }
     }
 
+    int64_t Alloc = 0;
     if (Is64Bit) {
       // Handle the 64-bit Windows ABI case where we need to call __chkstk.
       // Function prologue is responsible for adjusting the stack pointer.
-      int64_t Alloc = isEAXAlive ? NumBytes - 8 : NumBytes;
+      Alloc = isEAXAlive ? NumBytes - 8 : NumBytes;
       BuildMI(MBB, MBBI, DL, TII.get(X86::getMOVriOpcode(Is64Bit, Alloc)),
               X86::RAX)
           .addImm(Alloc)
@@ -2274,6 +2278,17 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
     // Call __chkstk, __chkstk_ms, or __alloca.
     emitStackProbe(MF, MBB, MBBI, DL, true);
 
+    if (Alloc > 0) {
+      // emitStackProbe placed the SP-modifying instruction (SUB64rr RSP, RAX
+      // on Win64 or STACKALLOC_W_PROBING on CoreCLR) at std::prev(MBBI).
+      // Emit SEH_StackAlloc immediately before (V3) or after (V1/V2) that
+      // instruction so a stack overflow inside __chkstk does not prematurely
+      // unwind Alloc bytes.
+      MachineBasicBlock::iterator SPSubPos = std::prev(MBBI);
+      EmitSEHBefore([&]() { EmitSEHStackAlloc(SPSubPos, Alloc); });
+      EmitSEHAfter([&]() { EmitSEHStackAlloc(MBBI, Alloc); });
+    }
+
     if (isEAXAlive) {
       // Restore RAX/EAX
       MachineInstr *MI;
@@ -2287,11 +2302,10 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
       MBB.insert(MBBI, MI);
     }
   } else if (NumBytes) {
+    EmitSEHBefore([&]() { EmitSEHStackAlloc(MBBI, NumBytes); });
     emitSPUpdate(MBB, MBBI, DL, -(int64_t)NumBytes, /*InEpilogue=*/false);
+    EmitSEHAfter([&]() { EmitSEHStackAlloc(MBBI, NumBytes); });
   }
-
-  if (NumBytes)
-    EmitSEHAfter(EmitSEHStackAlloc);
 
   int SEHFrameOffset = 0;
   Register SPOrEstablisher;

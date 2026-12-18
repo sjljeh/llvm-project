@@ -434,9 +434,9 @@ entry:
 define dso_local void @large_stack_alloc() local_unnamed_addr {
 ; CHECK-LABEL: large_stack_alloc:
 ; CHECK:       # %bb.0: # %entry
-; CHECK-NEXT:    .seh_stackalloc 8232
 ; CHECK-NEXT:    movl $8232, %eax # imm = 0x2028
 ; CHECK-NEXT:    callq __chkstk
+; CHECK-NEXT:    .seh_stackalloc 8232
 ; CHECK-NEXT:    subq %rax, %rsp
 ; CHECK-NEXT:    .seh_endprologue
 ; CHECK-NEXT:    callq a
@@ -458,9 +458,9 @@ define dso_local void @large_dynalloc_frame(i32 %n) local_unnamed_addr {
 ; CHECK:       # %bb.0: # %entry
 ; CHECK-NEXT:    .seh_pushreg %rbp
 ; CHECK-NEXT:    pushq %rbp
-; CHECK-NEXT:    .seh_stackalloc 4096
 ; CHECK-NEXT:    movl $4096, %eax # imm = 0x1000
 ; CHECK-NEXT:    callq __chkstk
+; CHECK-NEXT:    .seh_stackalloc 4096
 ; CHECK-NEXT:    subq %rax, %rsp
 ; CHECK-NEXT:    .seh_setframe %rbp, 128
 ; CHECK-NEXT:    leaq {{[0-9]+}}(%rsp), %rbp
