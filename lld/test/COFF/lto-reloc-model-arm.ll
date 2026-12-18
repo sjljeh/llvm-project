@@ -36,6 +36,11 @@ attributes #0 = { sspstrong }
 __security_check_cookie:
   bx lr
 
+  .globl __GSHandlerCheck
+  .p2align 1
+__GSHandlerCheck:
+  bx lr
+
   .globl use
   .p2align 1
 use:

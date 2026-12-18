@@ -122,6 +122,22 @@ WinException::getWin64AArch64GSCookieOffset(const MachineFunction &MF) {
 
 /// Return the /GS cookie slot offset from the establisher frame when the
 /// function's unwind handler can validate the cookie.
+/// Return the /GS cookie slot offset for a Windows ARM32 (Thumb-2) function.
+/// Windows ARM32 establishes frames at incoming SP (SP_entry), so the cookie
+/// offset is the signed 4-byte-aligned SP_entry-relative object offset.
+/// Realigned frames keep only the epilogue check (ARM32 __GSHandlerCheckCommon
+/// has no GS_HAS_ALIGN support).
+std::optional<int>
+WinException::getWin64ARMGSCookieOffset(const MachineFunction &MF) {
+  if (MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF))
+    return std::nullopt;
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  int64_t Off = MFI.getObjectOffset(MFI.getStackProtectorIndex());
+  if (!isInt<32>(Off) || (Off & 3) != 0)
+    return std::nullopt;
+  return static_cast<int>(Off);
+}
+
 std::optional<int>
 WinException::getWin64GSCookieOffset(const MachineFunction &MF) {
   const MachineFrameInfo &MFI = MF.getFrameInfo();
@@ -143,6 +159,8 @@ WinException::getWin64GSCookieOffset(const MachineFunction &MF) {
     return getWin64X86GSCookieOffset(MF);
   if (TT.isAArch64())
     return getWin64AArch64GSCookieOffset(MF);
+  if (TT.isARM() || TT.isThumb())
+    return getWin64ARMGSCookieOffset(MF);
   return std::nullopt;
 }
 
@@ -181,6 +199,18 @@ const MCSymbol *WinException::getWin64GSHandler(const Function &F) {
 void WinException::emitWin64GSHandlerData() {
   auto &OS = *Asm->OutStreamer;
   const MachineFunction &MF = *Asm->MF;
+  const Triple &TT = Asm->TM.getTargetTriple();
+  if (TT.isARM() || TT.isThumb()) {
+    // Windows ARM32 __GSHandlerCheckCommon interprets bit 0 of GSUnwindInfo as
+    // the SP-mixed cookie flag (matching __security_push_cookie), not x64
+    // UNW_FLAG_EHANDLER / UNW_FLAG_UHANDLER. LLVM stores the raw unmixed
+    // __security_cookie on ARM32, so emit the signed 4-byte-aligned offset
+    // with flags = 0.
+    if (OS.isVerboseAsm())
+      OS.AddComment("GS handler data (cookie offset)");
+    OS.emitInt32(static_cast<uint32_t>(*GSCookieOffset));
+    return;
+  }
   uint32_t GSFlags = 0;
   if (shouldEmitPersonality) {
     const Function &F = MF.getFunction();
