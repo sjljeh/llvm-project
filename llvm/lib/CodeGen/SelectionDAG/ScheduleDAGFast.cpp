@@ -13,6 +13,9 @@
 #include "InstrEmitter.h"
 #include "SDNodeDbgValue.h"
 #include "ScheduleDAGSDNodes.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/SchedulerRegistry.h"
@@ -619,56 +622,69 @@ public:
 private:
   std::vector<SDNode*> Sequence;
   DenseMap<SDNode*, SDNode*> GluedMap;  // Cache glue to its user
-
-  void ScheduleNode(SDNode *N);
 };
 } // end anonymous namespace
 
-void ScheduleDAGLinearize::ScheduleNode(SDNode *N) {
-  if (N->getNodeId() != 0)
-    llvm_unreachable(nullptr);
+/// Find the lowered CALLSEQ_START matching a lowered CALLSEQ_END by walking
+/// chain operands (including through TokenFactors) while tracking nested
+/// CALLSEQ_START / CALLSEQ_END pairs. Returns nullptr if unpaired.
+static SDNode *findCallSeqStart(SDNode *DestroyNode, unsigned FrameSetupOpc,
+                                unsigned FrameDestroyOpc) {
+  using KeyT = std::pair<SDNode *, unsigned>;
+  using ValT = std::pair<SDNode *, unsigned>;
+  DenseMap<KeyT, ValT> Memo;
 
-  if (!N->isMachineOpcode() &&
-      (N->getOpcode() == ISD::EntryToken || isPassiveNode(N)))
-    // These nodes do not need to be translated into MIs.
-    return;
+  auto Search = [&](auto &Self, SDNode *N, unsigned NestLevel) -> ValT {
+    unsigned CurMax = NestLevel;
+    while (true) {
+      if (N->getOpcode() == ISD::TokenFactor) {
+        KeyT Key{N, NestLevel};
+        if (auto It = Memo.find(Key); It != Memo.end())
+          return {It->second.first, std::max(CurMax, It->second.second)};
 
-  LLVM_DEBUG(dbgs() << "\n*** Scheduling: ");
-  LLVM_DEBUG(N->dump(DAG));
-  Sequence.push_back(N);
-
-  unsigned NumOps = N->getNumOperands();
-  if (unsigned NumLeft = NumOps) {
-    SDNode *GluedOpN = nullptr;
-    do {
-      const SDValue &Op = N->getOperand(NumLeft-1);
-      SDNode *OpN = Op.getNode();
-
-      if (NumLeft == NumOps && Op.getValueType() == MVT::Glue) {
-        // Schedule glue operand right above N.
-        GluedOpN = OpN;
-        assert(OpN->getNodeId() != 0 && "Glue operand not ready?");
-        OpN->setNodeId(0);
-        ScheduleNode(OpN);
-        continue;
+        SDNode *Best = nullptr;
+        unsigned BestMax = NestLevel;
+        // Guard against cycles (should never happen in a DAG).
+        Memo[Key] = {nullptr, 0};
+        for (const SDValue &Op : N->op_values()) {
+          auto [Cand, CandMax] = Self(Self, Op.getNode(), NestLevel);
+          if (Cand && (!Best || CandMax > BestMax)) {
+            Best = Cand;
+            BestMax = CandMax;
+          }
+        }
+        Memo[Key] = {Best, BestMax};
+        return {Best, std::max(CurMax, BestMax)};
       }
 
-      if (OpN == GluedOpN)
-        // Glue operand is already scheduled.
-        continue;
+      if (N->isMachineOpcode()) {
+        unsigned MOpc = N->getMachineOpcode();
+        if (MOpc == FrameDestroyOpc) {
+          ++NestLevel;
+          CurMax = std::max(CurMax, NestLevel);
+        } else if (MOpc == FrameSetupOpc) {
+          if (NestLevel == 0)
+            return {nullptr, 0};
+          --NestLevel;
+          if (NestLevel == 0)
+            return {N, CurMax};
+        }
+      }
 
-      auto DI = GluedMap.find(OpN);
-      if (DI != GluedMap.end() && DI->second != N)
-        // Users of glues are counted against the glued users.
-        OpN = DI->second;
+      SDNode *Next = nullptr;
+      for (const SDValue &Op : N->op_values()) {
+        if (Op.getValueType() == MVT::Other) {
+          Next = Op.getNode();
+          break;
+        }
+      }
+      if (!Next || Next->getOpcode() == ISD::EntryToken)
+        return {nullptr, 0};
+      N = Next;
+    }
+  };
 
-      unsigned Degree = OpN->getNodeId();
-      assert(Degree > 0 && "Predecessor over-released!");
-      OpN->setNodeId(--Degree);
-      if (Degree == 0)
-        ScheduleNode(OpN);
-    } while (--NumLeft);
-  }
+  return Search(Search, DestroyNode, /*NestLevel=*/0).first;
 }
 
 /// findGluedUser - Find the representative use of a glue value by walking
@@ -684,6 +700,10 @@ void ScheduleDAGLinearize::Schedule() {
 
   Sequence.clear();
   GluedMap.clear();
+
+  const unsigned FrameSetupOpc = TII->getCallFrameSetupOpcode();
+  const unsigned FrameDestroyOpc = TII->getCallFrameDestroyOpcode();
+  SmallVector<SDNode *, 8> FrameDestroys;
 
   SmallVector<SDNode*, 8> Glues;
   unsigned DAGSize = 0;
@@ -702,6 +722,10 @@ void ScheduleDAGLinearize::Schedule() {
         GluedMap.insert(std::make_pair(N, User));
       }
     }
+
+    if (FrameSetupOpc != ~0u && FrameDestroyOpc != ~0u && N->isMachineOpcode() &&
+        N->getMachineOpcode() == FrameDestroyOpc)
+      FrameDestroys.push_back(N);
 
     if (N->isMachineOpcode() ||
         (N->getOpcode() != ISD::EntryToken && !isPassiveNode(N)))
@@ -724,7 +748,313 @@ void ScheduleDAGLinearize::Schedule() {
   }
 
   Sequence.reserve(DAGSize);
-  ScheduleNode(DAG->getRoot().getNode());
+
+  auto getRep = [&](SDNode *N) -> SDNode * {
+    auto It = GluedMap.find(N);
+    return It != GluedMap.end() ? It->second : N;
+  };
+  auto isSkippedNode = [](SDNode *N) {
+    return !N->isMachineOpcode() &&
+           (N->getOpcode() == ISD::EntryToken || isPassiveNode(N));
+  };
+
+  struct CallScope {
+    SDNode *RepS;
+    SDNode *RepD;
+    SmallSetVector<SDNode *, 16> Interval;
+  };
+  SmallVector<CallScope, 8> Scopes;
+  SmallPtrSet<SDNode *, 16> HasCallDestroy;
+  DenseMap<SDNode *, unsigned> DestroyToScope;
+  DenseMap<SDNode *, SmallVector<unsigned, 2>> SetupToScopes;
+  DenseMap<SDNode *, SmallVector<SDNode *, 4>> ExtraPreds;
+
+  // When 2+ call-frame destroys exist in the block, analyze paired
+  // [CallFrameSetup .. CallFrameDestroy] scopes so unrelated calls are never
+  // nested inside an open call frame.
+  if (FrameDestroys.size() >= 2) {
+    DenseMap<SDNode *, SmallVector<SDNode *, 4>> UnitPreds;
+    DenseMap<SDNode *, SmallVector<SDNode *, 4>> UnitUsers;
+    DenseMap<SDNode *, unsigned> Height;
+
+    // Iterative post-order DFS over units reachable from Root to build the
+    // unit adjacency lists and DAG heights (ignoring unreachable dead nodes).
+    SDNode *RootUnit = getRep(DAG->getRoot().getNode());
+    SmallPtrSet<SDNode *, 32> VisitedUnits;
+    SmallVector<std::pair<SDNode *, bool>, 64> Stack;
+    if (!isSkippedNode(RootUnit))
+      Stack.emplace_back(RootUnit, false);
+    while (!Stack.empty()) {
+      auto [Unit, Expanded] = Stack.pop_back_val();
+      if (Expanded) {
+        unsigned H = 0;
+        for (SDNode *Pred : UnitPreds[Unit])
+          H = std::max(H, Height[Pred] + 1);
+        Height[Unit] = H;
+        continue;
+      }
+      // Mark visited on pop (not push) so every predecessor is guaranteed to
+      // finish and populate Height[Pred] before (Unit, true) is popped.
+      if (!VisitedUnits.insert(Unit).second)
+        continue;
+      Stack.emplace_back(Unit, true);
+
+      auto &PredList = UnitPreds[Unit];
+      SmallPtrSet<SDNode *, 8> SeenPreds;
+      for (SDNode *Cur = Unit; Cur;) {
+        if (isSkippedNode(Cur))
+          break;
+        unsigned NumOps = Cur->getNumOperands();
+        SDNode *GluedOpN = nullptr;
+        if (NumOps && Cur->getOperand(NumOps - 1).getValueType() == MVT::Glue)
+          GluedOpN = Cur->getOperand(NumOps - 1).getNode();
+        for (unsigned I = 0; I < NumOps; ++I) {
+          const SDValue &Op = Cur->getOperand(I);
+          if (I + 1 == NumOps && Op.getValueType() == MVT::Glue)
+            continue;
+          SDNode *OpN = Op.getNode();
+          if (OpN == GluedOpN || isSkippedNode(OpN))
+            continue;
+          SDNode *PredUnit = getRep(OpN);
+          if (PredUnit == Unit || isSkippedNode(PredUnit))
+            continue;
+          if (SeenPreds.insert(PredUnit).second) {
+            PredList.push_back(PredUnit);
+            UnitUsers[PredUnit].push_back(Unit);
+            if (!VisitedUnits.count(PredUnit))
+              Stack.emplace_back(PredUnit, false);
+          }
+        }
+        Cur = GluedOpN;
+      }
+    }
+
+    for (SDNode *D : FrameDestroys) {
+      SDNode *RepD = getRep(D);
+      if (!Height.count(RepD))
+        continue;
+      HasCallDestroy.insert(RepD);
+      SDNode *S = findCallSeqStart(D, FrameSetupOpc, FrameDestroyOpc);
+      if (!S)
+        continue;
+      SDNode *RepS = getRep(S);
+      if (!Height.count(RepS) || RepS == RepD)
+        continue;
+
+      unsigned ScopeIdx = Scopes.size();
+      Scopes.push_back({RepS, RepD, {}});
+      DestroyToScope[D] = ScopeIdx;
+      SetupToScopes[S].push_back(ScopeIdx);
+
+      // Compute exact interval I(C) = { X | RepD ->* X and X ->* RepS } using
+      // Height pruning so each call only explores nodes within [H(RepS)..H(RepD)].
+      unsigned MaxH = Height[RepD];
+      SmallPtrSet<SDNode *, 16> Fwd;
+      SmallVector<SDNode *, 16> Work;
+      Fwd.insert(RepS);
+      Work.push_back(RepS);
+      while (!Work.empty()) {
+        SDNode *Cur = Work.pop_back_val();
+        auto It = UnitUsers.find(Cur);
+        if (It == UnitUsers.end())
+          continue;
+        for (SDNode *U : It->second) {
+          if (Height[U] <= MaxH && Fwd.insert(U).second)
+            Work.push_back(U);
+        }
+      }
+
+      auto &Interval = Scopes.back().Interval;
+      if (Fwd.count(RepD)) {
+        Interval.insert(RepD);
+        Work.push_back(RepD);
+        while (!Work.empty()) {
+          SDNode *Cur = Work.pop_back_val();
+          auto It = UnitPreds.find(Cur);
+          if (It == UnitPreds.end())
+            continue;
+          for (SDNode *P : It->second) {
+            if (Fwd.count(P) && Interval.insert(P))
+              Work.push_back(P);
+          }
+        }
+      }
+    }
+
+    // For every external user U not in I(C) of an interior node X in
+    // I(C) \ {RepD} (e.g., an unchained libcall consuming CopyFromReg(SP) from
+    // an unglued DYNAMIC_STACKALLOC), add an artificial edge U -> RepD so RepD
+    // is never scheduled bottom-up before U (which would force U inside [S..D]).
+    DenseSet<std::pair<SDNode *, SDNode *>> AddedExtraEdges;
+    auto canReach = [&](SDNode *From, SDNode *Target) -> bool {
+      SmallPtrSet<SDNode *, 32> Seen;
+      SmallVector<SDNode *, 32> Work;
+      Seen.insert(From);
+      Work.push_back(From);
+      while (!Work.empty()) {
+        SDNode *Cur = Work.pop_back_val();
+        if (Cur == Target)
+          return true;
+        if (auto It = UnitPreds.find(Cur); It != UnitPreds.end()) {
+          for (SDNode *P : It->second)
+            if (Seen.insert(P).second)
+              Work.push_back(P);
+        }
+        if (auto It = ExtraPreds.find(Cur); It != ExtraPreds.end()) {
+          for (SDNode *P : It->second)
+            if (Seen.insert(P).second)
+              Work.push_back(P);
+        }
+      }
+      return false;
+    };
+
+    for (const CallScope &Scope : Scopes) {
+      for (SDNode *X : Scope.Interval) {
+        if (X == Scope.RepD)
+          continue;
+        auto It = UnitUsers.find(X);
+        if (It == UnitUsers.end())
+          continue;
+        for (SDNode *U : It->second) {
+          if (Scope.Interval.count(U) || isSkippedNode(U))
+            continue;
+          if (llvm::is_contained(UnitPreds[U], Scope.RepD))
+            continue;
+          if (AddedExtraEdges.count({U, Scope.RepD}))
+            continue;
+          // Without prior extra edges, U not in I(C) already guarantees RepD
+          // cannot reach U. Once extra edges exist, guard against cycles.
+          if (!AddedExtraEdges.empty() && canReach(Scope.RepD, U))
+            continue;
+          AddedExtraEdges.insert({U, Scope.RepD});
+          ExtraPreds[U].push_back(Scope.RepD);
+          Scope.RepD->setNodeId(Scope.RepD->getNodeId() + 1);
+        }
+      }
+    }
+  }
+
+  SmallVector<unsigned, 4> ActiveScopes;
+  auto shouldDefer = [&](SDNode *Unit) -> bool {
+    if (ActiveScopes.empty() || !HasCallDestroy.count(Unit))
+      return false;
+    // Allow legitimately chain-nested inner calls inside the innermost active
+    // scope to make progress, while deferring disjoint/unrelated calls.
+    return !Scopes[ActiveScopes.back()].Interval.count(Unit);
+  };
+
+  SmallVector<SDNode *, 32> Ready;
+  SmallVector<SDNode *, 8> DeferredCalls;
+  Ready.push_back(DAG->getRoot().getNode());
+
+  while (!Ready.empty() || !DeferredCalls.empty()) {
+    if (!DeferredCalls.empty()) {
+      SmallVector<SDNode *, 8> StillDeferred;
+      for (SDNode *N : DeferredCalls) {
+        if (!shouldDefer(N))
+          Ready.push_back(N);
+        else
+          StillDeferred.push_back(N);
+      }
+      DeferredCalls = std::move(StillDeferred);
+    }
+
+    SDNode *RootN = nullptr;
+    while (!Ready.empty()) {
+      SDNode *Cand = Ready.pop_back_val();
+      if (shouldDefer(Cand)) {
+        DeferredCalls.push_back(Cand);
+        continue;
+      }
+      RootN = Cand;
+      break;
+    }
+    if (!RootN) {
+      // Defensive fallback so malformed/mutually-dependent DAGs never stall.
+      RootN = DeferredCalls.pop_back_val();
+    }
+
+    // Schedule RootN and its entire contiguous glue chain atomically so glued
+    // instructions are never split, tracking open paired call-frame scopes.
+    SmallVector<std::pair<SDNode *, SDNode *>, 8> GlueChain;
+    for (SDNode *Cur = RootN; Cur;) {
+      if (Cur->getNodeId() != 0)
+        llvm_unreachable(nullptr);
+      if (isSkippedNode(Cur))
+        break;
+
+      LLVM_DEBUG(dbgs() << "\n*** Scheduling: ");
+      LLVM_DEBUG(Cur->dump(DAG));
+      Sequence.push_back(Cur);
+
+      if (auto It = DestroyToScope.find(Cur); It != DestroyToScope.end())
+        ActiveScopes.push_back(It->second);
+      if (auto It = SetupToScopes.find(Cur); It != SetupToScopes.end()) {
+        for (unsigned ScopeIdx : It->second) {
+          for (size_t I = ActiveScopes.size(); I > 0; --I) {
+            if (ActiveScopes[I - 1] == ScopeIdx) {
+              ActiveScopes.erase(ActiveScopes.begin() + (I - 1));
+              break;
+            }
+          }
+        }
+      }
+
+      unsigned NumOps = Cur->getNumOperands();
+      SDNode *GluedOpN = nullptr;
+      if (NumOps && Cur->getOperand(NumOps - 1).getValueType() == MVT::Glue) {
+        GluedOpN = Cur->getOperand(NumOps - 1).getNode();
+        assert(GluedOpN->getNodeId() != 0 && "Glue operand not ready?");
+        GluedOpN->setNodeId(0);
+      }
+      GlueChain.emplace_back(Cur, GluedOpN);
+      Cur = GluedOpN;
+    }
+
+    // Release non-glue operands in the same order as recursive DFS (innermost
+    // glued node first, operands from NumOps-1 down to 0), then push onto the
+    // LIFO Ready stack in reverse so the first ready operand pops first.
+    SmallVector<SDNode *, 16> NewlyReady;
+    for (const auto &[N, GluedOpN] : llvm::reverse(GlueChain)) {
+      unsigned NumOps = N->getNumOperands();
+      for (unsigned NumLeft = NumOps; NumLeft > 0; --NumLeft) {
+        const SDValue &Op = N->getOperand(NumLeft - 1);
+        if (NumLeft == NumOps && Op.getValueType() == MVT::Glue)
+          continue;
+        SDNode *OpN = Op.getNode();
+        if (OpN == GluedOpN)
+          continue;
+
+        auto DI = GluedMap.find(OpN);
+        if (DI != GluedMap.end() && DI->second != N)
+          OpN = DI->second;
+
+        unsigned Degree = OpN->getNodeId();
+        assert(Degree > 0 && "Predecessor over-released!");
+        OpN->setNodeId(--Degree);
+        if (Degree == 0)
+          NewlyReady.push_back(OpN);
+      }
+    }
+
+    if (auto It = ExtraPreds.find(RootN); It != ExtraPreds.end()) {
+      for (SDNode *ArtPred : It->second) {
+        unsigned Degree = ArtPred->getNodeId();
+        assert(Degree > 0 && "Artificial predecessor over-released!");
+        ArtPred->setNodeId(--Degree);
+        if (Degree == 0)
+          NewlyReady.push_back(ArtPred);
+      }
+    }
+
+    for (SDNode *OpN : llvm::reverse(NewlyReady)) {
+      if (shouldDefer(OpN))
+        DeferredCalls.push_back(OpN);
+      else
+        Ready.push_back(OpN);
+    }
+  }
 }
 
 MachineBasicBlock*
