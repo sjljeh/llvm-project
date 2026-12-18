@@ -1,13 +1,15 @@
 # REQUIRES: x86
 # RUN: llvm-mc -triple i686-windows-msvc %s -filetype=obj -o %t.obj
-# RUN: lld-link %t.obj -safeseh -out:%t.exe -entry:main
+# RUN: lld-link %t.obj -out:%t.exe -entry:main
 # RUN: llvm-readobj --file-headers %t.exe | FileCheck %s
+# RUN: not lld-link %t.obj -safeseh -out:%t.err.exe -entry:main 2>&1 | FileCheck %s --check-prefix=ERR
 
-# This object lacks a _load_config_used global, so we set
-# IMAGE_DLL_CHARACTERISTICS_NO_SEH even though there is an exception handler.
-# This is a more secure default. If someone wants to use a CRT without a load
-# config and they want to use 32-bit SEH, they will need to provide a
-# safeseh-compatible load config.
+# Without explicit -safeseh, this object lacks a _load_config_used global, so
+# we set IMAGE_DLL_CHARACTERISTICS_NO_SEH even though there is an exception
+# handler. With explicit -safeseh and live SafeSEH handlers, missing
+# __load_config_used is a link error (matching link.exe LNK2001).
+
+# ERR: error: LNK2001: unresolved external symbol __load_config_used
 
 # CHECK-LABEL: Characteristics [
 # CHECK:   IMAGE_DLL_CHARACTERISTICS_NO_SEH

@@ -2739,6 +2739,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle /safeseh, x86 only, on by default, except for mingw.
   if (config->machine == I386) {
     config->safeSEH = args.hasFlag(OPT_safeseh, OPT_safeseh_no, !config->mingw);
+    config->safeSEHExplicit = args.hasFlag(OPT_safeseh, OPT_safeseh_no, false);
     config->noSEH = args.hasArg(OPT_noseh);
   }
 
