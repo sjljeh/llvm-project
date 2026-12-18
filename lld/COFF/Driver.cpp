@@ -2739,6 +2739,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle /safeseh, x86 only, on by default, except for mingw.
   if (config->machine == I386) {
     config->safeSEH = args.hasFlag(OPT_safeseh, OPT_safeseh_no, !config->mingw);
+    config->safeSEHExplicit = args.hasFlag(OPT_safeseh, OPT_safeseh_no, false);
     config->noSEH = args.hasArg(OPT_noseh);
   }
 
@@ -3294,7 +3295,12 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         // feature requiring LoadConfig (such as /guard:cf) is enabled, matching
         // link.exe.
         if (Symbol *s = symtab.findUnderscore("_load_config_used")) {
-          if (!config->kernel || isa<Defined>(s) ||
+          bool needSafeSEHLoadConfig =
+              config->safeSEH && !config->noSEH &&
+              llvm::any_of(ctx.objFileInstances, [](ObjFile *file) {
+                return !file->getSXDataChunks().empty();
+              });
+          if (!config->kernel || isa<Defined>(s) || needSafeSEHLoadConfig ||
               config->guardCF != GuardCFLevel::Off ||
               config->dependentLoadFlags || config->cetCompat)
             symtab.addGCRoot(symtab.mangle("_load_config_used"));
@@ -3392,6 +3398,24 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // If we generated native object files from bitcode files, this resolves
   // references to the symbols we use from them.
   run();
+
+  // Bitcode compilation may have materialized new .sxdata contributions under
+  // /kernel; re-check if lazy _load_config_used must now be pulled from an
+  // archive.
+  if (config->kernel && config->safeSEH && !config->noSEH &&
+      llvm::any_of(ctx.objFileInstances, [](ObjFile *file) {
+        return !file->getSXDataChunks().empty();
+      })) {
+    ctx.forEachActiveSymtab([&](SymbolTable &symtab) {
+      if (Symbol *s = symtab.findUnderscore("_load_config_used")) {
+        if (!isa<Defined>(s))
+          symtab.addGCRoot(symtab.mangle("_load_config_used"));
+      }
+    });
+    while (run())
+      ;
+  }
+
   if (ensureDelayLoadHelper()) {
     ctx.forEachActiveSymtab(
         [](SymbolTable &symtab) { symtab.resolveAlternateNames(); });

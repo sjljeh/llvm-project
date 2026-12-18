@@ -2343,8 +2343,14 @@ void Writer::createSEHTable() {
 
   // Set the "no SEH" characteristic if there really were no handlers, or if
   // there is no load config object to point to the table of handlers.
-  setNoSEHCharacteristic =
-      handlers.empty() || !ctx.symtab.findUnderscore("_load_config_used");
+  // Match link.exe when /SAFESEH is explicitly requested and live handlers
+  // exist: require _load_config_used instead of silently dropping the table.
+  bool HasLoadConfig =
+      dyn_cast_or_null<DefinedRegular>(
+          ctx.symtab.findUnderscore("_load_config_used")) != nullptr;
+  if (!handlers.empty() && !HasLoadConfig && ctx.config.safeSEHExplicit)
+    Err(ctx) << "LNK2001: unresolved external symbol __load_config_used";
+  setNoSEHCharacteristic = handlers.empty() || !HasLoadConfig;
 
   maybeAddRVATable(std::move(handlers), "__safe_se_handler_table",
                    "__safe_se_handler_count");
@@ -3576,6 +3582,26 @@ void Writer::prepareLoadConfig(SymbolTable &symtab, T *loadConfig) {
           reinterpret_cast<const coff_load_configuration64 *>(
               secBuf + (ctx.symtab.loadConfigSym->getRVA() - sec->getRVA()));
       loadConfig->CHPEMetadataPointer = hybridLoadConfig->CHPEMetadataPointer;
+    }
+  }
+
+  if (!ctx.config.is64() && ctx.config.safeSEH) {
+    auto *sehTable = dyn_cast_or_null<DefinedSynthetic>(
+        symtab.findUnderscore("__safe_se_handler_table"));
+    auto *sehCount = dyn_cast_or_null<DefinedAbsolute>(
+        symtab.findUnderscore("__safe_se_handler_count"));
+    if (sehTable && sehCount && sehCount->getVA() != 0) {
+      if (loadConfigSize <
+              offsetof(T, SEHandlerCount) + sizeof(T::SEHandlerCount) ||
+          loadConfig->SEHandlerTable !=
+              ctx.config.imageBase + sehTable->getRVA() ||
+          loadConfig->SEHandlerCount != sehCount->getVA()) {
+        if (ctx.config.safeSEHExplicit) {
+          Err(ctx) << "LNK1280: invalid load config structure for SAFESEH image";
+          return;
+        }
+        Warn(ctx) << "LNK4239: invalid load config structure for SAFESEH image";
+      }
     }
   }
 

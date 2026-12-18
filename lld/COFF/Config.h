@@ -195,6 +195,7 @@ struct Configuration {
 
   // Used for SafeSEH.
   bool safeSEH = false;
+  bool safeSEHExplicit = false;
   Symbol *sehTable = nullptr;
   Symbol *sehCount = nullptr;
   bool noSEH = false;
