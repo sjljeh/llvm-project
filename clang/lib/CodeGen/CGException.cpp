@@ -1956,19 +1956,69 @@ struct CaptureFinder : ConstStmtVisitor<CaptureFinder> {
   CodeGenFunction &ParentCGF;
   const VarDecl *ParentThis;
   bool IsFilter;
+  llvm::function_ref<bool(const Expr *)> HasCapturedVLASize;
   unsigned NestedExceptDepth = 0;
   unsigned NestedFinallyDepth = 0;
   llvm::SmallSetVector<const VarDecl *, 4> Captures;
+  llvm::SmallSetVector<const Expr *, 4> CapturedVLASizeExprs;
   Address SEHCodeSlot = Address::invalid();
   bool NeedsAbnormalTermination = false;
   CaptureFinder(CodeGenFunction &ParentCGF, const VarDecl *ParentThis,
-                bool IsFilter)
-      : ParentCGF(ParentCGF), ParentThis(ParentThis), IsFilter(IsFilter) {}
+                bool IsFilter,
+                llvm::function_ref<bool(const Expr *)> HasCapturedVLASize)
+      : ParentCGF(ParentCGF), ParentThis(ParentThis), IsFilter(IsFilter),
+        HasCapturedVLASize(HasCapturedVLASize) {}
+
+  void visitType(QualType T) {
+    SmallVector<QualType, 4> Worklist;
+    if (!T.isNull() && T->isVariablyModifiedType())
+      Worklist.push_back(T);
+    while (!Worklist.empty()) {
+      QualType Cur = Worklist.pop_back_val();
+      while (!Cur.isNull() && Cur->isVariablyModifiedType()) {
+        const Type *Ty = Cur.getTypePtr();
+        if (const auto *VAT = dyn_cast<VariableArrayType>(Ty)) {
+          if (const Expr *Size = VAT->getSizeExpr()) {
+            if (HasCapturedVLASize(Size))
+              CapturedVLASizeExprs.insert(Size);
+            else
+              Visit(Size);
+          }
+          Cur = VAT->getElementType();
+        } else if (const auto *AT = dyn_cast<ArrayType>(Ty)) {
+          Cur = AT->getElementType();
+        } else if (const auto *PT = dyn_cast<PointerType>(Ty)) {
+          Cur = PT->getPointeeType();
+        } else if (const auto *RT = dyn_cast<ReferenceType>(Ty)) {
+          Cur = RT->getPointeeType();
+        } else if (const auto *MP = dyn_cast<MemberPointerType>(Ty)) {
+          Cur = MP->getPointeeType();
+        } else if (const auto *BP = dyn_cast<BlockPointerType>(Ty)) {
+          Cur = BP->getPointeeType();
+        } else if (const auto *FT = dyn_cast<FunctionProtoType>(Ty)) {
+          for (QualType ParamTy : FT->param_types())
+            if (ParamTy->isVariablyModifiedType())
+              Worklist.push_back(ParamTy);
+          Cur = FT->getReturnType();
+        } else if (const auto *Atomic = dyn_cast<AtomicType>(Ty)) {
+          Cur = Atomic->getValueType();
+        } else if (const auto *Pipe = dyn_cast<PipeType>(Ty)) {
+          Cur = Pipe->getElementType();
+        } else {
+          QualType Desugared =
+              Cur.getSingleStepDesugaredType(ParentCGF.getContext());
+          if (Desugared == Cur)
+            break;
+          Cur = Desugared;
+        }
+      }
+    }
+  }
 
   // Return true if we need to do any capturing work.
   bool foundCaptures() {
-    return !Captures.empty() || SEHCodeSlot.isValid() ||
-           NeedsAbnormalTermination;
+    return !Captures.empty() || !CapturedVLASizeExprs.empty() ||
+           SEHCodeSlot.isValid() || NeedsAbnormalTermination;
   }
 
   void Visit(const Stmt *S) {
@@ -1982,6 +2032,8 @@ struct CaptureFinder : ConstStmtVisitor<CaptureFinder> {
           Visit(Init);
       return;
     }
+    if (const auto *E = dyn_cast<Expr>(S))
+      visitType(E->getType());
     // See if this is a capture, then recurse.
     ConstStmtVisitor<CaptureFinder>::Visit(S);
     if (isa<SEHExceptStmt>(S))
@@ -1995,6 +2047,24 @@ struct CaptureFinder : ConstStmtVisitor<CaptureFinder> {
       --NestedFinallyDepth;
     if (isa<SEHExceptStmt>(S))
       --NestedExceptDepth;
+  }
+
+  void VisitDeclStmt(const DeclStmt *DS) {
+    for (const Decl *D : DS->decls()) {
+      if (const auto *VD = dyn_cast<ValueDecl>(D))
+        visitType(VD->getType());
+      else if (const auto *TD = dyn_cast<TypedefNameDecl>(D))
+        visitType(TD->getUnderlyingType());
+    }
+  }
+
+  void VisitExplicitCastExpr(const ExplicitCastExpr *E) {
+    visitType(E->getTypeAsWritten());
+  }
+
+  void VisitUnaryExprOrTypeTraitExpr(const UnaryExprOrTypeTraitExpr *E) {
+    if (E->isArgumentType())
+      visitType(E->getArgumentType());
   }
 
   void VisitDeclRefExpr(const DeclRefExpr *E) {
@@ -2075,6 +2145,49 @@ Address CodeGenFunction::getOrCreateSEHReturnValuePtrSlot() {
   return SEHFinallyReturnValuePtrSlot;
 }
 
+/// Spill a non-alloca value owned by \p OwnerCGF into a static entry-block
+/// alloca in \p OwnerCGF so it can be escaped via llvm.localescape.
+static llvm::AllocaInst *spillValueToSEHEntrySlot(CodeGenFunction &OwnerCGF,
+                                                  llvm::Value *Val,
+                                                  const Twine &Name) {
+  llvm::AllocaInst *&SpillSlot = OwnerCGF.SEHSpilledPointerLocals[Val];
+  if (SpillSlot)
+    return SpillSlot;
+  llvm::IRBuilder<> AllocaBuilder(OwnerCGF.AllocaInsertPt);
+  SpillSlot = AllocaBuilder.CreateAlloca(Val->getType(), nullptr, Name);
+  if (auto *Inst = dyn_cast<llvm::Instruction>(Val)) {
+    assert(!Inst->isTerminator() && "unexpected terminator in SEH spill");
+    llvm::BasicBlock::iterator StoreIP =
+        isa<llvm::PHINode>(Inst) ? Inst->getParent()->getFirstInsertionPt()
+                                 : std::next(Inst->getIterator());
+    llvm::IRBuilder<> StoreBuilder(StoreIP);
+    StoreBuilder.CreateStore(Val, SpillSlot);
+  } else {
+    llvm::IRBuilder<> StoreBuilder(
+        std::next(OwnerCGF.AllocaInsertPt->getIterator()));
+    StoreBuilder.CreateStore(Val, SpillSlot);
+  }
+  return SpillSlot;
+}
+
+/// Escape \p Alloca in \p OwnerCGF and emit an llvm.localrecover call in the
+/// current outlined SEH helper using \p OwnerFP.
+static llvm::Value *
+emitSEHLocalRecover(llvm::Function *OwnerFn,
+                    llvm::DenseMap<llvm::AllocaInst *, int> &EscapedLocals,
+                    llvm::AllocaInst *Alloca, llvm::Value *OwnerFP,
+                    CGBuilderTy &Builder, CodeGenModule &CGM,
+                    llvm::Type *Int32Ty) {
+  auto InsertPair =
+      EscapedLocals.insert(std::make_pair(Alloca, EscapedLocals.size()));
+  int FrameEscapeIdx = InsertPair.first->second;
+  llvm::Function *FrameRecoverFn = llvm::Intrinsic::getOrInsertDeclaration(
+      &CGM.getModule(), llvm::Intrinsic::localrecover);
+  return Builder.CreateCall(
+      FrameRecoverFn,
+      {OwnerFn, OwnerFP, llvm::ConstantInt::get(Int32Ty, FrameEscapeIdx)});
+}
+
 /// If \p Ptr is a nested SEH local recovery (either an `llvm.localrecover`
 /// call directly, or a load of a spilled pointer from an `llvm.localrecover`
 /// slot), return `{RecoverCall, OptionalLoad}`. Otherwise return `{nullptr,
@@ -2110,6 +2223,8 @@ Address CodeGenFunction::recoverAddrOfEscapedLocal(CodeGenFunction &ParentCGF,
     BasePtr = ParentVar.emitRawPointer(*this);
   BasePtr = BasePtr->stripPointerCasts();
   auto *ParentAlloca = dyn_cast<llvm::AllocaInst>(BasePtr);
+  if (ParentAlloca && !ParentAlloca->isStaticAlloca())
+    ParentAlloca = nullptr;
   auto [ParentRecover, ParentLoad] =
       ParentAlloca ? std::pair<llvm::IntrinsicInst *, llvm::LoadInst *>(nullptr,
                                                                         nullptr)
@@ -2117,37 +2232,14 @@ Address CodeGenFunction::recoverAddrOfEscapedLocal(CodeGenFunction &ParentCGF,
   bool ReloadSpilledPtr = false;
   if (!ParentAlloca && !ParentRecover) {
     ReloadSpilledPtr = true;
-    llvm::AllocaInst *&SpillSlot = ParentCGF.SEHSpilledPointerLocals[BasePtr];
-    if (!SpillSlot) {
-      llvm::IRBuilder<> AllocaBuilder(ParentCGF.AllocaInsertPt);
-      SpillSlot = AllocaBuilder.CreateAlloca(BasePtr->getType(), nullptr,
-                                             BasePtr->getName() + ".spill");
-      if (auto *BaseInst = dyn_cast<llvm::Instruction>(BasePtr)) {
-        assert(!BaseInst->isTerminator() &&
-               "unexpected terminator in LocalDeclMap");
-        llvm::IRBuilder<> StoreBuilder(std::next(BaseInst->getIterator()));
-        StoreBuilder.CreateStore(BasePtr, SpillSlot);
-      } else {
-        llvm::IRBuilder<> StoreBuilder(
-            std::next(ParentCGF.AllocaInsertPt->getIterator()));
-        StoreBuilder.CreateStore(BasePtr, SpillSlot);
-      }
-    }
-    ParentAlloca = SpillSlot;
+    ParentAlloca = spillValueToSEHEntrySlot(ParentCGF, BasePtr,
+                                            BasePtr->getName() + ".spill");
   }
 
   if (ParentAlloca) {
-    // Mark the variable escaped if nobody else referenced it and compute the
-    // localescape index.
-    auto InsertPair = ParentCGF.EscapedLocals.insert(
-        std::make_pair(ParentAlloca, ParentCGF.EscapedLocals.size()));
-    int FrameEscapeIdx = InsertPair.first->second;
-    // call ptr @llvm.localrecover(ptr @parentFn, ptr %fp, i32 N)
-    llvm::Function *FrameRecoverFn = llvm::Intrinsic::getOrInsertDeclaration(
-        &CGM.getModule(), llvm::Intrinsic::localrecover);
-    RecoverCall = Builder.CreateCall(
-        FrameRecoverFn, {ParentCGF.CurFn, ParentFP,
-                         llvm::ConstantInt::get(Int32Ty, FrameEscapeIdx)});
+    RecoverCall =
+        emitSEHLocalRecover(ParentCGF.CurFn, ParentCGF.EscapedLocals,
+                            ParentAlloca, ParentFP, Builder, CGM, Int32Ty);
     if (ReloadSpilledPtr)
       RecoverCall = Builder.CreateLoad(
           Address(RecoverCall, BasePtr->getType(), getPointerAlign()));
@@ -2241,7 +2333,17 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
                                          const Stmt *OutlinedStmt,
                                          bool IsFilter) {
   // Find all captures in the Stmt.
-  CaptureFinder Finder(ParentCGF, ParentCGF.CXXABIThisDecl, IsFilter);
+  auto FindVLASizeOwner = [&](const Expr *SizeExpr) -> CodeGenFunction * {
+    for (CodeGenFunction *Cur = &ParentCGF; Cur; Cur = Cur->ParentCGF)
+      if (Cur->VLASizeMap.contains(SizeExpr))
+        return Cur;
+    return nullptr;
+  };
+  auto HasCapturedVLASize = [&](const Expr *SizeExpr) {
+    return FindVLASizeOwner(SizeExpr) != nullptr;
+  };
+  CaptureFinder Finder(ParentCGF, ParentCGF.CXXABIThisDecl, IsFilter,
+                       HasCapturedVLASize);
   Finder.Visit(OutlinedStmt);
   bool HasBailoutSlot = SEHFinallyBailoutParentAlloca.isValid();
 
@@ -2292,14 +2394,9 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
       if (!AncestorFPs.contains(Next)) {
         llvm::Value *CurFP = AncestorFPs[Cur];
         llvm::AllocaInst *FramePtrAddrAlloca = Cur->getOrCreateSEHParentFPSlot();
-        auto InsertPair = Cur->EscapedLocals.insert(
-            std::make_pair(FramePtrAddrAlloca, Cur->EscapedLocals.size()));
-        int FrameEscapeIdx = InsertPair.first->second;
-        llvm::Function *FrameRecoverFn = llvm::Intrinsic::getOrInsertDeclaration(
-            &CGM.getModule(), llvm::Intrinsic::localrecover);
-        llvm::Value *RecoveredSlot = Builder.CreateCall(
-            FrameRecoverFn,
-            {Cur->CurFn, CurFP, llvm::ConstantInt::get(Int32Ty, FrameEscapeIdx)});
+        llvm::Value *RecoveredSlot = emitSEHLocalRecover(
+            Cur->CurFn, Cur->EscapedLocals, FramePtrAddrAlloca, CurFP, Builder,
+            CGM, Int32Ty);
         AncestorFPs[Next] = Builder.CreateLoad(
             Address(RecoveredSlot, CGM.VoidPtrTy, getPointerAlign()));
       }
@@ -2326,10 +2423,6 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
 
   // Create llvm.localrecover calls for all captures.
   for (const VarDecl *VD : Finder.Captures) {
-    if (VD->getType()->isVariablyModifiedType()) {
-      CGM.ErrorUnsupported(VD, "VLA captured by SEH");
-      continue;
-    }
     assert((isa<ImplicitParamDecl>(VD) || VD->isLocalVarDeclOrParm()) &&
            "captured non-local variable");
 
@@ -2384,6 +2477,29 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
         CXXThisValue = CXXABIThisValue;
       }
     }
+  }
+
+  // Recover any VLA size expressions evaluated in enclosing scopes (e.g., for
+  // variably-modified typedefs, pointers to VLAs, or captured VLAs).
+  for (const Expr *SizeExpr : Finder.CapturedVLASizeExprs) {
+    CodeGenFunction *OwnerCGF = FindVLASizeOwner(SizeExpr);
+    if (!OwnerCGF)
+      continue;
+    llvm::Value *SizeVal = OwnerCGF->VLASizeMap[SizeExpr];
+    if (!SizeVal)
+      continue;
+    if (isa<llvm::Constant>(SizeVal)) {
+      VLASizeMap[SizeExpr] = SizeVal;
+      continue;
+    }
+    llvm::AllocaInst *SpillSlot =
+        spillValueToSEHEntrySlot(*OwnerCGF, SizeVal, "seh.vlasize");
+    llvm::Value *RecoveredSlot = emitSEHLocalRecover(
+        OwnerCGF->CurFn, OwnerCGF->EscapedLocals, SpillSlot,
+        getFPForAncestor(*OwnerCGF), Builder, CGM, Int32Ty);
+    VLASizeMap[SizeExpr] = Builder.CreateLoad(
+        Address(RecoveredSlot, SizeVal->getType(), getSizeAlign()),
+        "vla.size");
   }
 
   if (Finder.SEHCodeSlot.isValid()) {
