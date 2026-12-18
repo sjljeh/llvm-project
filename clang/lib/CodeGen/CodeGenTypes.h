@@ -97,7 +97,8 @@ class CodeGenTypes {
   // Helper to insert CGFunctionInfo objects
   CGFunctionInfo *findOrInsertCGFunctionInfo(
       bool isInstanceMethod, bool isChainCall, bool isDelegateCall,
-      unsigned X86ABIAVXLevel, const FunctionType::ExtInfo &info,
+      bool isMSAllocOrDealloc, unsigned X86ABIAVXLevel,
+      const FunctionType::ExtInfo &info,
       ArrayRef<FunctionProtoType::ExtParameterInfo> paramInfos,
       RequiredArgs required, CanQualType resultType,
       ArrayRef<CanQualType> argTypes, ArrayRef<unsigned> gridConstantArgs = {});
@@ -223,11 +224,11 @@ public:
 
   /// Free functions are functions that are compatible with an ordinary
   /// C function pointer type.
+  bool isMSAllocOrDeallocFunction(const Decl *D) const;
   const CGFunctionInfo &arrangeFunctionDeclaration(const GlobalDecl GD);
-  const CGFunctionInfo &arrangeFreeFunctionCall(const CallArgList &Args,
-                                                const FunctionType *Ty,
-                                                bool ChainCall,
-                                                const FunctionDecl *ABIInfoFD);
+  const CGFunctionInfo &arrangeFreeFunctionCall(
+      const CallArgList &Args, const FunctionType *Ty, bool ChainCall,
+      const FunctionDecl *ABIInfoFD, bool IsMSAllocOrDealloc = false);
   const CGFunctionInfo &arrangeFreeFunctionType(CanQual<FunctionProtoType> Ty);
   const CGFunctionInfo &arrangeFreeFunctionType(CanQual<FunctionNoProtoType> Ty);
 

@@ -416,7 +416,9 @@ enum class FnInfoOpts {
   // ABIInfoFD describes the function being arranged rather than the caller, so
   // its parameter attributes may affect ABI classification.
   IsFunctionDeclaration = 1 << 3,
-  LLVM_MARK_AS_BITMASK_ENUM(/*LargestValue=*/IsFunctionDeclaration)
+  // Microsoft-ABI allocation/deallocation function (operator new/delete).
+  IsMSAllocOrDealloc = 1 << 4,
+  LLVM_MARK_AS_BITMASK_ENUM(/*LargestValue=*/IsMSAllocOrDealloc)
 };
 
 struct DisableDebugLocationUpdates {

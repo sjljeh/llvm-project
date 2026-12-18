@@ -89,7 +89,8 @@ static ABIArgInfo getDirectX86Hva(llvm::Type* T = nullptr) {
 struct CCState {
   CCState(CGFunctionInfo &FI)
       : IsPreassigned(FI.arg_size()), CC(FI.getCallingConvention()),
-	Required(FI.getRequiredArgs()), IsDelegateCall(FI.isDelegateCall()) {}
+        Required(FI.getRequiredArgs()), IsDelegateCall(FI.isDelegateCall()),
+        IsMSAllocOrDealloc(FI.isMSAllocOrDealloc()) {}
 
   llvm::SmallBitVector IsPreassigned;
   unsigned CC = CallingConv::CC_C;
@@ -97,6 +98,7 @@ struct CCState {
   unsigned FreeSSERegs = 0;
   RequiredArgs Required;
   bool IsDelegateCall = false;
+  bool IsMSAllocOrDealloc = false;
 };
 
 /// X86_32ABIInfo - The X86-32 ABI information.
@@ -913,6 +915,8 @@ ABIArgInfo X86_32ABIInfo::classifyArgumentType(QualType Ty, CCState &State,
       Res.setIndirectAlign(CharUnits::fromQuantity(4));
       return Res;
     } else if (RAA == CGCXXABI::RAA_DirectInMemory) {
+      if (State.IsMSAllocOrDealloc)
+        return getIndirectResult(Ty, false, State);
       // The field index doesn't matter, we'll fix it up later.
       return ABIArgInfo::getInAlloca(/*FieldIndex=*/0);
     }

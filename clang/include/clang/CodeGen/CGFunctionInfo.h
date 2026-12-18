@@ -656,6 +656,12 @@ class CGFunctionInfo final
   LLVM_PREFERRED_TYPE(bool)
   unsigned DelegateCall : 1;
 
+  /// Whether this is a Microsoft-ABI allocation or deallocation function
+  /// (operator new/new[]/delete/delete[]), whose non-trivial record arguments
+  /// are caller-destroyed and passed indirectly rather than via inalloca.
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned MSAllocOrDealloc : 1;
+
   /// Whether this function is a CMSE nonsecure call
   LLVM_PREFERRED_TYPE(bool)
   unsigned CmseNSCall : 1;
@@ -722,7 +728,7 @@ class CGFunctionInfo final
 public:
   static CGFunctionInfo *
   create(unsigned llvmCC, bool instanceMethod, bool chainCall,
-         bool delegateCall, unsigned X86ABIAVXLevel,
+         bool delegateCall, bool msAllocOrDealloc, unsigned X86ABIAVXLevel,
          const FunctionType::ExtInfo &extInfo,
          ArrayRef<ExtParameterInfo> paramInfos, CanQualType resultType,
          ArrayRef<CanQualType> argTypes, RequiredArgs required,
@@ -767,6 +773,8 @@ public:
   bool isChainCall() const { return ChainCall; }
 
   bool isDelegateCall() const { return DelegateCall; }
+
+  bool isMSAllocOrDealloc() const { return MSAllocOrDealloc; }
 
   bool isCmseNSCall() const { return CmseNSCall; }
 
@@ -865,6 +873,7 @@ public:
     ID.AddBoolean(InstanceMethod);
     ID.AddBoolean(ChainCall);
     ID.AddBoolean(DelegateCall);
+    ID.AddBoolean(MSAllocOrDealloc);
     ID.AddBoolean(NoReturn);
     ID.AddBoolean(ReturnsRetained);
     ID.AddBoolean(NoCallerSavedRegs);
@@ -888,7 +897,7 @@ public:
   }
   static void Profile(llvm::FoldingSetNodeID &ID, bool InstanceMethod,
                       bool ChainCall, bool IsDelegateCall,
-                      unsigned X86ABIAVXLevel,
+                      bool IsMSAllocOrDealloc, unsigned X86ABIAVXLevel,
                       const FunctionType::ExtInfo &info,
                       ArrayRef<ExtParameterInfo> paramInfos,
                       RequiredArgs required, CanQualType resultType,
@@ -898,6 +907,7 @@ public:
     ID.AddBoolean(InstanceMethod);
     ID.AddBoolean(ChainCall);
     ID.AddBoolean(IsDelegateCall);
+    ID.AddBoolean(IsMSAllocOrDealloc);
     ID.AddBoolean(info.getNoReturn());
     ID.AddBoolean(info.getProducesResult());
     ID.AddBoolean(info.getNoCallerSavedRegs());

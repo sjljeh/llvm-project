@@ -1382,7 +1382,8 @@ static RValue EmitNewDeleteCall(CodeGenFunction &CGF,
   CGCallee Callee = CGCallee::forDirect(CalleePtr, GlobalDecl(CalleeDecl));
   RValue RV = CGF.EmitCall(
       CGF.CGM.getTypes().arrangeFreeFunctionCall(
-          Args, CalleeType, /*ChainCall=*/false, CGF.getCurrentFunctionDecl()),
+          Args, CalleeType, /*ChainCall=*/false, CGF.getCurrentFunctionDecl(),
+          CGF.CGM.getTypes().isMSAllocOrDeallocFunction(CalleeDecl)),
       Callee, ReturnValueSlot(), Args, &CallOrInvoke);
 
   /// C++1y [expr.new]p10:
@@ -1738,9 +1739,8 @@ llvm::Value *CodeGenFunction::EmitCXXNewExpr(const CXXNewExpr *E) {
           AlignValT);
     }
 
-    // FIXME: Why do we not pass a CalleeDecl here?
     EmitCallArgs(allocatorArgs, allocatorType, E->placement_arguments(),
-                 /*AC*/ AbstractCallee(), /*ParamsToSkip*/ ParamsToSkip);
+                 AbstractCallee(allocator), /*ParamsToSkip*/ ParamsToSkip);
 
     RValue RV =
         EmitNewDeleteCall(*this, allocator, allocatorType, allocatorArgs);
