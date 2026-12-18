@@ -123,9 +123,9 @@ public:
   /// Resolve a MASM identifier to its decorated MCSymbol if one exists.
   virtual MCSymbol *resolveIdentifierSymbol(StringRef Name) = 0;
 
-  /// Defer .SAFESEH symbol emission until end of parse so forward-referenced
-  /// PROCs pick up their calling-convention decoration.
-  virtual void addPendingSafeSEHSymbol(StringRef Name) = 0;
+  /// Defer .SAFESEH symbol validation and emission until end of parse so
+  /// forward-referenced PROCs pick up their calling-convention decoration.
+  virtual void addPendingSafeSEHSymbol(StringRef Name, SMLoc Loc) = 0;
 
   /// Consume a pending PUBLIC declaration for Name, returning true if present.
   virtual bool consumePendingPublic(StringRef Name,
