@@ -767,6 +767,9 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
   SmallVector<MCRegister, 4> UsesRegs;
   if (getLexer().is(AsmToken::Identifier) &&
       getTok().getString().equals_insensitive("uses")) {
+    if (Framed)
+      return Error(getTok().getLoc(),
+                   "USES is not allowed in a PROC FRAME procedure");
     Lex();
     bool Is64Bit = getContext().getTargetTriple().isArch64Bit();
     auto isPushableGPR = [Is64Bit](StringRef Name) {
@@ -950,7 +953,10 @@ bool COFFMasmParser::parseDirectiveEndProc(StringRef Directive, SMLoc Loc) {
     return Error(LabelLoc, "endp does not match current procedure '" +
                                CurrentProcedures.back() + "'");
 
+  bool MissingEndProlog = false;
   if (CurrentProceduresFramed.back()) {
+    if (!getStreamer().isWinCFIPrologEnded())
+      MissingEndProlog = true;
     if (CurrentProceduresHasHandler.back()) {
       // Match ml64.exe: PROC FRAME:<handler> always appends a 4-byte zero
       // HandlerData word after the exception handler RVA in .xdata so the
@@ -967,6 +973,8 @@ bool COFFMasmParser::parseDirectiveEndProc(StringRef Directive, SMLoc Loc) {
   CurrentProceduresFramed.pop_back();
   CurrentProceduresHasHandler.pop_back();
   CurrentProceduresHasV2Epilog.pop_back();
+  if (MissingEndProlog)
+    return Error(Loc, "Missing .ENDPROLOG");
   if (parseEOL())
     return addErrorSuffix(" in '" + Twine(Directive) + "' directive");
   return false;
