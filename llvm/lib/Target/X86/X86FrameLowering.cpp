@@ -1385,7 +1385,17 @@ void X86FrameLowering::emitStackProbeCall(
   }
 }
 
-static unsigned calculateSetFPREG(uint64_t SPAdjust) {
+static unsigned calculateSetFPREG(const MachineFunction &MF,
+                                  uint64_t SPAdjust) {
+  // Microsoft CRT's __GSHandlerCheckCommon reads V3 FrameOffset directly from
+  // DispatcherContext->FunctionEntry->UnwindInfoAddress without walking
+  // UNW_FLAG_CHAININFO. Unlike V1/V2 (which carry FrameRegister/FrameOffset in
+  // the UNWIND_INFO header byte 3), V3 encodes SET_FPREG only in Fragment 0's
+  // prolog WOD stream, so chained V3 fragments (NumberOfPrologOps == 0) always
+  // report FrameOffset == 0 to __GSHandlerCheckCommon. Keeping FrameOffset == 0
+  // on V3 /GS frames ensures RBP == EstablisherFrame in every fragment.
+  if (MF.getFrameInfo().hasStackProtectorIndex() && requireWinX64UnwindV3(MF))
+    return 0;
   // Win64 ABI has a less restrictive limitation of 240; 128 works equally well
   // and might require smaller successive adjustments.
   const uint64_t Win64MaxSEHOffset = 128;
@@ -2318,7 +2328,7 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
     // Set RBP to a small fixed offset from RSP. In the funclet case, we base
     // this calculation on the incoming establisher, which holds the value of
     // RSP from the parent frame at the end of the prologue.
-    SEHFrameOffset = calculateSetFPREG(ParentFrameNumBytes);
+    SEHFrameOffset = calculateSetFPREG(MF, ParentFrameNumBytes);
 
     // If this is not a funclet, emit the CFI describing our frame pointer.
     if (NeedsWinCFI && !IsFunclet) {
@@ -2718,7 +2728,7 @@ void X86FrameLowering::emitEpilogue(MachineFunction &MF,
 
   unsigned SEHFrameOffset = 0;
   if (IsWin64Prologue && HasFP)
-    SEHFrameOffset = calculateSetFPREG(SEHStackAllocAmt);
+    SEHFrameOffset = calculateSetFPREG(MF, SEHStackAllocAmt);
 
   // AfterPop is the position to insert .cfi_restore.
   MachineBasicBlock::iterator AfterPop = MBBI;
@@ -3006,7 +3016,7 @@ StackOffset X86FrameLowering::getFrameIndexReference(const MachineFunction &MF,
       FrameSize += SlotSize;
     uint64_t NumBytes = FrameSize - CSSize;
 
-    uint64_t SEHFrameOffset = calculateSetFPREG(NumBytes);
+    uint64_t SEHFrameOffset = calculateSetFPREG(MF, NumBytes);
     if (FI && FI == X86FI->getFAIndex())
       return StackOffset::getFixed(-SEHFrameOffset);
 
