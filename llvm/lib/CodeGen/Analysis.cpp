@@ -17,6 +17,7 @@
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetLowering.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
@@ -992,4 +993,20 @@ llvm::getEHScopeMembership(const MachineFunction &MF) {
       collectEHScopeMembers(EHScopeMembership, EntryBBNumber, &MBB);
 
   return EHScopeMembership;
+}
+
+bool llvm::isInWinEHFunclet(MachineFunction &MF,
+                            const MachineBasicBlock &MBB) {
+  if (!MF.usesWindowsUnwindInfo() || !MF.hasEHFunclets())
+    return false;
+  if (WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo()) {
+    auto &Scopes = EHInfo->EHScopeMembership;
+    // Populate on demand and refresh if a late pass (e.g. inline stack probes)
+    // split a block after membership was cached.
+    if (!Scopes.contains(&MBB))
+      Scopes = getEHScopeMembership(MF);
+    auto It = Scopes.find(&MBB);
+    return It != Scopes.end() && It->second != MF.front().getNumber();
+  }
+  return MBB.isEHFuncletEntry();
 }
