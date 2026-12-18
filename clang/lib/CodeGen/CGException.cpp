@@ -2484,11 +2484,25 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
     }
     setAddrOfLocalVar(VD, Recovered);
 
-    if (isa<ImplicitParamDecl>(VD)) {
+    if (VD == ParentCGF.CXXABIThisDecl) {
       CXXABIThisDecl = ParentCGF.CXXABIThisDecl;
       CXXABIThisAlignment = ParentCGF.CXXABIThisAlignment;
       CXXThisAlignment = ParentCGF.CXXThisAlignment;
       CXXABIThisValue = Builder.CreateLoad(Recovered, "this");
+      if (const auto *RootMD = dyn_cast_or_null<CXXMethodDecl>(
+              RootCGF.CurGD.getDecl());
+          RootCGF.CXXABIThisDecl == VD && RootMD && !RootCGF.CurFuncIsThunk &&
+          RootMD->isVirtual()) {
+        CharUnits Adjustment =
+            CGM.getCXXABI().getVirtualFunctionPrologueThisAdjustment(
+                RootCGF.CurGD);
+        if (!Adjustment.isZero()) {
+          assert(Adjustment.isPositive());
+          CXXABIThisValue = Builder.CreateConstInBoundsGEP1_32(
+              Int8Ty, CXXABIThisValue, -Adjustment.getQuantity(),
+              "this.adjusted");
+        }
+      }
       if (ParentCGF.LambdaThisCaptureField) {
         LambdaThisCaptureField = ParentCGF.LambdaThisCaptureField;
         // We are in a lambda function where "this" is captured so the
