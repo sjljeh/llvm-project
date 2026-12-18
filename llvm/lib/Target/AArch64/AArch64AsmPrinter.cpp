@@ -524,6 +524,13 @@ void AArch64AsmPrinter::LowerPATCHABLE_FUNCTION_ENTER(const MachineInstr &MI)
             .getAsInteger(10, Num))
       return;
     emitNops(Num);
+    if (MF->hasWinCFI() && OutStreamer->hasActiveWinCFI() &&
+        !OutStreamer->isWinCFIPrologEnded()) {
+      auto *TS =
+          static_cast<AArch64TargetStreamer *>(OutStreamer->getTargetStreamer());
+      for (unsigned I = 0; I < Num; ++I)
+        TS->emitARM64WinCFINop();
+    }
     return;
   }
 
