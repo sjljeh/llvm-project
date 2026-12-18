@@ -1963,6 +1963,7 @@ struct CaptureFinder : ConstStmtVisitor<CaptureFinder> {
   llvm::SmallSetVector<const Expr *, 4> CapturedVLASizeExprs;
   Address SEHCodeSlot = Address::invalid();
   bool NeedsAbnormalTermination = false;
+  bool NeedsVAList = false;
   CaptureFinder(CodeGenFunction &ParentCGF, const VarDecl *ParentThis,
                 bool IsFilter,
                 llvm::function_ref<bool(const Expr *)> HasCapturedVLASize)
@@ -2018,7 +2019,7 @@ struct CaptureFinder : ConstStmtVisitor<CaptureFinder> {
   // Return true if we need to do any capturing work.
   bool foundCaptures() {
     return !Captures.empty() || !CapturedVLASizeExprs.empty() ||
-           SEHCodeSlot.isValid() || NeedsAbnormalTermination;
+           SEHCodeSlot.isValid() || NeedsAbnormalTermination || NeedsVAList;
   }
 
   void Visit(const Stmt *S) {
@@ -2115,6 +2116,13 @@ struct CaptureFinder : ConstStmtVisitor<CaptureFinder> {
            ParentCGF.SEHAbnormalTerminationSlot.isValid()))
         NeedsAbnormalTermination = true;
       break;
+    case Builtin::BI__builtin_stdarg_start:
+    case Builtin::BI__builtin_va_start:
+    case Builtin::BI__va_start:
+    case Builtin::BI__builtin_c23_va_start:
+    case Builtin::BI__builtin_ms_va_start:
+      NeedsVAList = true;
+      break;
     }
   }
 };
@@ -2143,6 +2151,26 @@ Address CodeGenFunction::getOrCreateSEHReturnValuePtrSlot() {
                                   Spill.getAlignment().getAsAlign());
   SEHFinallyReturnValuePtrSlot = Spill;
   return SEHFinallyReturnValuePtrSlot;
+}
+
+Address CodeGenFunction::getOrCreateSEHVAListSlot() {
+  assert(!IsOutlinedSEHHelper &&
+         "SEH va_list slot must be created on root host");
+  assert(CurFn->isVarArg() && "SEH va_list capture requires variadic host");
+  if (SEHRootVAListSlot.isValid())
+    return SEHRootVAListSlot;
+  QualType VAListTy = getContext().getBuiltinVaListType();
+  Address Slot = CreateMemTemp(VAListTy, "seh.valist");
+  // Emit llvm.va_start right after AllocaInsertPt in the host entry block so
+  // variadic argument registers are homed and the slot is initialized before
+  // any __try body can fault or invoke an outlined SEH helper.
+  llvm::IRBuilder<> EntryBuilder(std::next(AllocaInsertPt->getIterator()));
+  llvm::Value *SlotPtr = Slot.getBasePointer();
+  EntryBuilder.CreateCall(
+      CGM.getIntrinsic(llvm::Intrinsic::vastart, {SlotPtr->getType()}),
+      SlotPtr);
+  SEHRootVAListSlot = Slot;
+  return SEHRootVAListSlot;
 }
 
 /// Spill a non-alloca value owned by \p OwnerCGF into a static entry-block
@@ -2500,6 +2528,15 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
     VLASizeMap[SizeExpr] = Builder.CreateLoad(
         Address(RecoveredSlot, SizeVal->getType(), getSizeAlign()),
         "vla.size");
+  }
+
+  if (Finder.NeedsVAList) {
+    CodeGenFunction &RootCGF = getSEHRootCGF();
+    if (RootCGF.CurFn->isVarArg()) {
+      Address RootVAList = RootCGF.getOrCreateSEHVAListSlot();
+      SEHRootVAListSlot = recoverAddrOfEscapedLocal(
+          RootCGF, RootVAList, getFPForAncestor(RootCGF));
+    }
   }
 
   if (Finder.SEHCodeSlot.isValid()) {

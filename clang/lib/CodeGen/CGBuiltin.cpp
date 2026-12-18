@@ -3497,12 +3497,20 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
   case Builtin::BI__builtin_va_start:
   case Builtin::BI__va_start:
   case Builtin::BI__builtin_c23_va_start:
-  case Builtin::BI__builtin_va_end:
-    EmitVAStartEnd(BuiltinID == Builtin::BI__va_start
-                       ? EmitScalarExpr(E->getArg(0))
-                       : EmitVAListRef(E->getArg(0)).emitRawPointer(*this),
-                   BuiltinID != Builtin::BI__builtin_va_end);
+  case Builtin::BI__builtin_va_end: {
+    Value *VAList = BuiltinID == Builtin::BI__va_start
+                        ? EmitScalarExpr(E->getArg(0))
+                        : EmitVAListRef(E->getArg(0)).emitRawPointer(*this);
+    if (BuiltinID != Builtin::BI__builtin_va_end && IsOutlinedSEHHelper &&
+        SEHRootVAListSlot.isValid()) {
+      Builder.CreateCall(
+          CGM.getIntrinsic(Intrinsic::vacopy, {VAList->getType()}),
+          {VAList, SEHRootVAListSlot.emitRawPointer(*this)});
+    } else {
+      EmitVAStartEnd(VAList, BuiltinID != Builtin::BI__builtin_va_end);
+    }
     return RValue::get(nullptr);
+  }
   case Builtin::BI__builtin_va_copy: {
     Value *DstPtr = EmitVAListRef(E->getArg(0)).emitRawPointer(*this);
     Value *SrcPtr = EmitVAListRef(E->getArg(1)).emitRawPointer(*this);
@@ -7317,10 +7325,16 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
   }
 
   case Builtin::BI__builtin_ms_va_start:
-  case Builtin::BI__builtin_ms_va_end:
+  case Builtin::BI__builtin_ms_va_end: {
+    Value *VAList = EmitMSVAListRef(E->getArg(0)).emitRawPointer(*this);
+    if (BuiltinID == Builtin::BI__builtin_ms_va_start && IsOutlinedSEHHelper &&
+        SEHRootVAListSlot.isValid())
+      return RValue::get(Builder.CreateCall(
+          CGM.getIntrinsic(Intrinsic::vacopy, {VAList->getType()}),
+          {VAList, SEHRootVAListSlot.emitRawPointer(*this)}));
     return RValue::get(
-        EmitVAStartEnd(EmitMSVAListRef(E->getArg(0)).emitRawPointer(*this),
-                       BuiltinID == Builtin::BI__builtin_ms_va_start));
+        EmitVAStartEnd(VAList, BuiltinID == Builtin::BI__builtin_ms_va_start));
+  }
 
   case Builtin::BI__builtin_ms_va_copy: {
     // Lower this manually. We can't reliably determine whether or not any

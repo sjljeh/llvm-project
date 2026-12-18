@@ -874,6 +874,11 @@ public:
   /// nested inside a __finally block.
   Address SEHAbnormalTerminationSlot = Address::invalid();
 
+  /// Host va_list slot (in the root variadic function) or its recovered
+  /// address (in an outlined SEH __finally / __except filter helper) used to
+  /// implement va_start inside outlined SEH helpers via llvm.va_copy.
+  Address SEHRootVAListSlot = Address::invalid();
+
   /// Emits a landing pad for the current EH stack.
   llvm::BasicBlock *EmitLandingPad();
 
@@ -3935,6 +3940,11 @@ public:
   /// block holding the indirect ReturnValue pointer for sret/inalloca returns
   /// from outlined __finally helpers.
   Address getOrCreateSEHReturnValuePtrSlot();
+
+  /// Returns (creating if needed) an entry-block va_list alloca initialized
+  /// with llvm.va_start in the root variadic host function, so outlined SEH
+  /// __finally / __except filter helpers can implement va_start via va_copy.
+  Address getOrCreateSEHVAListSlot();
 
   /// Returns (creating if needed) an alloca in this outlined SEH helper holding
   /// the immediate parent function's recovered local-escape frame pointer.
