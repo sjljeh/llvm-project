@@ -1,0 +1,82 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-mc -triple=x86_64-pc-windows-msvc -filetype=obj %t/trunc-slot.s -o %t/trunc-slot.obj
+# RUN: llvm-readobj --unwind %t/trunc-slot.obj 2>&1 | FileCheck %s --check-prefix=TRUNC-SLOT
+# RUN: llvm-mc -triple=x86_64-pc-windows-msvc -filetype=obj %t/trunc-hdr.s -o %t/trunc-hdr.obj
+# RUN: llvm-readobj --unwind %t/trunc-hdr.obj 2>&1 | FileCheck %s --check-prefix=TRUNC-HDR
+# RUN: llvm-mc -triple=x86_64-pc-windows-msvc -filetype=obj %t/offset-end.s -o %t/offset-end.obj
+# RUN: llvm-readobj --unwind %t/offset-end.obj 2>&1 | FileCheck %s --check-prefix=OFFSET-END
+# RUN: llvm-mc -triple=aarch64-pc-windows-msvc -filetype=obj %t/arm64-oob.s -o %t/arm64-oob.obj
+# RUN: not llvm-readobj --unwind %t/arm64-oob.obj 2>&1 | FileCheck %s --check-prefix=ARM64-OOB
+
+# TRUNC-SLOT-DAG: corrupt unwind data
+# TRUNC-SLOT-DAG: 0x01: PUSH_NONVOL reg=RAX
+# TRUNC-SLOT-DAG: 0x02: PUSH_NONVOL reg=RAX
+# TRUNC-SLOT-NOT: ALLOC_LARGE
+
+# TRUNC-HDR-NOT: Version:
+# TRUNC-HDR: corrupt unwind data
+
+# OFFSET-END: UnwindInfoAddress: x_end
+# OFFSET-END-NOT: UnwindInfo {
+# OFFSET-END-NOT: Version:
+
+# ARM64-OOB: LLVM ERROR: .xdata must be at least 8 bytes in size
+
+#--- trunc-slot.s
+.text
+bad_fn:
+  nop
+  nop
+  nop
+  ret
+bad_fn_end:
+
+.section .pdata,"dr"
+  .rva bad_fn, bad_fn_end, bad_xdata
+
+.section .xdata,"dr"
+bad_xdata:
+  .byte 0x01, 0x04, 0x03, 0x00
+  .byte 0x01, 0x00
+  .byte 0x02, 0x00
+  .byte 0x03, 0x11
+
+#--- trunc-hdr.s
+.text
+f:
+  ret
+f_end:
+
+.section .pdata,"dr"
+  .rva f, f_end, x
+
+.section .xdata,"dr"
+x:
+  .byte 0x01, 0x00
+
+#--- offset-end.s
+.text
+f:
+  ret
+f_end:
+
+.section .pdata,"dr"
+  .rva f, f_end, x_end
+
+.section .xdata,"dr"
+  .byte 0x01, 0x00, 0x00, 0x00
+x_end:
+
+#--- arm64-oob.s
+.text
+f:
+  ret
+f_end:
+
+.section .pdata,"dr"
+  .rva f
+  .rva x_oob
+
+.section .xdata,"dr"
+  .long 0x00000001
+x_oob:

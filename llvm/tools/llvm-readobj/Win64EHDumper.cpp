@@ -961,6 +961,10 @@ void Dumper::printHandlerData(const Context &Ctx, const coff_section *Section,
     printGSHandlerData(SectionContents, DataOffset + 4);
 }
 
+static bool hasBytes(ArrayRef<uint8_t> Buf, uint64_t Offset, uint64_t Size) {
+  return Offset <= Buf.size() && Size <= Buf.size() - Offset;
+}
+
 void Dumper::printUnwindInfo(const Context &Ctx, const coff_section *Section,
                              uint64_t Offset, const UnwindInfo &UI,
                              ArrayRef<uint8_t> SectionContents) {
@@ -984,7 +988,7 @@ void Dumper::printUnwindInfo(const Context &Ctx, const coff_section *Section,
     bool SeenFirstEpilog = false;
     for (const UnwindCode *UCI = UC.begin(), *UCE = UC.end(); UCI < UCE; ++UCI) {
       unsigned UsedSlots = getNumUsedSlots(*UCI);
-      if (UsedSlots > UC.size()) {
+      if (UsedSlots > static_cast<size_t>(UCE - UCI)) {
         errs() << "corrupt unwind data";
         return;
       }
@@ -996,11 +1000,19 @@ void Dumper::printUnwindInfo(const Context &Ctx, const coff_section *Section,
 
   uint64_t LSDAOffset = Offset + getOffsetOfLSDA(UI);
   if (UI.getFlags() & (UNW_ExceptionHandler | UNW_TerminateHandler)) {
+    if (!hasBytes(SectionContents, LSDAOffset, sizeof(uint32_t))) {
+      errs() << "corrupt unwind data";
+      return;
+    }
     uint32_t HandlerRVA = UI.getLanguageSpecificHandlerOffset();
     SW.printString("Handler",
                    formatSymbol(Ctx, Section, LSDAOffset, HandlerRVA));
     printHandlerData(Ctx, Section, SectionContents, LSDAOffset, HandlerRVA);
   } else if (UI.getFlags() & UNW_ChainInfo) {
+    if (!hasBytes(SectionContents, LSDAOffset, sizeof(RuntimeFunction))) {
+      errs() << "corrupt unwind data";
+      return;
+    }
     if (const RuntimeFunction *Chained = UI.getChainedFunctionEntry()) {
       DictScope CS(SW, "Chained");
       printRuntimeFunctionEntry(Ctx, Section, LSDAOffset, *Chained);
@@ -1035,7 +1047,7 @@ void Dumper::printRuntimeFunction(const Context &Ctx,
   if (Contents.empty())
     return;
 
-  if (Offset > Contents.size())
+  if (Offset >= Contents.size())
     return;
 
   // Check version before casting to UnwindInfo struct.
@@ -1047,6 +1059,17 @@ void Dumper::printRuntimeFunction(const Context &Ctx,
     ArrayRef<uint8_t> RawData = Contents.slice(Offset);
     printUnwindInfoV3(Ctx, XData, Offset, RawData, Contents);
   } else {
+    // V1/V2 header is 4 bytes followed by NumCodes * 2 bytes of unwind codes.
+    if (!hasBytes(Contents, Offset, 4)) {
+      errs() << "corrupt unwind data";
+      return;
+    }
+    uint8_t NumCodes = Contents[Offset + 2];
+    if (!hasBytes(Contents, Offset,
+                  4 + uint64_t(NumCodes) * sizeof(UnwindCode))) {
+      errs() << "corrupt unwind data";
+      return;
+    }
     const auto UI =
         reinterpret_cast<const UnwindInfo *>(Contents.data() + Offset);
     printUnwindInfo(Ctx, XData, Offset, *UI, Contents);

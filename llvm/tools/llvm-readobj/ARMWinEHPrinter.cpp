@@ -1103,15 +1103,16 @@ bool Decoder::dumpXDataRecord(const COFFObjectFile &COFF,
     return false;
 
   uint64_t SectionVA = Section.getAddress();
-  uint64_t Offset = VA - SectionVA;
-  const ulittle32_t *Data =
-    reinterpret_cast<const ulittle32_t *>(Contents.data() + Offset);
-
   // Sanity check to ensure that the .xdata header is present.
   // A header is one or two words, followed by at least one word to describe
   // the unwind codes. Applicable to both ARM and AArch64.
-  if (Contents.size() - Offset < 8)
+  if (VA < SectionVA || VA - SectionVA > Contents.size() ||
+      Contents.size() - (VA - SectionVA) < 8)
     reportFatalUsageError(".xdata must be at least 8 bytes in size");
+
+  uint64_t Offset = VA - SectionVA;
+  const ulittle32_t *Data =
+      reinterpret_cast<const ulittle32_t *>(Contents.data() + Offset);
 
   const ExceptionDataRecord XData(Data, isAArch64);
   DictScope XRS(SW, "ExceptionData");
@@ -1128,9 +1129,11 @@ bool Decoder::dumpXDataRecord(const COFFObjectFile &COFF,
   uint64_t ByteCodeLength = XData.CodeWords() * sizeof(uint32_t);
   SW.printNumber("ByteCodeLength", ByteCodeLength);
 
-  if ((int64_t)(Contents.size() - Offset - 4 * HeaderWords(XData) -
-                (XData.E() ? 0 : XData.EpilogueCount() * 4) -
-                (XData.X() ? 8 : 0)) < (int64_t)ByteCodeLength) {
+  uint64_t Remaining = Contents.size() - Offset;
+  uint64_t FixedBytes = 4ULL * HeaderWords(XData) +
+                        (XData.E() ? 0ULL : uint64_t(XData.EpilogueCount()) * 4) +
+                        (XData.X() ? 8ULL : 0ULL);
+  if (Remaining < FixedBytes || Remaining - FixedBytes < ByteCodeLength) {
     SW.flush();
     reportFatalUsageError("Malformed unwind data");
   }
