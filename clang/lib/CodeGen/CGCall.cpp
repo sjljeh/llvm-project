@@ -566,6 +566,23 @@ const CGFunctionInfo &CodeGenTypes::arrangeCXXConstructorCall(
                                  ABIInfoFD);
 }
 
+bool CodeGenTypes::isMSAllocOrDeallocFunction(const Decl *D) const {
+  if (!Target.getCXXABI().isMicrosoft())
+    return false;
+  const auto *FD = dyn_cast_or_null<FunctionDecl>(D);
+  if (!FD)
+    return false;
+  switch (FD->getOverloadedOperator()) {
+  case OO_New:
+  case OO_Array_New:
+  case OO_Delete:
+  case OO_Array_Delete:
+    return true;
+  default:
+    return false;
+  }
+}
+
 /// Arrange the argument and result information for the declaration or
 /// definition of the given function.
 const CGFunctionInfo &
@@ -599,10 +616,10 @@ CodeGenTypes::arrangeFunctionDeclaration(const GlobalDecl GD) {
   CanQualTypeList argTypes;
   ExtParameterInfoList paramInfos;
   appendParameterTypes(*this, argTypes, paramInfos, FTP);
-  return arrangeLLVMFunctionInfo(FTP->getReturnType().getUnqualifiedType(),
-                                 FnInfoOpts::IsFunctionDeclaration, argTypes,
-                                 FTP->getExtInfo(), paramInfos,
-                                 RequiredArgs::forPrototypePlus(FTP, 0), FD);
+  return arrangeLLVMFunctionInfo(
+      FTP->getReturnType().getUnqualifiedType(),
+      FnInfoOpts::IsFunctionDeclaration, argTypes, FTP->getExtInfo(),
+      paramInfos, RequiredArgs::forPrototypePlus(FTP, 0), FD);
 }
 
 /// Arrange the argument and result information for the declaration or
@@ -714,7 +731,8 @@ static const CGFunctionInfo &
 arrangeFreeFunctionLikeCall(CodeGenTypes &CGT, CodeGenModule &CGM,
                             const CallArgList &args, const FunctionType *fnType,
                             unsigned numExtraRequiredArgs, bool chainCall,
-                            const FunctionDecl *ABIInfoFD) {
+                            const FunctionDecl *ABIInfoFD,
+                            bool isMSAllocOrDealloc = false) {
   assert(args.size() >= numExtraRequiredArgs);
 
   ExtParameterInfoList paramInfos;
@@ -745,6 +763,8 @@ arrangeFreeFunctionLikeCall(CodeGenTypes &CGT, CodeGenModule &CGM,
   for (const auto &arg : args)
     argTypes.push_back(CGT.getContext().getCanonicalParamType(arg.Ty));
   FnInfoOpts opts = chainCall ? FnInfoOpts::IsChainCall : FnInfoOpts::None;
+  if (isMSAllocOrDealloc)
+    opts |= FnInfoOpts::IsMSAllocOrDealloc;
   return CGT.arrangeLLVMFunctionInfo(GetReturnType(fnType->getReturnType()),
                                      opts, argTypes, fnType->getExtInfo(),
                                      paramInfos, required, ABIInfoFD);
@@ -756,9 +776,10 @@ arrangeFreeFunctionLikeCall(CodeGenTypes &CGT, CodeGenModule &CGM,
 /// target-dependent in crazy ways.
 const CGFunctionInfo &CodeGenTypes::arrangeFreeFunctionCall(
     const CallArgList &args, const FunctionType *fnType, bool chainCall,
-    const FunctionDecl *ABIInfoFD) {
+    const FunctionDecl *ABIInfoFD, bool isMSAllocOrDealloc) {
   return arrangeFreeFunctionLikeCall(*this, CGM, args, fnType,
-                                     chainCall ? 1 : 0, chainCall, ABIInfoFD);
+                                     chainCall ? 1 : 0, chainCall, ABIInfoFD,
+                                     isMSAllocOrDealloc);
 }
 
 /// A block function is essentially a free function with an
@@ -884,9 +905,10 @@ const CGFunctionInfo &CodeGenTypes::arrangeCall(const CGFunctionInfo &signature,
 
   const CGFunctionInfo *newFI = findOrInsertCGFunctionInfo(
       signature.isInstanceMethod(), signature.isChainCall(),
-      signature.isDelegateCall(), X86ABIAVXLevel, signature.getExtInfo(),
-      paramInfos, signature.getRequiredArgs(), signature.getReturnType(),
-      argTypes, signature.getGridConstantArgs());
+      signature.isDelegateCall(), signature.isMSAllocOrDealloc(),
+      X86ABIAVXLevel, signature.getExtInfo(), paramInfos,
+      signature.getRequiredArgs(), signature.getReturnType(), argTypes,
+      signature.getGridConstantArgs());
   return *newFI;
 }
 
@@ -1136,30 +1158,36 @@ const CGFunctionInfo &CodeGenTypes::arrangeLLVMFunctionInfo(
       (opts & FnInfoOpts::IsChainCall) == FnInfoOpts::IsChainCall;
   bool isDelegateCall =
       (opts & FnInfoOpts::IsDelegateCall) == FnInfoOpts::IsDelegateCall;
-  unsigned X86ABIAVXLevel = CGM.getABIInfo().getX86ABIAVXLevel(ABIInfoFD, info);
   // ABIInfoFD can describe the caller when arranging calls. Only use its
-  // parameter attributes when arranging that declaration.
+  // parameter attributes and declaration kind when arranging that declaration.
   bool isFunctionDeclaration = (opts & FnInfoOpts::IsFunctionDeclaration) ==
                                FnInfoOpts::IsFunctionDeclaration;
+  bool isMSAllocOrDealloc =
+      (opts & FnInfoOpts::IsMSAllocOrDealloc) ==
+          FnInfoOpts::IsMSAllocOrDealloc ||
+      (isFunctionDeclaration && isMSAllocOrDeallocFunction(ABIInfoFD));
+  unsigned X86ABIAVXLevel = CGM.getABIInfo().getX86ABIAVXLevel(ABIInfoFD, info);
   auto gridConstantArgs = getGridConstantArgs(
       CGM, isFunctionDeclaration ? ABIInfoFD : nullptr, isInstanceMethod);
 
   const CGFunctionInfo *newFI = findOrInsertCGFunctionInfo(
-      isInstanceMethod, isChainCall, isDelegateCall, X86ABIAVXLevel, info,
-      paramInfos, required, resultType, argTypes, gridConstantArgs);
+      isInstanceMethod, isChainCall, isDelegateCall, isMSAllocOrDealloc,
+      X86ABIAVXLevel, info, paramInfos, required, resultType, argTypes,
+      gridConstantArgs);
   return *newFI;
 }
 
 CGFunctionInfo *CodeGenTypes::findOrInsertCGFunctionInfo(
     bool isInstanceMethod, bool isChainCall, bool isDelegateCall,
-    unsigned X86ABIAVXLevel, const FunctionType::ExtInfo &info,
+    bool isMSAllocOrDealloc, unsigned X86ABIAVXLevel,
+    const FunctionType::ExtInfo &info,
     ArrayRef<FunctionProtoType::ExtParameterInfo> paramInfos,
     RequiredArgs required, CanQualType resultType,
     ArrayRef<CanQualType> argTypes, ArrayRef<unsigned> gridConstantArgs) {
   llvm::FoldingSetNodeID ID;
   CGFunctionInfo::Profile(ID, isInstanceMethod, isChainCall, isDelegateCall,
-                          X86ABIAVXLevel, info, paramInfos, required,
-                          resultType, argTypes, gridConstantArgs);
+                          isMSAllocOrDealloc, X86ABIAVXLevel, info, paramInfos,
+                          required, resultType, argTypes, gridConstantArgs);
 
   llvm::FoldingSetInsertToken InsertToken;
   CGFunctionInfo *FI = FunctionInfos.lookup(ID, InsertToken);
@@ -1170,8 +1198,9 @@ CGFunctionInfo *CodeGenTypes::findOrInsertCGFunctionInfo(
 
   // Construct the function info.  We co-allocate the ArgInfos.
   FI = CGFunctionInfo::create(CC, isInstanceMethod, isChainCall, isDelegateCall,
-                              X86ABIAVXLevel, info, paramInfos, resultType,
-                              argTypes, required, gridConstantArgs);
+                              isMSAllocOrDealloc, X86ABIAVXLevel, info,
+                              paramInfos, resultType, argTypes, required,
+                              gridConstantArgs);
   FunctionInfos.insert(FI, InsertToken);
 
   bool inserted = FunctionsBeingProcessed.insert(FI).second;
@@ -1227,10 +1256,10 @@ CGFunctionInfo *CodeGenTypes::findOrInsertCGFunctionInfo(
 
 CGFunctionInfo *CGFunctionInfo::create(
     unsigned llvmCC, bool instanceMethod, bool chainCall, bool delegateCall,
-    unsigned X86ABIAVXLevel, const FunctionType::ExtInfo &info,
-    ArrayRef<ExtParameterInfo> paramInfos, CanQualType resultType,
-    ArrayRef<CanQualType> argTypes, RequiredArgs required,
-    ArrayRef<unsigned> gridConstantArgs) {
+    bool msAllocOrDealloc, unsigned X86ABIAVXLevel,
+    const FunctionType::ExtInfo &info, ArrayRef<ExtParameterInfo> paramInfos,
+    CanQualType resultType, ArrayRef<CanQualType> argTypes,
+    RequiredArgs required, ArrayRef<unsigned> gridConstantArgs) {
   assert(paramInfos.empty() || paramInfos.size() == argTypes.size());
   assert(!required.allowsOptionalArgs() ||
          required.getNumRequiredArgs() <= argTypes.size());
@@ -1249,6 +1278,7 @@ CGFunctionInfo *CGFunctionInfo::create(
   FI->InstanceMethod = instanceMethod;
   FI->ChainCall = chainCall;
   FI->DelegateCall = delegateCall;
+  FI->MSAllocOrDealloc = msAllocOrDealloc;
   FI->CmseNSCall = info.getCmseNSCall();
   FI->NoReturn = info.getNoReturn();
   FI->ReturnsRetained = info.getProducesResult();
@@ -3313,8 +3343,12 @@ void CodeGenModule::ConstructAttributeList(StringRef Name,
           // This includes trivially-destructible objects, as well as objects
           // whose destruction / clean-up is carried out within the callee
           // (e.g., Obj-C ARC-managed structs, MSVC callee-destroyed objects).
+          // Under the Microsoft C++ ABI, placement allocation/deallocation
+          // functions are caller-destroyed and must keep the object live on
+          // return so a throwing constructor can pass it to operator delete.
           if (!ParamType.isDestructedType() || !ParamType->isRecordType() ||
-              ParamType->castAsRecordDecl()->isParamDestroyedInCallee())
+              (!FI.isMSAllocOrDealloc() &&
+               ParamType->castAsRecordDecl()->isParamDestroyedInCallee()))
             Attrs.addDeadOnReturnAttr(llvm::DeadOnReturnInfo());
         }
       }
@@ -4829,7 +4863,7 @@ void CodeGenFunction::EmitDelegateCallArg(CallArgList &args,
 
   // Deactivate the cleanup for the callee-destructed param that was pushed.
   if (type->isRecordType() && !CurFuncIsThunk &&
-      type->castAsRecordDecl()->isParamDestroyedInCallee() &&
+      cast<ParmVarDecl>(param)->isDestroyedInCallee() &&
       param->needsDestruction(getContext())) {
     EHScopeStack::stable_iterator cleanup =
         CalleeDestructedParamCleanups.lookup(cast<ParmVarDecl>(param));
@@ -5277,7 +5311,9 @@ void CodeGenFunction::EmitCallArgs(
   };
 
   // Insert a stack save if we're going to need any inalloca args.
-  if (hasInAllocaArgs(CGM, ExplicitCC, ArgTypes)) {
+  bool IsMSAllocOrDealloc =
+      CGM.getTypes().isMSAllocOrDeallocFunction(AC.getDecl());
+  if (!IsMSAllocOrDealloc && hasInAllocaArgs(CGM, ExplicitCC, ArgTypes)) {
     assert(getTarget().getTriple().getArch() == llvm::Triple::x86 &&
            "inalloca only supported on x86");
     Args.allocateArgumentMemory(*this);
@@ -5297,7 +5333,7 @@ void CodeGenFunction::EmitCallArgs(
             (isa<ObjCMethodDecl>(AC.getDecl()) &&
              isObjCMethodWithTypeParams(cast<ObjCMethodDecl>(AC.getDecl())))) &&
            "Argument and parameter types don't match");
-    EmitCallArg(Args, *Arg, ArgTypes[Idx]);
+    EmitCallArg(Args, *Arg, ArgTypes[Idx], IsMSAllocOrDealloc);
     // In particular, we depend on it being the last arg in Args, and the
     // objectsize bits depend on there only being one arg if !LeftToRight.
     assert(InitialArgSize + 1 == Args.size() &&
@@ -5382,7 +5418,7 @@ void CodeGenFunction::EmitWritebacks(const CallArgList &args) {
 }
 
 void CodeGenFunction::EmitCallArg(CallArgList &args, const Expr *E,
-                                  QualType type) {
+                                  QualType type, bool ForceCallerDestroyed) {
   std::optional<DisableDebugLocationUpdates> Dis;
   if (isa<CXXDefaultArgExpr>(E))
     Dis.emplace(*this);
@@ -5410,10 +5446,11 @@ void CodeGenFunction::EmitCallArg(CallArgList &args, const Expr *E,
 
   bool HasAggregateEvalKind = hasAggregateEvaluationKind(type);
 
-  // In the Microsoft C++ ABI, aggregate arguments are destructed by the callee.
-  // However, we still have to push an EH-only cleanup in case we unwind before
-  // we make it to the call.
-  if (type->isRecordType() &&
+  // In the Microsoft C++ ABI, aggregate arguments are destructed by the callee,
+  // except for allocation and deallocation functions (operator new/delete),
+  // where the caller retains ownership so placement operator delete can observe
+  // the same live argument if initialization throws.
+  if (!ForceCallerDestroyed && type->isRecordType() &&
       type->castAsRecordDecl()->isParamDestroyedInCallee()) {
     // If we're using inalloca, use the argument memory.  Otherwise, use a
     // temporary.
@@ -5869,9 +5906,8 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
     llvm::Instruction *IP = CallArgs.getStackBase();
     llvm::AllocaInst *AI;
     if (IP) {
-      IP = IP->getNextNode();
       AI = new llvm::AllocaInst(ArgStruct, DL.getAllocaAddrSpace(), "argmem",
-                                IP->getIterator());
+                                std::next(IP->getIterator()));
     } else {
       AI = CreateTempAlloca(ArgStruct, "argmem");
     }

@@ -3010,10 +3010,33 @@ SourceRange ParmVarDecl::getSourceRange() const {
   return DeclaratorDecl::getSourceRange();
 }
 
+static bool isAllocOrDeallocFunction(const DeclContext *DC) {
+  const auto *FD = dyn_cast_or_null<FunctionDecl>(DC);
+  if (!FD)
+    return false;
+  switch (FD->getOverloadedOperator()) {
+  case OO_New:
+  case OO_Array_New:
+  case OO_Delete:
+  case OO_Array_Delete:
+    return true;
+  default:
+    return false;
+  }
+}
+
 bool ParmVarDecl::isDestroyedInCallee() const {
   // ns_consumed only affects code generation in ARC
   if (hasAttr<NSConsumedAttr>())
     return getASTContext().getLangOpts().ObjCAutoRefCount;
+
+  // Under the Microsoft C++ ABI, placement allocation and deallocation
+  // functions do not destroy their parameters in the callee because a single
+  // placement argument object may be passed to both operator new and (if
+  // initialization throws) operator delete.
+  if (getASTContext().getTargetInfo().getCXXABI().isMicrosoft() &&
+      isAllocOrDeallocFunction(getDeclContext()))
+    return false;
 
   // FIXME: isParamDestroyedInCallee() should probably imply
   // isDestructedType()
