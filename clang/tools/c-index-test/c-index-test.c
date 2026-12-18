@@ -1223,24 +1223,17 @@ static CXString createCXString(const char *CS) {
   return Str;
 }
 
-static CXString duplicateCXString(const char *CS) {
-  CXString Str;
-  Str.data = strdup(CS);
-  Str.private_flags = 1; /* CXS_Malloc */
-  return Str;
-}
-
-static CXString GetCursorSource(CXCursor Cursor) {
+static char *GetCursorSource(CXCursor Cursor) {
   CXSourceLocation Loc = clang_getCursorLocation(Cursor);
   CXString source;
   CXFile file;
   const char *b;
-  CXString result;
+  char *result;
   clang_getExpansionLocation(Loc, &file, 0, 0, 0);
   source = clang_getFileName(file);
   if (!clang_getCString(source)) {
     clang_disposeString(source);
-    return createCXString("<invalid loc>");
+    return strdup("<invalid loc>");
   }
 #ifdef __MVS__
 #pragma clang diagnostic push
@@ -1251,7 +1244,7 @@ static CXString GetCursorSource(CXCursor Cursor) {
 #ifdef __MVS__
 #pragma clang diagnostic pop
 #endif
-  result = duplicateCXString(b);
+  result = strdup(b);
   clang_disposeString(source);
   return result;
 }
@@ -1376,12 +1369,11 @@ enum CXChildVisitResult FilteredPrintingVisitor(CXCursor Cursor,
   if (!Data->Filter || (Cursor.kind == *(enum CXCursorKind *)Data->Filter)) {
     CXSourceLocation Loc = clang_getCursorLocation(Cursor);
     unsigned line, column;
-    CXString source;
+    char *source;
     clang_getFileLocation(Loc, 0, &line, &column, 0);
     source = GetCursorSource(Cursor);
-    printf("// %s: %s:%d:%d: ", FileCheckPrefix, clang_getCString(source), line,
-           column);
-    clang_disposeString(source);
+    printf("// %s: %s:%d:%d: ", FileCheckPrefix, source, line, column);
+    free(source);
     PrintCursor(Cursor, Data->CommentSchemaFile);
     PrintCursorExtent(Cursor);
     if (clang_isDeclaration(Cursor.kind)) {
@@ -1450,10 +1442,10 @@ static enum CXChildVisitResult FunctionScanVisitor(CXCursor Cursor,
       if (Ref.kind == CXCursor_NoDeclFound) {
         /* Nothing found here; that's fine. */
       } else if (Ref.kind != CXCursor_FunctionDecl) {
-        CXString CursorSource = GetCursorSource(Ref);
-        printf("// %s: %s:%d:%d: ", FileCheckPrefix,
-               clang_getCString(CursorSource), curLine, curColumn);
-        clang_disposeString(CursorSource);
+        char *CursorSource = GetCursorSource(Ref);
+        printf("// %s: %s:%d:%d: ", FileCheckPrefix, CursorSource, curLine,
+               curColumn);
+        free(CursorSource);
         PrintCursor(Ref, Data->CommentSchemaFile);
         printf("\n");
       }
@@ -1475,15 +1467,14 @@ enum CXChildVisitResult USRVisitor(CXCursor C, CXCursor parent,
   if (!Data->Filter || (C.kind == *(enum CXCursorKind *)Data->Filter)) {
     CXString USR = clang_getCursorUSR(C);
     const char *cstr = clang_getCString(USR);
-    CXString CursorSource;
+    char *CursorSource;
     if (!cstr || cstr[0] == '\0') {
       clang_disposeString(USR);
       return CXChildVisit_Recurse;
     }
     CursorSource = GetCursorSource(C);
-    printf("// %s: %s %s", FileCheckPrefix, clang_getCString(CursorSource),
-           cstr);
-    clang_disposeString(CursorSource);
+    printf("// %s: %s %s", FileCheckPrefix, CursorSource, cstr);
+    free(CursorSource);
 
     PrintCursorExtent(C);
     printf("\n");
