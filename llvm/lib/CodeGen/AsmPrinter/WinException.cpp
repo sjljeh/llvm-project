@@ -65,6 +65,10 @@ static bool usesAlphaWindowsEH(const AsmPrinter &Asm) {
   return usesAlpha32WindowsEH(Asm) || usesAlpha64WindowsEH(Asm);
 }
 
+static bool usesIA64WindowsEH(const AsmPrinter &Asm) {
+  return Asm.MAI.getWinEHEncodingType() == WinEH::EncodingType::IA64;
+}
+
 static bool usesAbsolutePointerWinEH(const AsmPrinter &Asm) {
   return Asm.TM.getTargetTriple().getArch() == Triple::x86 ||
          usesMIPSWindowsEH(Asm) || usesPPCWindowsEH(Asm) ||
@@ -137,11 +141,12 @@ std::optional<TargetFrameLowering::WinGSHandlerInfo>
 WinException::getWin64GSHandlerInfo(const MachineFunction &MF) {
   const MachineFrameInfo &MFI = MF.getFrameInfo();
   const Triple &TT = Asm->TM.getTargetTriple();
+  const bool IsWin64IA64 = usesIA64WindowsEH(*Asm);
   // Only MSVC and Windows-Itanium CRTs use __security_cookie and provide
   // __GSHandlerCheck*; MinGW uses __stack_chk_guard / __stack_chk_fail.
   if ((!TT.isWindowsMSVCEnvironment() && !TT.isWindowsItaniumEnvironment()) ||
       !MF.usesWindowsUnwindInfo() ||
-      (!MF.hasWinCFI() || !MF.needsWinCFI()) ||
+      (!IsWin64IA64 && (!MF.hasWinCFI() || !MF.needsWinCFI())) ||
       !MFI.hasStackProtectorIndex())
     return std::nullopt;
   const Function &F = MF.getFunction();
@@ -266,7 +271,10 @@ void WinException::beginFunction(const MachineFunction *MF) {
 
   const Function &F = MF->getFunction();
 
-  shouldEmitMoves = MF->hasWinCFI() && MF->needsWinCFI();
+  if (usesIA64WindowsEH(*Asm))
+    shouldEmitMoves = MF->usesWindowsUnwindInfo();
+  else
+    shouldEmitMoves = MF->hasWinCFI() && MF->needsWinCFI();
 
   const TargetLoweringObjectFile &TLOF = Asm->getObjFileLowering();
   unsigned PerEncoding = TLOF.getPersonalityEncoding();
@@ -336,7 +344,10 @@ void WinException::beginFunction(const MachineFunction *MF) {
   }
 
   GSHandlerInfo = getWin64GSHandlerInfo(*MF);
-  beginFunclet(MF->front(), Asm->CurrentFnSym);
+  MCSymbol *EntrySym =
+      usesIA64WindowsEH(*Asm) ? Asm->getFunctionSymbolForDebug(&F)
+                              : Asm->CurrentFnSym;
+  beginFunclet(MF->front(), EntrySym);
 }
 
 void WinException::markFunctionEnd() {
@@ -365,8 +376,8 @@ void WinException::endFunction(const MachineFunction *MF) {
   }
 
   // endFuncletImpl already emitted inline handler data inside .seh_handlerdata
-  // for table-based SEH and Itanium-style SEH, as well as legacy Windows NT
-  // MIPS/PowerPC/Alpha C++ EH.
+  // for table-based SEH (non-IA64) and Itanium-style SEH, as well as legacy
+  // Windows NT MIPS/PowerPC/Alpha C++ EH.
   if (EmittedInlineLSDA)
     return;
   if (Per == EHPersonality::MSVC_CXX && isLegacyMSVCCXXPersonality(F) &&
@@ -385,8 +396,16 @@ void WinException::endFunction(const MachineFunction *MF) {
     // Emit the tables appropriate to the personality function in use. If we
     // don't recognize the personality, assume it uses an Itanium-style LSDA.
     if (Per == EHPersonality::MSVC_TableSEH) {
+      if (usesIA64WindowsEH(*Asm)) {
+        StringRef FuncLinkageName =
+            GlobalValue::dropLLVMManglingEscape(F.getName());
+        MCSymbol *ScopeTableSym = Asm->OutContext.getOrCreateSymbol(
+            Twine("$seh_scope_table$", FuncLinkageName));
+        Asm->OutStreamer->emitValueToAlignment(Align(4));
+        Asm->OutStreamer->emitLabel(ScopeTableSym);
+      }
       emitCSpecificHandlerTable(MF);
-      if (GSHandlerInfo)
+      if (GSHandlerInfo && !usesIA64WindowsEH(*Asm))
         emitWin64GSHandlerData();
     } else if (Per == EHPersonality::MSVC_X86SEH)
       emitExceptHandlerTable(MF);
@@ -519,6 +538,22 @@ void WinException::beginFunclet(const MachineBasicBlock &MBB,
     bool HandlerUnwind = true;
     bool HandlerExcept =
         IsExceptionHandler || (GSHandlerInfo && !MBB.isEHFuncletEntry());
+    if (usesIA64WindowsEH(*Asm) && PerFn &&
+        classifyEHPersonality(PerFn) == EHPersonality::MSVC_TableSEH &&
+        !(GSHandlerInfo && !MBB.isEHFuncletEntry())) {
+      HandlerUnwind = false;
+      HandlerExcept = false;
+      if (const WinEHFuncInfo *FuncInfo = Asm->MF->getWinEHFuncInfo()) {
+        for (const SEHUnwindMapEntry &UME : FuncInfo->SEHUnwindMap) {
+          if (UME.IsFinally)
+            HandlerUnwind = true;
+          else
+            HandlerExcept = true;
+        }
+      }
+      if (!HandlerUnwind && !HandlerExcept)
+        HandlerUnwind = HandlerExcept = true;
+    }
     if (!CurrentFuncletEntry->isCleanupFuncletEntry())
       Asm->OutStreamer->emitWinEHHandler(PersHandlerSym, HandlerUnwind,
                                          HandlerExcept);
@@ -550,6 +585,11 @@ void WinException::endFuncletImpl() {
     EHPersonality Per = EHPersonality::Unknown;
     if (F.hasPersonalityFn())
       Per = classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
+
+    // Ensure the active streamer section is the funclet's .text section before
+    // emitWinEHHandlerData() closes the code range.
+    if (usesIA64WindowsEH(*Asm))
+      Asm->OutStreamer->switchSection(CurrentFuncletTextSection);
 
     if (Per == EHPersonality::MSVC_CXX && isLegacyMSVCCXXPersonality(F) &&
         usesMIPSWindowsEH(*Asm)) {
@@ -623,11 +663,21 @@ void WinException::endFuncletImpl() {
       // Emit an UNWIND_INFO struct describing the prologue.
       Asm->OutStreamer->emitWinEHHandlerData();
 
-      // If this is the parent function in Win64 SEH, emit the LSDA
-      // immediately following .seh_handlerdata before .seh_endproc so
-      // multi-segment .xdata can capture and replay it.
-      emitCSpecificHandlerTable(MF);
-      EmittedInlineLSDA = true;
+      if (usesIA64WindowsEH(*Asm)) {
+        // Windows IA-64 .xdata stores a 4-byte DIR32NB RVA pointer to the
+        // out-of-line ScopeTable immediately after the personality RVA.
+        StringRef FuncLinkageName =
+            GlobalValue::dropLLVMManglingEscape(F.getName());
+        MCSymbol *ScopeTableSym = Asm->OutContext.getOrCreateSymbol(
+            Twine("$seh_scope_table$", FuncLinkageName));
+        Asm->OutStreamer->emitValue(create32bitRef(ScopeTableSym), 4);
+      } else {
+        // If this is the parent function in Win64 SEH, emit the LSDA
+        // immediately following .seh_handlerdata before .seh_endproc so
+        // multi-segment .xdata can capture and replay it.
+        emitCSpecificHandlerTable(MF);
+        EmittedInlineLSDA = true;
+      }
       if (GSHandlerInfo)
         emitWin64GSHandlerData();
     } else if (GSHandlerInfo && !CurrentFuncletUsesPersonality &&
@@ -709,8 +759,8 @@ int WinException::getFrameIndexOffset(int FrameIndex,
     return TFI.getFrameIndexReferenceFromSP(*Asm->MF, FrameIndex).getFixed() +
            TFI.getWinEHParentFrameOffset(*Asm->MF);
   if (usesPPCWindowsEH(*Asm) || usesAlphaWindowsEH(*Asm) ||
-      TT.isARM() || TT.isThumb())
-    // Windows NT PowerPC, Alpha64, and ARM32 establish frames at
+      usesIA64WindowsEH(*Asm) || TT.isARM() || TT.isThumb())
+    // Windows NT PowerPC, Alpha64, IA-64, and ARM32 establish frames at
     // incoming SP, so CatchObjOffset and UnwindHelp displacements are signed
     // offsets from incoming SP.
     return Asm->MF->getFrameInfo().getObjectOffset(FrameIndex);
@@ -1033,9 +1083,9 @@ void WinException::emitSEHActionsForRange(const WinEHFuncInfo &FuncInfo,
       // HandlerAddress unconditionally, so synthesize a leaf filter returning 1.
       MCSymbol *Filter = nullptr;
       if (UME.Filter) {
-        // Descriptor-based targets (PowerPC) invoke SEH filters at their
+        // Descriptor-based targets (PowerPC, IA-64) invoke SEH filters at their
         // direct code entry point rather than through a function descriptor.
-        Filter = usesPPCWindowsEH(*Asm)
+        Filter = (usesPPCWindowsEH(*Asm) || usesIA64WindowsEH(*Asm))
                      ? Asm->getFunctionSymbolForDebug(UME.Filter)
                      : Asm->getSymbol(UME.Filter);
       } else if (NeedsLeafCatchAllFilter) {
@@ -1043,9 +1093,13 @@ void WinException::emitSEHActionsForRange(const WinEHFuncInfo &FuncInfo,
           CatchAllFilterSym = Ctx.createTempSymbol("seh_catch_all_filter");
         Filter = CatchAllFilterSym;
       }
+      // On Windows IA-64, __C_specific_handler switches on
+      // (HandlerAddress & 0x7): 7 = EXCEPTION_EXECUTE_HANDLER,
+      // 5 = EXCEPTION_CONTINUE_SEARCH, 3 = EXCEPTION_CONTINUE_EXECUTION.
+      const int64_t CatchAllSentinel = usesIA64WindowsEH(*Asm) ? 7 : 1;
       FilterOrFinally = Filter
                             ? create32bitRef(Filter)
-                            : MCConstantExpr::create(1, Ctx);
+                            : MCConstantExpr::create(CatchAllSentinel, Ctx);
       ExceptOrNull = create32bitRef(Handler->getSymbol());
     }
 
@@ -1155,6 +1209,10 @@ void WinException::emitCXXFrameHandler3Table(const MachineFunction *MF) {
   AddComment("IPToStateXData");
   OS.emitValue(create32bitRef(IPToStateXData), 4);
 
+  if (usesIA64WindowsEH(*Asm))
+    assert(FuncInfo.UnwindHelpFrameIdx != std::numeric_limits<int>::max() &&
+           "Windows IA-64 __CxxFrameHandler3 requires 40-byte FuncInfo with "
+           "UnwindHelp");
   if (FuncInfo.UnwindHelpFrameIdx != std::numeric_limits<int>::max() &&
       MF->usesWindowsUnwindInfo()) {
     AddComment("UnwindHelp");
@@ -1236,9 +1294,10 @@ void WinException::emitCXXFrameHandler3Table(const MachineFunction *MF) {
 
     const bool IsARM32EH = Asm->TM.getTargetTriple().isARM() ||
                            Asm->TM.getTargetTriple().isThumb();
+    const bool IsIA64EH = usesIA64WindowsEH(*Asm);
     // All funclets use the same parent frame offset currently.
     unsigned ParentFrameOffset = 0;
-    if (shouldEmitPersonality && !IsARM32EH) {
+    if (shouldEmitPersonality && !IsARM32EH && !IsIA64EH) {
       const TargetFrameLowering *TFI = MF->getSubtarget().getFrameLowering();
       ParentFrameOffset = TFI->getWinEHParentFrameOffset(*MF);
     }
@@ -1284,7 +1343,7 @@ void WinException::emitCXXFrameHandler3Table(const MachineFunction *MF) {
         AddComment("Handler");
         OS.emitValue(create32bitRef(HandlerSym), 4);
 
-        if (shouldEmitPersonality && !IsARM32EH) {
+        if (shouldEmitPersonality && !IsARM32EH && !IsIA64EH) {
           AddComment("ParentFrameOffset");
           OS.emitInt32(ParentFrameOffset);
         }

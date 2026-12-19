@@ -15203,3 +15203,21 @@ TargetLowering::getWinSEHLocalUnwindCallInfo(SelectionDAG &DAG,
       DAG.getNode(ISD::FRAMEADDR, DL, PtrVT, DAG.getIntPtrConstant(0, DL));
   return {"_local_unwind", Frame};
 }
+
+std::pair<const char *, TargetLowering::ArgListTy>
+TargetLowering::getWinSEHLocalUnwindCallArgs(
+    SelectionDAG &DAG, const SDLoc &DL, BasicBlock *HandlerBB,
+    MachineBasicBlock *HandlerMBB) const {
+  Type *PtrTy = PointerType::getUnqual(*DAG.getContext());
+  EVT PtrVT = getPointerTy(DAG.getDataLayout());
+  HandlerMBB->setMachineBlockAddressTaken();
+  HandlerMBB->setAddressTakenIRBlock(HandlerBB);
+  SDValue Destination =
+      DAG.getBlockAddress(BlockAddress::get(HandlerBB), PtrVT);
+  auto [CalleeName, Frame] = getWinSEHLocalUnwindCallInfo(DAG, DL);
+
+  ArgListTy Args;
+  Args.emplace_back(Frame, PtrTy);
+  Args.emplace_back(Destination, PtrTy);
+  return {CalleeName, std::move(Args)};
+}

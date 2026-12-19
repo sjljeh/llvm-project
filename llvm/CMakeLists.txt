@@ -574,6 +574,7 @@ set(LLVM_ALL_EXPERIMENTAL_TARGETS
   Alpha
   ARC
   CSKY
+  IA64
   M68k
   PISA
   Xtensa

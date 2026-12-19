@@ -6284,9 +6284,19 @@ public:
 
   /// Return `{CalleeName, ParentEstablisherFrame}` for lowering
   /// llvm.seh.localunwind into a CRT local-unwind helper call
-  /// (`_local_unwind` or `#_local_unwind`).
+  /// (`_local_unwind`, `#_local_unwind`, or `__jump_unwind`).
   LLVM_ABI virtual std::pair<const char *, SDValue>
   getWinSEHLocalUnwindCallInfo(SelectionDAG &DAG, const SDLoc &DL) const;
+
+  /// Build `{CalleeName, Args}` for lowering llvm.seh.localunwind into a CRT
+  /// local-unwind helper call. Defaults to the 2-argument
+  /// `(ParentEstablisherFrame, BlockAddress(HandlerBB))` ABI via
+  /// getWinSEHLocalUnwindCallInfo(); targets with different CRT signatures
+  /// (such as Windows IA-64's 3-argument `__jump_unwind`) override this hook.
+  LLVM_ABI virtual std::pair<const char *, ArgListTy>
+  getWinSEHLocalUnwindCallArgs(SelectionDAG &DAG, const SDLoc &DL,
+                               BasicBlock *HandlerBB,
+                               MachineBasicBlock *HandlerMBB) const;
 
   /// Lower TLS global address SDNode for target independent emulated TLS model.
   virtual SDValue LowerToTLSEmulatedModel(const GlobalAddressSDNode *GA,

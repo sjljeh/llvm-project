@@ -1,0 +1,640 @@
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -start-before=ia64-vliw-bundler-scheduler -verify-machineinstrs %s -o - \
+# RUN:   | FileCheck %s
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -start-before=ia64-vliw-bundler-scheduler -enable-new-pm -verify-machineinstrs %s -o - \
+# RUN:   | FileCheck %s
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -start-before=ia64-vliw-bundler-scheduler -verify-machineinstrs %s -o %t.s
+# RUN: llvm-ias -N so -F COFF32_PLUS -X explicit -o %t.obj %t.s
+
+--- |
+  declare i64 @ext_fn(i64, i64)
+  define i64 @pack_fallthrough_cond_br() { ret i64 0 }
+  define i64 @pack_shared_uncond_trampoline() { ret i64 0 }
+  define i64 @coissue_fallthrough_cloop() { ret i64 0 }
+  define i64 @invert_early_exit_cloop() { ret i64 0 }
+  define i64 @no_dup_shared_cloop_latch() { ret i64 0 }
+  define i64 @no_invert_cloop_unchecked_nat() { ret i64 0 }
+  define i64 @depredicate_call_const_arg_and_pres_tie() { ret i64 0 }
+  define i64 @no_depredicate_call_arg_live_after() { ret i64 0 }
+  define i64 @pack_stalled_cycle_multiway_br() { ret i64 0 }
+  define i64 @no_invert_cloop_nat_via_setf_getf() { ret i64 0 }
+  define i64 @no_invert_cloop_unchecked_chks_base() { ret i64 0 }
+  define i64 @no_depredicate_sret_redefined_pred() { ret i64 0 }
+  define i64 @no_pred_nop_fill_past_earlier_term() { ret i64 0 }
+...
+---
+# 1. Single-predecessor fallthrough conditional branch packing:
+#    bb.1 contains only `(p6) br.cond %bb.3` and falls through to bb.4.
+#    Folding bb.1 into bb.0 packs `(p9) br.cond` and `(p6) br.cond` into one
+#    `.mbb` bundle and erases bb.1 cleanly.
+name:            pack_fallthrough_cond_br
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.2(0x30000000), %bb.1(0x50000000)
+    liveins: $r14, $r32, $r33, $b0, $ar64
+
+    $p9, dead $p0 = CMP_EQ_UNC $r14, $r32, $p0
+    $p6, dead $p0 = CMP_EQ_UNC_IMM 0, $r14, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p9
+
+  bb.1:
+    successors: %bb.3(0x30000000), %bb.4(0x50000000)
+    liveins: $p6, $r33, $b0, $ar64
+
+    BR_COND_DPNT_FEW %bb.3, killed $p6
+
+  bb.4:
+    liveins: $r33, $b0, $ar64
+
+    $r8 = ADDS 1, $r0, $p0
+    ST8 $r33, $r8, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+
+  bb.2:
+    liveins: $r33, $b0, $ar64
+
+    $r8 = ADDS 2, $r0, $p0
+    ST8 $r33, $r8, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+
+  bb.3:
+    liveins: $r33, $b0, $ar64
+
+    $r8 = ADDS 3, $r0, $p0
+    ST8 $r33, $r8, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+...
+# CHECK-LABEL: .proc .pack_fallthrough_cond_br
+# CHECK:       { .mbb
+# CHECK:         (p9) br.cond.{{[sd]}}p{{nt|tk}}.few
+# CHECK-NEXT:    (p6) br.cond.{{[sd]}}p{{nt|tk}}.few
+---
+# 2. Shared (pred_size == 2) 1-op unconditional trampoline cloning:
+#    bb.1 is targeted by bb.2 and fallen into by bb.0; cloning `br.cond %bb.4`
+#    into bb.0 packs `(p6) br.cond %bb.3 | br.cond %bb.4` into one `.mbb` bundle.
+name:            pack_shared_uncond_trampoline
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.3(0x40000000), %bb.1(0x40000000)
+    liveins: $r14, $r33, $b0, $ar64
+
+    $p6, dead $p0 = CMP_EQ_UNC_IMM 0, $r14, $p0
+    BR_COND_DPNT_FEW %bb.3, killed $p6
+
+  bb.1:
+    successors: %bb.4(0x80000000)
+    liveins: $r33, $b0, $ar64
+
+    BR_UNCOND_SPTK_FEW %bb.4
+
+  bb.3:
+    successors: %bb.2(0x40000000), %bb.4(0x40000000)
+    liveins: $r14, $r33, $b0, $ar64
+
+    $p7, dead $p0 = CMP_EQ_UNC_IMM 1, $r14, $p0
+    BR_COND_DPNT_FEW %bb.4, killed $p7
+
+  bb.2:
+    successors: %bb.1(0x80000000)
+    liveins: $r33, $b0, $ar64
+
+    $r15 = ADDS 7, $r0, $p0
+    ST8 $r33, killed $r15, $p0
+    BR_UNCOND_SPTK_FEW %bb.1
+
+  bb.4:
+    liveins: $r33, $b0, $ar64
+
+    $r8 = ADDS 0, $r0, $p0
+    ST8 $r33, $r8, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+...
+# CHECK-LABEL: .proc .pack_shared_uncond_trampoline
+# CHECK:       { .mbb
+# CHECK-NEXT:    cmp.eq.unc p6, p0 = 0, r14
+# CHECK-NEXT:    (p6) br.cond.{{[sd]}}p{{nt|tk}}.few
+# CHECK-NEXT:    br.cond.sptk.few {{.*}} ;;
+# CHECK-NEXT:  }
+---
+# 3. Early-exit fallthrough `br.cloop` co-issue:
+#    bb.1 ends in `(p7) br.cond %bb.3` falling through to single-pred bb.2
+#    containing `br.cloop %bb.1; br.cond %bb.4`. Both pack into one `.mbb`
+#    bundle with `br.cloop` strictly in Slot 2!
+name:            coissue_fallthrough_cloop
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1(0x80000000)
+    liveins: $r14, $r33, $b0, $ar64
+
+    $ar65 = MOV_IMM_TO_AR_I 9, $p0
+
+  bb.1:
+    successors: %bb.3(0x10000000), %bb.2(0x70000000)
+    liveins: $r14, $r33, $b0, $ar64, $ar65
+
+    $r15, $r14 = LD1_IMM $r14, 1, $p0
+    dead $p0, $p7 = CMP4_EQ_UNC_IMM 0, killed $r15, $p0
+    BR_COND_DPNT_FEW %bb.3, killed $p7
+
+  bb.2:
+    successors: %bb.1(0x70000000), %bb.4(0x10000000)
+    liveins: $r14, $r33, $b0, $ar64, $ar65
+
+    BR_CLOOP_DPTK_FEW %bb.1, implicit-def $ar65, implicit $ar65
+    BR_UNCOND_SPTK_FEW %bb.4
+
+  bb.3:
+    liveins: $r33, $b0, $ar64
+
+    $r8 = ADDS 1, $r0, $p0
+    ST8 $r33, $r8, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+
+  bb.4:
+    liveins: $r33, $b0, $ar64
+
+    $r8 = ADDS 0, $r0, $p0
+    ST8 $r33, $r8, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+...
+# CHECK-LABEL: .proc .coissue_fallthrough_cloop
+# CHECK:       { .mbb
+# CHECK-NEXT:    cmp4.eq.unc p0, p7 = 0, r15
+# CHECK-NEXT:    (p7) br.cond.{{[sd]}}p{{nt|tk}}.few
+# CHECK-NEXT:    br.cloop.{{[sd]}}p{{nt|tk}}.few {{.*}} ;;
+# CHECK-NEXT:  }
+---
+# 4. Early-exit jump-over-exit `br.cloop` branch inversion:
+#    `cmp.eq.unc p0, p7 = 0, r15; (p7) br.cond %bb.2; br.cond %bb.4` with
+#    single-pred layout-adjacent `bb.2: br.cloop %bb.1` inverts to
+#    `cmp.eq.unc p7, p0 = 0, r15; (p7) br.cond %bb.4; br.cloop %bb.1` in ONE
+#    `.mbb` bundle, eliminating bb.2 and the unconditional jump completely.
+name:            invert_early_exit_cloop
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1(0x80000000)
+    liveins: $r14, $r33, $b0, $ar64
+
+    $ar65 = MOV_IMM_TO_AR_I 9, $p0
+
+  bb.1:
+    successors: %bb.2(0x70000000), %bb.4(0x10000000)
+    liveins: $r14, $r33, $b0, $ar64, $ar65
+
+    $r15, $r14 = LD1_IMM $r14, 1, $p0
+    dead $p0, $p7 = CMP_EQ_UNC_IMM 0, killed $r15, $p0
+    BR_COND_DPTK_FEW %bb.2, killed $p7
+    BR_UNCOND_SPTK_FEW %bb.4
+
+  bb.2:
+    successors: %bb.1(0x70000000), %bb.3(0x10000000)
+    liveins: $r14, $r33, $b0, $ar64, $ar65
+
+    BR_CLOOP_DPTK_FEW %bb.1, implicit-def $ar65, implicit $ar65
+
+  bb.3:
+    liveins: $r33, $b0, $ar64
+
+    $r8 = ADDS 0, $r0, $p0
+    ST8 $r33, $r8, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+
+  bb.4:
+    liveins: $r33, $b0, $ar64
+
+    $r8 = ADDS 1, $r0, $p0
+    ST8 $r33, $r8, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+...
+# CHECK-LABEL: .proc .invert_early_exit_cloop
+# CHECK:       { .mbb
+# CHECK-NEXT:    cmp.eq.unc p7, p0 = 0, r15
+# CHECK-NEXT:    (p7) br.cond.{{[sd]}}p{{nt|tk}}.few
+# CHECK-NEXT:    br.cloop.{{[sd]}}p{{nt|tk}}.few {{.*}} ;;
+# CHECK-NEXT:  }
+---
+# 5. Negative non-duplication test: a shared `br.cloop` latch with pred_size == 2
+#    MUST NEVER be duplicated or folded into either predecessor.
+name:            no_dup_shared_cloop_latch
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1(0x80000000)
+    liveins: $r14, $r33, $b0, $ar64
+
+    $ar65 = MOV_IMM_TO_AR_I 9, $p0
+
+  bb.1:
+    successors: %bb.2(0x40000000), %bb.3(0x40000000)
+    liveins: $r14, $r33, $b0, $ar64, $ar65
+
+    $r15, $r14 = LD1_IMM $r14, 1, $p0
+    dead $p0, $p7 = CMP_EQ_UNC_IMM 0, killed $r15, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p7
+
+  bb.3:
+    successors: %bb.4(0x80000000)
+    liveins: $r14, $r33, $b0, $ar64, $ar65
+
+    $r14 = ADDS 1, $r14, $p0
+    BR_UNCOND_SPTK_FEW %bb.4
+
+  bb.2:
+    successors: %bb.5(0x20000000), %bb.4(0x60000000)
+    liveins: $r14, $r33, $b0, $ar64, $ar65
+
+    $p6, dead $p0 = CMP_EQ_UNC_IMM 0, $r14, $p0
+    BR_COND_DPNT_FEW %bb.5, killed $p6
+
+  bb.4:
+    successors: %bb.1(0x70000000), %bb.5(0x10000000)
+    liveins: $r14, $r33, $b0, $ar64, $ar65
+
+    BR_CLOOP_DPTK_FEW %bb.1, implicit-def $ar65, implicit $ar65
+
+  bb.5:
+    liveins: $r33, $b0, $ar64
+
+    $r8 = ADDS 0, $r0, $p0
+    ST8 $r33, $r8, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+...
+# CHECK-LABEL: .proc .no_dup_shared_cloop_latch
+# CHECK:       br.cloop
+# CHECK-NOT:   br.cloop
+---
+# 6. Negative NaT-safety test: when the compare reads an unchecked `ld8.s`
+#    result, Pattern B branch inversion MUST NOT swap the compare predicates
+#    (on NaT both p1 and p2 clear to 0).
+name:            no_invert_cloop_unchecked_nat
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1(0x80000000)
+    liveins: $r14, $r33, $b0, $ar64
+
+    $ar65 = MOV_IMM_TO_AR_I 9, $p0
+
+  bb.1:
+    successors: %bb.2(0x70000000), %bb.4(0x10000000)
+    liveins: $r14, $r33, $b0, $ar64, $ar65
+
+    $r15 = LD8_S $r14, $p0
+    dead $p0, $p7 = CMP_EQ_UNC_IMM 0, killed $r15, $p0
+    BR_COND_DPTK_FEW %bb.2, killed $p7
+    BR_UNCOND_SPTK_FEW %bb.4
+
+  bb.2:
+    successors: %bb.1(0x70000000), %bb.3(0x10000000)
+    liveins: $r14, $r33, $b0, $ar64, $ar65
+
+    BR_CLOOP_DPTK_FEW %bb.1, implicit-def $ar65, implicit $ar65
+
+  bb.3:
+    liveins: $r33, $b0, $ar64
+
+    $r8 = ADDS 0, $r0, $p0
+    ST8 $r33, $r8, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+
+  bb.4:
+    liveins: $r33, $b0, $ar64
+
+    $r8 = ADDS 1, $r0, $p0
+    ST8 $r33, $r8, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+...
+# CHECK-LABEL: .proc .no_invert_cloop_unchecked_nat
+# CHECK:       cmp.eq.unc p0, p7 = 0, r15
+# CHECK:       (p7) br.cond
+# CHECK:       br.cond
+# CHECK:       br.cloop
+---
+# 7. Dead-path de-predication of `r0`-based constant call arguments and
+#    `(CompP) br.call` preservation-tie return values:
+#    Both `(p7) adds r8 = 0, r0` and `(p6) adds r39 = 1, r0` de-predicate so
+#    `tbit.z.unc`, `adds r8`, `adds r39`, and `(p6) br.call` co-issue in 1 SG!
+name:            depredicate_call_const_arg_and_pres_tie
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1(0x80000000)
+    liveins: $r14, $r32, $r1, $r12, $b0, $ar64
+
+    $r35 = frame-setup ALLOC 6, 2, 0, implicit $ar64
+    $r36 = frame-setup MOV_FROM_BR $b0, $p0
+    $r37 = ADDS 0, $r1, $p0
+    $r14 = LD8 $r14, $p0
+
+  bb.1:
+    liveins: $r14, $r32, $r35, $r36, $r37, $r1, $r12
+
+    $p6, $p7 = TBIT_Z_UNC killed $r14, 0, $p0
+    $r8 = ADDS 0, $r0, killed $p7
+    $r39 = ADDS 1, $r0, $p6
+    $r38 = ADDS 0, killed $r32, $p6
+    $b0 = BR_CALL_SPTK_MANY @ext_fn, killed $p6, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit $r38, implicit $r39, implicit-def $r12, implicit-def $r8, implicit killed $r8, implicit-def $r38, implicit-def $r39
+    $r1 = ADDS 0, $r37, $p0
+    $b0 = frame-destroy MOV_RET_TO_BR_SPTK $r36, 0, $p0
+    $ar64 = frame-destroy MOV_TO_AR_I $r35, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit $r8
+...
+# CHECK-LABEL: .proc .depredicate_call_const_arg_and_pres_tie
+# CHECK-NOT:   (p{{[1-9][0-9]*}}) adds r39
+# CHECK-NOT:   (p{{[1-9][0-9]*}}) adds r8
+# CHECK:       tbit.z.unc p6, p7 = r14, 0
+# CHECK-NOT:   ;;
+# CHECK:       (p6) br.call.sptk.many b0 = .ext_fn ;;
+---
+# 8. Negative predicated call-argument test: when `out0` (`$r38`) IS read after
+#    `(p6) br.call` along the `!p6` path, `(p6) adds r38 = 4, r0` MUST stay
+#    predicated by `(p6)`!
+name:            no_depredicate_call_arg_live_after
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    liveins: $r14, $r32, $r1, $r12, $b0, $ar64
+
+    $r35 = frame-setup ALLOC 6, 2, 0, implicit $ar64
+    $r36 = frame-setup MOV_FROM_BR $b0, $p0
+    $r37 = ADDS 0, $r1, $p0
+    $r38 = ADDS 99, $r0, $p0
+    $p6, dead $p0 = CMP_EQ_UNC_IMM 0, killed $r14, $p0
+    $r38 = ADDS 4, $r0, $p6, implicit killed $r38
+    $r39 = ADDS 0, $r0, $p6
+    $b0 = BR_CALL_SPTK_MANY @ext_fn, killed $p6, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit $r38, implicit $r39, implicit-def $r12, implicit-def dead $r8, implicit-def $r38, implicit-def $r39
+    $r1 = ADDS 0, $r37, $p0
+    $r8 = ADDS 0, $r38, $p0
+    $b0 = frame-destroy MOV_RET_TO_BR_SPTK $r36, 0, $p0
+    $ar64 = frame-destroy MOV_TO_AR_I $r35, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit $r8
+...
+# CHECK-LABEL: .proc .no_depredicate_call_arg_live_after
+# CHECK:       (p6) adds r38 = 4, r0
+# CHECK:       (p6) br.call.sptk.many b0 = .ext_fn ;;
+---
+# 9. Stalled-cycle multi-way branch packing (`EffectiveCurCycle`):
+#    `(p9) br.cond` stalls 1 cycle behind `fcmp.lt.unc.s0`; its 0-cycle
+#    successor `br.cond %bb.2` must co-issue in the same `.mbb` bundle instead
+#    of spilling into a standalone 1-op bundle.
+name:            pack_stalled_cycle_multiway_br
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1(0x40000000), %bb.2(0x40000000)
+    liveins: $r14, $r15, $r16, $f6, $f7, $b0, $ar64
+
+    $p9, dead $p0 = FCMP_LT_UNC_S0 $f6, $f7, $p0
+    $f8 = LDFS $r14, $p0
+    $f9 = LDFS $r15, $p0
+    $f10 = LDFS $r16, $p0
+    BR_COND_DPNT_FEW %bb.1, killed $p9
+    BR_UNCOND_SPTK_FEW %bb.2
+
+  bb.1:
+    liveins: $f8, $b0, $ar64
+
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $f8
+
+  bb.2:
+    liveins: $f9, $f10, $b0, $ar64
+
+    $f8 = FMA_S_S0 $f9, $f10, $f0, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $f8
+...
+# CHECK-LABEL: .proc .pack_stalled_cycle_multiway_br
+# CHECK:       { .mbb
+# CHECK:         (p9) br.cond.{{[sd]}}p{{nt|tk}}.few
+# CHECK-NEXT:    br.cond.sptk.few {{.*}} ;;
+# CHECK-NEXT:  }
+---
+# 10. Negative NaT-via-FR test (hostile review #1):
+#     `ld8.s -> setf.sig -> xma.l -> getf.sig` propagates NaT through FR even
+#     without any FP `ldfs.s`. Pattern B MUST NOT invert `cmp.eq.unc p0, p7`.
+name:            no_invert_cloop_nat_via_setf_getf
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1(0x80000000)
+    liveins: $r14, $r33, $f8, $b0, $ar64
+
+    $ar65 = MOV_IMM_TO_AR_I 9, $p0
+
+  bb.1:
+    successors: %bb.2(0x70000000), %bb.4(0x10000000)
+    liveins: $r14, $r33, $f8, $b0, $ar64, $ar65
+
+    $r15 = LD8_S $r14, $p0
+    $f6 = SETF_SIG killed $r15, $p0
+    $f7 = XMA_L killed $f6, $f8, $f0, $p0
+    $r16 = GETF_SIG killed $f7, $p0
+    dead $p0, $p7 = CMP_EQ_UNC_IMM 0, killed $r16, $p0
+    BR_COND_DPTK_FEW %bb.2, killed $p7
+    BR_UNCOND_SPTK_FEW %bb.4
+
+  bb.2:
+    successors: %bb.1(0x70000000), %bb.3(0x10000000)
+    liveins: $r14, $r33, $f8, $b0, $ar64, $ar65
+
+    BR_CLOOP_DPTK_FEW %bb.1, implicit-def $ar65, implicit $ar65
+
+  bb.3:
+    liveins: $r33, $b0, $ar64
+
+    $r8 = ADDS 0, $r0, $p0
+    ST8 $r33, $r8, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+
+  bb.4:
+    liveins: $r33, $b0, $ar64
+
+    $r8 = ADDS 1, $r0, $p0
+    ST8 $r33, $r8, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+...
+# CHECK-LABEL: .proc .no_invert_cloop_nat_via_setf_getf
+# CHECK:       cmp.eq.unc p0, p7 = 0, r16
+# CHECK:       (p7) br.cond
+# CHECK:       br.cond
+# CHECK:       br.cloop
+---
+# 11. Negative `PSEUDO_CHK_S_GR` base-operand NaT test (hostile review #2):
+#     `PSEUDO_CHK_S_GR $r16 = $r16, $r15` only checks Operand 0 ($r16), NOT
+#     its recovery base Operand 2 ($r15). Pattern B MUST NOT invert `cmp` on $r15.
+name:            no_invert_cloop_unchecked_chks_base
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1(0x80000000)
+    liveins: $r14, $r33, $b0, $ar64
+
+    $ar65 = MOV_IMM_TO_AR_I 9, $p0
+
+  bb.1:
+    successors: %bb.2(0x70000000), %bb.4(0x10000000)
+    liveins: $r14, $r33, $b0, $ar64, $ar65
+
+    $r15 = LD8_S $r14, $p0
+    $r16 = LD8_S $r15, $p0
+    early-clobber $r16 = PSEUDO_CHK_S_GR killed $r16, $r15, 1338, $p0
+    dead $p0, $p7 = CMP_EQ_UNC_IMM 0, killed $r15, $p0
+    BR_COND_DPTK_FEW %bb.2, killed $p7
+    BR_UNCOND_SPTK_FEW %bb.4
+
+  bb.2:
+    successors: %bb.1(0x70000000), %bb.3(0x10000000)
+    liveins: $r14, $r33, $b0, $ar64, $ar65
+
+    BR_CLOOP_DPTK_FEW %bb.1, implicit-def $ar65, implicit $ar65
+
+  bb.3:
+    liveins: $r33, $b0, $ar64
+
+    $r8 = ADDS 0, $r0, $p0
+    ST8 $r33, $r8, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+
+  bb.4:
+    liveins: $r33, $b0, $ar64
+
+    $r8 = ADDS 1, $r0, $p0
+    ST8 $r33, $r8, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+...
+# CHECK-LABEL: .proc .no_invert_cloop_unchecked_chks_base
+# CHECK:       cmp.eq.unc p0, p7 = 0, r15
+# CHECK:       (p7) br.cond
+# CHECK:       br.cond
+# CHECK:       br.cloop
+---
+# 12. Negative redefined-predicate sret preservation test (hostile review #3):
+#     `(p6_old) adds r8 = 0, r32` defines sret $r8 under an OLD value of p6
+#     before `p6, p7` are redefined. `(p6_new) adds r8 = 0, r0` MUST stay
+#     predicated so `(p7_new) br.call @ext_fn` keeps its live $r8 input!
+name:            no_depredicate_sret_redefined_pred
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    liveins: $r14, $r15, $r32, $r1, $r12, $b0, $ar64
+
+    $r35 = frame-setup ALLOC 6, 2, 0, implicit $ar64
+    $r36 = frame-setup MOV_FROM_BR $b0, $p0
+    $r37 = ADDS 0, $r1, $p0
+    $p6, $p7 = CMP_EQ_UNC_IMM 0, killed $r14, $p0
+    $r8 = ADDS 0, $r32, killed $p6
+    $p6, $p7 = CMP_EQ_UNC_IMM 1, killed $r15, $p0
+    $r8 = ADDS 0, $r0, killed $p6, implicit killed $r8
+    $r38 = ADDS 0, killed $r32, $p7
+    $r39 = ADDS 1, $r0, $p7
+    $b0 = BR_CALL_SPTK_MANY @ext_fn, killed $p7, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit $r38, implicit $r39, implicit $r8, implicit-def $r12, implicit-def $r8, implicit-def $r38, implicit-def $r39
+    $r1 = ADDS 0, $r37, $p0
+    $b0 = frame-destroy MOV_RET_TO_BR_SPTK $r36, 0, $p0
+    $ar64 = frame-destroy MOV_TO_AR_I $r35, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit $r8
+...
+# CHECK-LABEL: .proc .no_depredicate_sret_redefined_pred
+# CHECK:       (p6) adds r8 = 0, r0
+# CHECK:       (p7) br.call.sptk.many b0 = .ext_fn ;;
+---
+# 13. Negative multi-bundle terminator NOP-fill test (hostile review #4):
+#     When bb.1 folds into bb.0 and `(p9) br.cond %bb.2` schedules in Bundle 0
+#     while `(p6) br.cond %bb.3` schedules in Bundle 1 (stalled behind fcmp),
+#     `fillPredecessorNopSlots` MUST NOT hoist `adds r18 = 1, r19` from bb.2
+#     into Bundle 1 (taking `(p9) br.cond %bb.2` would skip Bundle 1!).
+name:            no_pred_nop_fill_past_earlier_term
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1(0x80000000)
+    liveins: $p6, $r14, $r15, $r19, $r20, $r33, $b0, $ar64
+
+    $r14 = ADDS 0, $r14, $p0
+
+  bb.1:
+    successors: %bb.3(0x30000000), %bb.2(0x50000000)
+    liveins: $p6, $r14, $r15, $r19, $r20, $r33, $b0, $ar64
+
+    $r22 = ADDS 2, $r20, $p0
+    $r23 = ADDS 3, $r20, $p0
+    $r24 = ADDS 4, $r20, $p0
+    $r25 = ADDS 5, $r20, $p0
+    $p9, dead $p0 = CMP_EQ_UNC $r14, $r15, $p0
+    BR_COND_DPNT_FEW %bb.3, killed $p9
+
+  bb.2:
+    successors: %bb.4(0x30000000), %bb.3(0x50000000)
+    liveins: $p6, $r14, $r15, $r19, $r20, $r22, $r23, $r24, $r25, $r33, $b0, $ar64
+
+    BR_COND_DPNT_FEW %bb.4, $p6
+
+  bb.3:
+    successors:
+    liveins: $r19, $r22, $r23, $r24, $r25, $r33, $b0, $ar64
+
+    $r18 = ADDS 1, $r19, $p0
+    $r18 = ADD killed $r18, killed $r22, $p0
+    $r18 = ADD killed $r18, killed $r23, $p0
+    $r18 = ADD killed $r18, killed $r24, $p0
+    $r18 = ADD killed $r18, killed $r25, $p0
+    ST8 $r33, $r18, $p0
+    $r8 = ADDS 0, killed $r18, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit killed $r8
+
+  bb.4:
+    successors: %bb.1(0x80000000)
+    liveins: $p6, $r14, $r15, $r19, $r20, $r33, $b0, $ar64
+
+    $r14 = ADDS 1, $r14, $p0
+    BR_UNCOND_SPTK_FEW %bb.1
+...
+# CHECK-LABEL: .proc .no_pred_nop_fill_past_earlier_term
+# CHECK:       (p9) br.cond.{{[sd]}}p{{nt|tk}}.few [[BB3:\$LBB[0-9]+_[0-9]+]] ;;
+# CHECK:       { .mmb
+# CHECK-NEXT:    nop.m 0
+# CHECK-NEXT:    nop.m 0
+# CHECK-NEXT:    (p6) br.cond.{{[sd]}}p{{nt|tk}}.few
+# CHECK-NEXT:  }
+# CHECK:       [[BB3]]:
+# CHECK:       adds r18 = 1, r19

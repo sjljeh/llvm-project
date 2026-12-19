@@ -1,0 +1,546 @@
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -start-before=ia64-rse-frame-finalizer -verify-machineinstrs %s -o - \
+# RUN:   | FileCheck %s
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -start-before=ia64-rse-frame-finalizer -verify-machineinstrs %s -o %t.s
+# RUN: llvm-ias -N so -F COFF32_PLUS -X explicit -o %t.obj %t.s
+
+--- |
+  declare void @ext_callee()
+  define void @hoist_mov_ret_b0_1pred() { ret void }
+  define void @hoist_mov_ret_b0_3pred_shared() { ret void }
+  define void @no_hoist_mov_ret_b0_alt_exit_live() { ret void }
+  define void @hoist_mov_pr_with_volatile_cmp() { ret void }
+  define void @no_hoist_mov_pr_when_saved_pr_live_alt() { ret void }
+  define i64 @fold_cond_leaf_ret_taken() { ret i64 0 }
+  define i64 @fold_fallthrough_leaf_ret() { ret i64 0 }
+  define void @no_fold_leaf_ret_nonzero_frame() { ret void }
+  define void @hoist_mov_ret_into_entry_framesetup() { ret void }
+  define void @no_hoist_mov_pr_with_body_mov_from_pr() { ret void }
+  define void @predicated_mov_to_pr_dag_order() { ret void }
+...
+---
+# 1. Single-predecessor `mov.ret b0 = rSave` pre-hoisting:
+#    `mov.ret.sptk b0` hoists from bb.2 into bb.1's conditional branch cycle,
+#    collapsing bb.2 to ONE 3-op `.mib` bundle (`adds r12` + `mov.i ar.pfs` + `br.ret`).
+name:            hoist_mov_ret_b0_1pred
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1
+    liveins: $r32, $r33, $r1, $b0, $r12, $ar64
+
+    frame-setup PSEUDO_PFS_SAVE implicit $ar64
+    frame-setup PSEUDO_RP_SAVE implicit $b0
+    $r12 = frame-setup ADDS -32, $r12, $p0
+    PSEUDO_GP_SAVE implicit $r1
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit-def dead $r1
+    PSEUDO_GP_RESTORE implicit-def $r1
+
+  bb.1:
+    successors: %bb.2, %bb.3
+    liveins: $r32, $r33, $r1, $r12
+
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPNT_FEW %bb.3, killed $p6
+
+  bb.2:
+    successors:
+    liveins: $r33, $r1, $r12
+
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    frame-destroy PSEUDO_RP_RESTORE implicit-def $b0
+    frame-destroy PSEUDO_PFS_RESTORE implicit-def $ar64
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12
+
+  bb.3:
+    liveins: $r1, $r12
+
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit-def dead $r1
+    PSEUDO_GP_RESTORE implicit-def $r1
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    frame-destroy PSEUDO_RP_RESTORE implicit-def $b0
+    frame-destroy PSEUDO_PFS_RESTORE implicit-def $ar64
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12
+...
+# CHECK-LABEL: .proc .hoist_mov_ret_b0_1pred
+# CHECK:       cmp.eq.unc p6, p0 = 0, r32
+# CHECK:       mov.ret.sptk{{[[:space:]]+}}b0 = r{{[0-9]+}}
+# CHECK:       (p6) br.cond.dpnt.few
+# CHECK:       { .mib
+# CHECK-NEXT:    adds r12 = 32, r12
+# CHECK-NEXT:    mov.i ar.pfs = r{{[0-9]+}}
+# CHECK-NEXT:    br.ret.sptk.many b0 ;;
+# CHECK-NEXT:  }
+---
+# 2. Multi-predecessor (3-pred) shared epilogue `mov.ret b0` pre-hoisting:
+#    Hoists `mov.ret.sptk b0` into all 3 predecessors (branch pred, post-call
+#    `mov r1` pred, and unconditional jump pred) so shared bb.4 collapses to
+#    a single 1-cycle `.mib` bundle with zero net bundle growth.
+name:            hoist_mov_ret_b0_3pred_shared
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $r32, $r33, $r1, $b0, $r12, $ar64
+
+    frame-setup PSEUDO_PFS_SAVE implicit $ar64
+    frame-setup PSEUDO_RP_SAVE implicit $b0
+    $r12 = frame-setup ADDS -32, $r12, $p0
+    PSEUDO_GP_SAVE implicit $r1
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit-def dead $r1, implicit-def $r8
+    PSEUDO_GP_RESTORE implicit-def $r1
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p6
+
+  bb.1:
+    successors: %bb.4, %bb.3
+    liveins: $r33, $r8, $r1, $r12
+
+    $p7, $p0 = CMP_EQ_UNC_IMM 1, $r33, $p0
+    BR_COND_DPNT_FEW %bb.3, killed $p7
+
+  bb.4:
+    successors:
+    liveins: $r8, $r1, $r12
+
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    frame-destroy PSEUDO_RP_RESTORE implicit-def $b0
+    frame-destroy PSEUDO_PFS_RESTORE implicit-def $ar64
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+
+  bb.3:
+    successors: %bb.4
+    liveins: $r1, $r12
+
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit-def dead $r1, implicit-def $r8
+    PSEUDO_GP_RESTORE implicit-def $r1
+    BR_UNCOND_SPTK_FEW %bb.4
+
+  bb.2:
+    successors: %bb.4
+    liveins: $r1, $r12
+
+    $r8 = ADDS 3, $r0, $p0
+    BR_UNCOND_SPTK_FEW %bb.4
+...
+# CHECK-LABEL: .proc .hoist_mov_ret_b0_3pred_shared
+# CHECK:       mov.ret.sptk{{[[:space:]]+}}b0 = r{{[0-9]+}}
+# CHECK:       { .mib
+# CHECK-NEXT:    adds r12 = 32, r12
+# CHECK-NEXT:    mov.i ar.pfs = r{{[0-9]+}}
+# CHECK-NEXT:    br.ret.sptk.many b0 ;;
+# CHECK-NEXT:  }
+# CHECK:       mov.ret.sptk{{[[:space:]]+}}b0 = r{{[0-9]+}}
+# CHECK:       mov.ret.sptk{{[[:space:]]+}}b0 = r{{[0-9]+}}
+---
+# 3. Negative safety: when `b0` is LIVE-IN to an alternate exit of PredBB
+#    (bb.3 reads `$b0` via `mov r8 = b0`), `mov.ret b0` MUST NOT be hoisted
+#    into bb.1!
+name:            no_hoist_mov_ret_b0_alt_exit_live
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1
+    liveins: $r32, $r1, $b0, $r12, $ar64
+
+    frame-setup PSEUDO_PFS_SAVE implicit $ar64
+    frame-setup PSEUDO_RP_SAVE implicit $b0
+    $r12 = frame-setup ADDS -32, $r12, $p0
+    PSEUDO_GP_SAVE implicit $r1
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit-def dead $r1
+    PSEUDO_GP_RESTORE implicit-def $r1
+
+  bb.1:
+    successors: %bb.2, %bb.3
+    liveins: $r32, $b0, $r1, $r12
+
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPNT_FEW %bb.3, killed $p6
+
+  bb.2:
+    successors:
+    liveins: $r1, $r12
+
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    frame-destroy PSEUDO_RP_RESTORE implicit-def $b0
+    frame-destroy PSEUDO_PFS_RESTORE implicit-def $ar64
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12
+
+  bb.3:
+    liveins: $b0, $r1, $r12
+
+    $r8 = MOV_FROM_BR killed $b0, $p0
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    frame-destroy PSEUDO_RP_RESTORE implicit-def $b0
+    frame-destroy PSEUDO_PFS_RESTORE implicit-def $ar64
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+...
+# CHECK-LABEL: .proc .no_hoist_mov_ret_b0_alt_exit_live
+# CHECK:       cmp.eq.unc p6, p0 = 0, r32
+# CHECK-NOT:   mov.ret.sptk
+# CHECK:       (p6) br.cond.dpnt.few
+# CHECK:       mov.ret.sptk{{[[:space:]]+}}b0 = r{{[0-9]+}}
+---
+# 4. Callee-saved `mov pr = rSavePr, 0x1003e` + `mov.ret b0 = rSaveRp`
+#    pre-hoisting into a 2-cycle conditional-branch predecessor whose alternate
+#    exit does NOT use saved p1: both I0-only restores hoist and `mov pr`
+#    co-issues cleanly with volatile `cmp.eq p0, p7` / `(p7) br.cond`.
+name:            hoist_mov_pr_with_volatile_cmp
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1
+    liveins: $r32, $r33, $p1, $r1, $b0, $r12, $ar64
+
+    frame-setup PSEUDO_PFS_SAVE implicit $ar64
+    frame-setup PSEUDO_RP_SAVE implicit $b0
+    frame-setup PSEUDO_PR_SAVE implicit killed $p1
+    $r12 = frame-setup ADDS -32, $r12, $p0
+    PSEUDO_GP_SAVE implicit $r1
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit-def dead $r1
+    PSEUDO_GP_RESTORE implicit-def $r1
+
+  bb.1:
+    successors: %bb.2, %bb.3
+    liveins: $r32, $r33, $r1, $r12
+
+    $r14 = LD8 $r32, $p0
+    $p0, $p7 = CMP_EQ_UNC killed $r14, $r33, $p0
+    BR_COND_DPNT_FEW %bb.3, killed $p7
+
+  bb.2:
+    successors:
+    liveins: $r1, $r12
+
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    frame-destroy PSEUDO_PR_RESTORE implicit-def $p1
+    frame-destroy PSEUDO_RP_RESTORE implicit-def $b0
+    frame-destroy PSEUDO_PFS_RESTORE implicit-def $ar64
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12
+
+  bb.3:
+    liveins: $r1, $r12
+
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit-def dead $r1
+    PSEUDO_GP_RESTORE implicit-def $r1
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    frame-destroy PSEUDO_PR_RESTORE implicit-def $p1
+    frame-destroy PSEUDO_RP_RESTORE implicit-def $b0
+    frame-destroy PSEUDO_PFS_RESTORE implicit-def $ar64
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12
+...
+# CHECK-LABEL: .proc .hoist_mov_pr_with_volatile_cmp
+# CHECK:       mov.ret.sptk{{[[:space:]]+}}b0 = r{{[0-9]+}}
+# CHECK:       mov pr = r{{[0-9]+}},
+# CHECK:       (p7) br.cond.dpnt.few
+# CHECK:       { .mib
+# CHECK-NEXT:    adds r12 = 32, r12
+# CHECK-NEXT:    mov.i ar.pfs = r{{[0-9]+}}
+# CHECK-NEXT:    br.ret.sptk.many b0 ;;
+# CHECK-NEXT:  }
+---
+# 5. Negative safety: when saved callee-saved predicate `$p1` is LIVE-IN to
+#    bb.1's alternate exit bb.3, `mov pr = rSavePr, 0x1003e` MUST NOT hoist
+#    into bb.1 (while `mov.ret b0` still safely hoists!).
+name:            no_hoist_mov_pr_when_saved_pr_live_alt
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1
+    liveins: $r32, $r33, $p1, $r1, $b0, $r12, $ar64
+
+    frame-setup PSEUDO_PFS_SAVE implicit $ar64
+    frame-setup PSEUDO_RP_SAVE implicit $b0
+    frame-setup PSEUDO_PR_SAVE implicit killed $p1
+    $r12 = frame-setup ADDS -32, $r12, $p0
+    PSEUDO_GP_SAVE implicit $r1
+    $p1, $p0 = CMP_EQ_UNC_IMM 5, $r32, $p0
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit-def dead $r1
+    PSEUDO_GP_RESTORE implicit-def $r1
+
+  bb.1:
+    successors: %bb.2, %bb.3
+    liveins: $r32, $r33, $p1, $r1, $r12
+
+    $r14 = LD8 $r32, $p0
+    $p0, $p7 = CMP_EQ_UNC killed $r14, $r33, $p0
+    BR_COND_DPNT_FEW %bb.3, killed $p7
+
+  bb.2:
+    successors:
+    liveins: $r1, $r12
+
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    frame-destroy PSEUDO_PR_RESTORE implicit-def $p1
+    frame-destroy PSEUDO_RP_RESTORE implicit-def $b0
+    frame-destroy PSEUDO_PFS_RESTORE implicit-def $ar64
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12
+
+  bb.3:
+    liveins: $p1, $r1, $r12
+
+    $r8 = ADDS 1, $r0, $p0
+    $r8 = ADDS 2, $r0, killed $p1, implicit killed $r8
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    frame-destroy PSEUDO_PR_RESTORE implicit-def $p1
+    frame-destroy PSEUDO_RP_RESTORE implicit-def $b0
+    frame-destroy PSEUDO_PFS_RESTORE implicit-def $ar64
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+...
+# CHECK-LABEL: .proc .no_hoist_mov_pr_when_saved_pr_live_alt
+# CHECK:       mov.ret.sptk{{[[:space:]]+}}b0 = r{{[0-9]+}}
+# CHECK-NOT:   mov pr =
+# CHECK:       (p7) br.cond.dpnt.few
+# CHECK:       mov pr = r{{[0-9]+}},
+---
+# 6. Conditional leaf-return folding (taken branch):
+#    `(p6) br.cond %bb.2` targeting pure zero-frame `br.ret b0` folds directly
+#    into `(p6) br.ret.dpnt.many b0` and deletes %bb.2.
+name:            fold_cond_leaf_ret_taken
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.2, %bb.1
+    liveins: $r32, $r33, $b0, $r12, $ar64
+
+    $r8 = ADDS 0, $r0, $p0
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p6
+
+  bb.1:
+    successors:
+    liveins: $r32, $r33, $b0, $r12, $ar64
+
+    $r8 = ADD killed $r32, killed $r33, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+
+  bb.2:
+    liveins: $r8, $b0, $r12, $ar64
+
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+...
+# CHECK-LABEL: .proc .fold_cond_leaf_ret_taken
+# CHECK:       (p6) br.ret.dpnt.many b0 ;;
+# CHECK:       add r8 = r32, r33
+# CHECK:       br.ret.sptk.many b0 ;;
+# CHECK-NOT:   br.ret
+---
+# 7. Fallthrough leaf-return folding (sole-pred conditional branch falling
+#    through to bare `br.ret b0`): appends `br.ret b0` into bb.0 so both pack
+#    into one `.mbb` cycle and deletes %bb.1.
+name:            fold_fallthrough_leaf_ret
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.2, %bb.1
+    liveins: $r32, $r33, $b0, $r12, $ar64
+
+    $r8 = ADDS 0, $r0, $p0
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p6
+
+  bb.1:
+    successors:
+    liveins: $r8, $b0, $r12, $ar64
+
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+
+  bb.2:
+    liveins: $r32, $r33, $b0, $r12, $ar64
+
+    $r8 = ADD killed $r32, killed $r33, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+...
+# CHECK-LABEL: .proc .fold_fallthrough_leaf_ret
+# CHECK:       (p6) br.cond.dpnt.few
+# CHECK-NEXT:  br.ret.sptk.many b0 ;;
+# CHECK:       add r8 = r32, r33
+# CHECK:       br.ret.sptk.many b0 ;;
+# CHECK-NOT:   br.ret
+---
+# 8. Negative safety: non-zero stack frame (`adds r12 = 32, r12` FrameDestroy)
+#    MUST NOT hoist `adds r12` or trigger leaf-return folding.
+name:            no_fold_leaf_ret_nonzero_frame
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+stack:
+  - { id: 0, type: default, offset: -16, size: 16, alignment: 16 }
+body:             |
+  bb.0:
+    successors: %bb.2, %bb.1
+    liveins: $r32, $b0, $r12, $ar64
+
+    $r12 = frame-setup ADDS -32, $r12, $p0
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p6
+
+  bb.1:
+    successors:
+    liveins: $b0, $r12, $ar64
+
+    $r14 = ADDS 8, $r12, $p0
+    ST8 killed $r14, $r0, $p0
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12
+
+  bb.2:
+    liveins: $b0, $r12, $ar64
+
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12
+...
+# CHECK-LABEL: .proc .no_fold_leaf_ret_nonzero_frame
+# CHECK:       adds r12 = -32, r12
+# CHECK:       (p6) br.cond.dpnt.few
+# CHECK:       adds r12 = 32, r12
+# CHECK:       br.ret.sptk.many b0 ;;
+---
+# 9. Entry-block (`TailHasFrameSetup == true`, PredCycles >= 2) `mov.ret b0`
+#    pre-hoisting: `mov.ret.sptk b0` hoists into bb.0 after `mov rSave = b0`
+#    (in Cycle >= 1), collapsing early-return bb.1 into ONE `.mib` bundle.
+name:            hoist_mov_ret_into_entry_framesetup
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $r32, $r33, $r1, $b0, $r12, $ar64
+
+    frame-setup PSEUDO_PFS_SAVE implicit $ar64
+    frame-setup PSEUDO_RP_SAVE implicit $b0
+    $r12 = frame-setup ADDS -32, $r12, $p0
+    PSEUDO_GP_SAVE implicit $r1
+    $r14 = LD8 $r32, $p0
+    $p6, $p0 = CMP_EQ_UNC killed $r14, $r33, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p6
+
+  bb.1:
+    successors:
+    liveins: $r1, $r12
+
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    frame-destroy PSEUDO_RP_RESTORE implicit-def $b0
+    frame-destroy PSEUDO_PFS_RESTORE implicit-def $ar64
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12
+
+  bb.2:
+    liveins: $r1, $r12
+
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit-def dead $r1
+    PSEUDO_GP_RESTORE implicit-def $r1
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    frame-destroy PSEUDO_RP_RESTORE implicit-def $b0
+    frame-destroy PSEUDO_PFS_RESTORE implicit-def $ar64
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12
+...
+# CHECK-LABEL: .proc .hoist_mov_ret_into_entry_framesetup
+# CHECK:       mov r[[RP:[0-9]+]] = b0
+# CHECK:       mov.ret.sptk{{[[:space:]]+}}b0 = r[[RP]]
+# CHECK:       (p6) br.cond.dpnt.few
+# CHECK:       { .mib
+# CHECK-NEXT:    adds r12 = 32, r12
+# CHECK-NEXT:    mov.i ar.pfs = r{{[0-9]+}}
+# CHECK-NEXT:    br.ret.sptk.many b0 ;;
+# CHECK-NEXT:  }
+---
+# 10. Negative safety (HasBodyWholePROp): when an alternate exit executes
+#     `MOV_FROM_PR` (body whole-PR read), `mov pr = rSavePr, 0x1003e` MUST NOT
+#     be hoisted across bb.1's conditional branch!
+name:            no_hoist_mov_pr_with_body_mov_from_pr
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1
+    liveins: $r32, $r33, $p1, $r1, $b0, $r12, $ar64
+
+    frame-setup PSEUDO_PFS_SAVE implicit $ar64
+    frame-setup PSEUDO_RP_SAVE implicit $b0
+    frame-setup PSEUDO_PR_SAVE implicit killed $p1
+    $r12 = frame-setup ADDS -32, $r12, $p0
+    PSEUDO_GP_SAVE implicit $r1
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit-def dead $r1
+    PSEUDO_GP_RESTORE implicit-def $r1
+
+  bb.1:
+    successors: %bb.2, %bb.3
+    liveins: $r32, $r33, $r1, $r12
+
+    $r14 = LD8 $r32, $p0
+    $p0, $p7 = CMP_EQ_UNC killed $r14, $r33, $p0
+    BR_COND_DPNT_FEW %bb.3, killed $p7
+
+  bb.2:
+    successors:
+    liveins: $r1, $r12
+
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    frame-destroy PSEUDO_PR_RESTORE implicit-def $p1
+    frame-destroy PSEUDO_RP_RESTORE implicit-def $b0
+    frame-destroy PSEUDO_PFS_RESTORE implicit-def $ar64
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12
+
+  bb.3:
+    liveins: $r1, $r12
+
+    $r8 = MOV_FROM_PR $p0
+    $r12 = frame-destroy ADDS 32, $r12, $p0
+    frame-destroy PSEUDO_PR_RESTORE implicit-def $p1
+    frame-destroy PSEUDO_RP_RESTORE implicit-def $b0
+    frame-destroy PSEUDO_PFS_RESTORE implicit-def $ar64
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+...
+# CHECK-LABEL: .proc .no_hoist_mov_pr_with_body_mov_from_pr
+# CHECK:       mov.ret.sptk{{[[:space:]]+}}b0 = r{{[0-9]+}}
+# CHECK-NOT:   mov pr =
+# CHECK:       (p7) br.cond.dpnt.few
+# CHECK:       mov pr = r{{[0-9]+}},
+---
+# 11. Predicated whole-PR writer DAG ordering: `(p6) mov pr = r32, 0x1003e`
+#     must stay ordered strictly after `mov pr = r33, 0x0040` (RAW on p6) and
+#     strictly before a subsequent `mov pr = r34, 0x0040` (WAR on p6).
+name:            predicated_mov_to_pr_dag_order
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    liveins: $r32, $r33, $r34, $p6, $b0, $r12, $ar64
+
+    MOV_TO_PR $r33, 64, $p0
+    MOV_TO_PR $r32, 65598, $p6
+    MOV_TO_PR $r34, 64, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12
+...
+# CHECK-LABEL: .proc .predicated_mov_to_pr_dag_order
+# CHECK:       mov pr = r33, 64 ;;
+# CHECK:       (p6) mov pr = r32, 65598 ;;
+# CHECK:       mov pr = r34, 64
+# CHECK:       br.ret.sptk.many b0 ;;

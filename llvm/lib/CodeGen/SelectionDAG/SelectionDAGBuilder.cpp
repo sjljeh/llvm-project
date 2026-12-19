@@ -3576,18 +3576,10 @@ void SelectionDAGBuilder::visitInvoke(const InvokeInst &I) {
         DAG.setRoot(Chain);
         Return = HandlerMBB;
       } else {
-        Type *PtrTy = PointerType::getUnqual(*DAG.getContext());
         EVT PtrVT = TLI.getPointerTy(DAG.getDataLayout());
-        HandlerMBB->setMachineBlockAddressTaken();
-        HandlerMBB->setAddressTakenIRBlock(HandlerBB);
-        SDValue Destination =
-            DAG.getBlockAddress(BlockAddress::get(HandlerBB), PtrVT);
-        auto [CalleeName, Frame] =
-            TLI.getWinSEHLocalUnwindCallInfo(DAG, getCurSDLoc());
+        auto [CalleeName, Args] = TLI.getWinSEHLocalUnwindCallArgs(
+            DAG, getCurSDLoc(), HandlerBB, HandlerMBB);
 
-        TargetLowering::ArgListTy Args;
-        Args.emplace_back(Frame, PtrTy);
-        Args.emplace_back(Destination, PtrTy);
         SDValue Callee = DAG.getExternalSymbol(CalleeName, PtrVT);
         TargetLowering::CallLoweringInfo CLI(DAG);
         CLI.setDebugLoc(getCurSDLoc())
