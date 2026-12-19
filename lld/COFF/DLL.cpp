@@ -891,6 +891,9 @@ public:
     case ARM64X:
       type = IMAGE_REL_ARM64_ADDR64;
       break;
+    case RISCV64:
+      type = IMAGE_REL_RISCV64_ADDR64;
+      break;
     default:
       llvm_unreachable("unsupported image machine");
     }
@@ -2165,6 +2168,194 @@ public:
   Chunk *unwind;
 };
 
+static constexpr uint32_t encodeRISCVI(uint32_t opcode, uint32_t funct3,
+                                       uint32_t rd, uint32_t rs1, int32_t imm) {
+  return ((static_cast<uint32_t>(imm) & 0xfffu) << 20) | (rs1 << 15) |
+         (funct3 << 12) | (rd << 7) | opcode;
+}
+
+static constexpr uint32_t encodeRISCVS(uint32_t opcode, uint32_t funct3,
+                                       uint32_t rs1, uint32_t rs2,
+                                       int32_t imm) {
+  uint32_t u = static_cast<uint32_t>(imm) & 0xfffu;
+  return (((u >> 5) & 0x7fu) << 25) | (rs2 << 20) | (rs1 << 15) |
+         (funct3 << 12) | ((u & 0x1fu) << 7) | opcode;
+}
+
+// Per-symbol RISC-V 64-bit delay-load thunk (16 B, zero base relocations):
+//   auipc t3, %pcrel_hi(__imp_delay_Foo)
+//   addi  t3, t3, %pcrel_lo(__imp_delay_Foo)
+//   auipc t2, %pcrel_hi(__tailMerge_<lib>)
+//   jalr  zero, %pcrel_lo(__tailMerge_<lib>)(t2)
+class ThunkChunkRISCV64 : public NonSectionCodeChunk {
+public:
+  ThunkChunkRISCV64(Defined *i, Chunk *tm) : imp(i), tailMerge(tm) {
+    setAlignment(4);
+  }
+
+  size_t getSize() const override { return 16; }
+  MachineTypes getMachine() const override { return RISCV64; }
+
+  void writeTo(uint8_t *buf) const override {
+    int64_t impDelta =
+        static_cast<int64_t>(imp->getRVA()) - static_cast<int64_t>(rva);
+    int64_t tmDelta = static_cast<int64_t>(tailMerge->getRVA()) -
+                      static_cast<int64_t>(rva + 8);
+    if (!isInt<32>(impDelta + 0x800LL) || !isInt<32>(tmDelta + 0x800LL)) {
+      error("RISC-V delay-load thunk out of range");
+      return;
+    }
+    write32le(buf + 0, 0x00000e17u);                     // auipc t3, 0
+    write32le(buf + 4, encodeRISCVI(0x13, 0, 28, 28, 0)); // addi t3, t3, 0
+    applyRISCVPCRel32I(buf + 0, impDelta);
+    write32le(buf + 8, 0x00000397u);                    // auipc t2, 0
+    write32le(buf + 12, encodeRISCVI(0x67, 0, 0, 7, 0)); // jalr zero, 0(t2)
+    applyRISCVPCRel32I(buf + 8, tmDelta);
+  }
+
+  void getFixups(const COFFLinkerContext &,
+                 std::vector<pdb::FixupRecord> &out) const override {
+    out.emplace_back(IMAGE_REL_RISCV64_PCREL32_I, 0, rva, imp->getRVA());
+    out.emplace_back(IMAGE_REL_RISCV64_CALL, pdb::FixupRecord::Code, rva + 8,
+                     tailMerge->getRVA());
+  }
+
+  Defined *imp = nullptr;
+  Chunk *tailMerge = nullptr;
+};
+
+// Shared RISC-V 64-bit delay-load tail-merge helper (172 B, 144 B 16B-aligned
+// frame): saves a0-a7, fa0-fa7, and ra; passes a0=&__DELAY_IMPORT_DESCRIPTOR
+// and a1=&__imp_delay_Foo to __delayLoadHelper2; moves a0->t3; restores
+// registers; and tail-jumps via jr t3.
+class TailMergeChunkRISCV64 : public NonSectionCodeChunk {
+public:
+  TailMergeChunkRISCV64(Chunk *d, Defined *h) : desc(d), helper(h) {
+    setAlignment(4);
+  }
+
+  size_t getSize() const override { return numInsns * sizeof(uint32_t); }
+  MachineTypes getMachine() const override { return RISCV64; }
+
+  void writeTo(uint8_t *buf) const override {
+    uint32_t off = 0;
+    auto emit = [&](uint32_t insn) {
+      write32le(buf + off, insn);
+      off += 4;
+    };
+    // Prologue (18 instructions = 72 B).
+    emit(encodeRISCVI(0x13, 0, 2, 2, -144)); // addi sp, sp, -144
+    emit(encodeRISCVS(0x23, 3, 2, 1, 136));  // sd   ra, 136(sp)
+    for (uint32_t i = 0; i < 8; ++i)
+      emit(encodeRISCVS(0x23, 3, 2, 10 + i, static_cast<int32_t>(i * 8)));
+    for (uint32_t i = 0; i < 8; ++i)
+      emit(encodeRISCVS(0x27, 3, 2, 10 + i, static_cast<int32_t>(64 + i * 8)));
+
+    // Call __delayLoadHelper2(desc, imp) (6 instructions = 24 B).
+    emit(encodeRISCVI(0x13, 0, 11, 28, 0)); // mv    a1, t3
+    assert(off == descOffset);
+    emit(0x00000517u);                     // auipc a0, 0
+    emit(encodeRISCVI(0x13, 0, 10, 10, 0)); // addi  a0, a0, 0
+    int64_t descDelta = static_cast<int64_t>(desc->getRVA()) -
+                        static_cast<int64_t>(rva + descOffset);
+    if (!isInt<32>(descDelta + 0x800LL)) {
+      error("RISC-V delay-load descriptor out of range");
+      return;
+    }
+    applyRISCVPCRel32I(buf + descOffset, descDelta);
+
+    assert(off == helperOffset);
+    emit(0x00000e17u);                     // auipc t3, 0
+    emit(encodeRISCVI(0x67, 0, 1, 28, 0)); // jalr  ra, 0(t3)
+    if (helper) {
+      int64_t helperDelta = static_cast<int64_t>(helper->getRVA()) -
+                            static_cast<int64_t>(rva + helperOffset);
+      if (!isInt<32>(helperDelta + 0x800LL)) {
+        error("RISC-V __delayLoadHelper2 out of range");
+        return;
+      }
+      applyRISCVPCRel32I(buf + helperOffset, helperDelta);
+    }
+    emit(encodeRISCVI(0x13, 0, 28, 10, 0)); // mv    t3, a0
+
+    // Epilogue (19 instructions = 76 B).
+    for (int i = 7; i >= 0; --i)
+      emit(encodeRISCVI(0x07, 3, 10 + i, 2, 64 + i * 8));
+    for (int i = 7; i >= 0; --i)
+      emit(encodeRISCVI(0x03, 3, 10 + i, 2, i * 8));
+    emit(encodeRISCVI(0x03, 3, 1, 2, 136)); // ld   ra, 136(sp)
+    emit(encodeRISCVI(0x13, 0, 2, 2, 144)); // addi sp, sp, 144
+    emit(encodeRISCVI(0x67, 0, 0, 28, 0));  // jr   t3
+    assert(off == getSize());
+  }
+
+  void getFixups(const COFFLinkerContext &,
+                 std::vector<pdb::FixupRecord> &out) const override {
+    out.emplace_back(IMAGE_REL_RISCV64_PCREL32_I, 0, rva + descOffset,
+                     desc->getRVA());
+    if (helper)
+      out.emplace_back(IMAGE_REL_RISCV64_CALL, pdb::FixupRecord::Function,
+                       rva + helperOffset, helper->getRVA());
+  }
+
+  Chunk *desc = nullptr;
+  Defined *helper = nullptr;
+
+private:
+  static constexpr uint32_t numInsns = 43;
+  static constexpr uint32_t descOffset = 76;
+  static constexpr uint32_t helperOffset = 84;
+};
+
+// Unpacked .xdata record for TailMergeChunkRISCV64 (172 B = 86 halfwords).
+// E=1, EpilogStartIndex=0, CodeWords=5: shares 100% of prologue and epilogue
+// unwind codes via END_RET (0xE9).
+static const uint8_t tailMergeUnwindInfoRISCV64[] = {
+    0x56, 0x00, 0x20, 0x28, // FunctionLength=86, E=1, EpilogIdx=0, CodeWords=5
+    0xe4, 0xe4, 0xe4, 0xe4, // 4x NOP (fsd fa7..fa4 / fld fa7..fa4)
+    0xe4, 0xe4, 0xe4, 0xe4, // 4x NOP (fsd fa3..fa0 / fld fa3..fa0)
+    0xe4, 0xe4, 0xe4, 0xe4, // 4x NOP (sd  a7..a4  / ld  a7..a4)
+    0xe4, 0xe4, 0xe4, 0xe4, // 4x NOP (sd  a3..a0  / ld  a3..a0)
+    0x50, 0x11, 0x28, 0xe9, // SAVE_REG ra, 136; ALLOC_S 144; END_RET (4B jr t3)
+};
+
+class TailMergeUnwindInfoRISCV64 : public NonSectionChunk {
+public:
+  TailMergeUnwindInfoRISCV64() { setAlignment(4); }
+
+  size_t getSize() const override { return sizeof(tailMergeUnwindInfoRISCV64); }
+  MachineTypes getMachine() const override { return RISCV64; }
+
+  void writeTo(uint8_t *buf) const override {
+    memcpy(buf, tailMergeUnwindInfoRISCV64, sizeof(tailMergeUnwindInfoRISCV64));
+  }
+};
+
+class TailMergePDataChunkRISCV64 : public NonSectionChunk {
+public:
+  TailMergePDataChunkRISCV64(Chunk *tm, Chunk *unwind)
+      : tm(tm), unwind(unwind) {
+    setAlignment(4);
+  }
+
+  size_t getSize() const override { return 2 * sizeof(uint32_t); }
+  MachineTypes getMachine() const override { return RISCV64; }
+
+  void writeTo(uint8_t *buf) const override {
+    write32le(buf + 0, tm->getRVA());
+    write32le(buf + 4, unwind->getRVA());
+  }
+
+  void getFixups(const COFFLinkerContext &,
+                 std::vector<pdb::FixupRecord> &out) const override {
+    out.emplace_back(IMAGE_REL_RISCV64_ADDR32NB, 0, rva, tm->getRVA());
+    out.emplace_back(IMAGE_REL_RISCV64_ADDR32NB, 0, rva + 4, unwind->getRVA());
+  }
+
+  Chunk *tm = nullptr;
+  Chunk *unwind = nullptr;
+};
+
 Chunk *DelayLoadContents::newTailMergeChunk(SymbolTable &symtab, Chunk *dir) {
   auto helper = cast_or_null<Defined>(symtab.delayLoadHelper);
   switch (symtab.machine) {
@@ -2186,6 +2377,8 @@ Chunk *DelayLoadContents::newTailMergeChunk(SymbolTable &symtab, Chunk *dir) {
     return make<TailMergeChunkPPC>(ctx, dir, helper);
   case IMAGE_FILE_MACHINE_IA64:
     return make<TailMergeChunkIA64>(ctx, dir, helper);
+  case RISCV64:
+    return make<TailMergeChunkRISCV64>(dir, helper);
   default:
     llvm_unreachable("unsupported machine type");
   }
@@ -2218,6 +2411,11 @@ Chunk *DelayLoadContents::newTailMergePDataChunk(SymbolTable &symtab,
     if (!symtab.tailMergeUnwindInfoChunk)
       symtab.tailMergeUnwindInfoChunk = make<TailMergeUnwindInfoIA64>();
     return make<TailMergePDataChunkIA64>(tm, symtab.tailMergeUnwindInfoChunk);
+  case RISCV64:
+    if (!symtab.tailMergeUnwindInfoChunk)
+      symtab.tailMergeUnwindInfoChunk = make<TailMergeUnwindInfoRISCV64>();
+    return make<TailMergePDataChunkRISCV64>(tm,
+                                            symtab.tailMergeUnwindInfoChunk);
   default:
     return nullptr; // Just don't generate unwind info.
   }
@@ -2245,6 +2443,8 @@ Chunk *DelayLoadContents::newThunkChunk(DefinedImportData *s,
     return make<ThunkChunkPPC>(ctx, s, tailMerge);
   case IMAGE_FILE_MACHINE_IA64:
     return make<ThunkChunkIA64>(ctx, s, tailMerge);
+  case RISCV64:
+    return make<ThunkChunkRISCV64>(s, tailMerge);
   default:
     llvm_unreachable("unsupported machine type");
   }

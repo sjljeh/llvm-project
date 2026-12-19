@@ -428,6 +428,8 @@ void LinkerDriver::parseFunctionPadMin(llvm::opt::Arg *a) {
     ctx.config.functionPadMin = 5;
   } else if (ctx.config.machine == AMD64) {
     ctx.config.functionPadMin = 6;
+  } else if (ctx.config.machine == RISCV64) {
+    ctx.config.functionPadMin = 8;
   } else {
     Err(ctx) << "/functionpadmin: invalid argument for this machine: " << arg;
   }
@@ -448,6 +450,8 @@ void LinkerDriver::parseExportPadMin(llvm::opt::Arg *a) {
     ctx.config.exportPadMin = 5;
   } else if (ctx.config.machine == AMD64) {
     ctx.config.exportPadMin = 6;
+  } else if (ctx.config.machine == RISCV64) {
+    ctx.config.exportPadMin = 8;
   } else {
     Err(ctx) << "/exportpadmin: invalid argument for this machine: " << arg;
   }
@@ -1023,6 +1027,10 @@ void LinkerDriver::processEmbeddedIDL(StringRef argv0) {
   case ARM64X:
     cmdArgs.push_back("/env");
     cmdArgs.push_back("arm64");
+    break;
+  case RISCV64:
+    cmdArgs.push_back("/env");
+    cmdArgs.push_back("riscv64");
     break;
   default:
     break;

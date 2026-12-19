@@ -2047,6 +2047,287 @@ public:
   }
 };
 
+static int64_t readRISCVUImm20(const uint8_t *off) {
+  return SignExtend64<32>(read32le(off) & 0xfffff000u);
+}
+
+static int64_t readRISCVIImm12(const uint8_t *off) {
+  return SignExtend64<12>(read32le(off) >> 20);
+}
+
+static int64_t readRISCVSImm12(const uint8_t *off) {
+  uint32_t insn = read32le(off);
+  uint32_t imm = (((insn >> 25) & 0x7fu) << 5) | ((insn >> 7) & 0x1fu);
+  return SignExtend64<12>(imm);
+}
+
+static int64_t readRISCVBranchImm(const uint8_t *off) {
+  uint32_t insn = read32le(off);
+  uint32_t imm = (((insn >> 31) & 1u) << 12) | (((insn >> 7) & 1u) << 11) |
+                 (((insn >> 25) & 0x3fu) << 5) | (((insn >> 8) & 0xfu) << 1);
+  return SignExtend64<13>(imm);
+}
+
+static void applyRISCVBranchImm(uint8_t *off, int64_t v) {
+  uint32_t u = static_cast<uint32_t>(v);
+  uint32_t encoded = (((u >> 12) & 1u) << 31) | (((u >> 5) & 0x3fu) << 25) |
+                     (((u >> 1) & 0xfu) << 8) | (((u >> 11) & 1u) << 7);
+  write32le(off, (read32le(off) & 0x01fff07fu) | encoded);
+}
+
+static void applyRISCVJalImm(uint8_t *off, int64_t v) {
+  uint32_t u = static_cast<uint32_t>(v);
+  uint32_t encoded = (((u >> 20) & 1u) << 31) | (((u >> 1) & 0x3ffu) << 21) |
+                     (((u >> 11) & 1u) << 20) | (((u >> 12) & 0xffu) << 12);
+  write32le(off, (read32le(off) & 0x00000fffu) | encoded);
+}
+
+static int64_t getRISCVTrailingAddend(const SectionChunk &sec,
+                                      const coff_relocation &rel) {
+  ArrayRef<coff_relocation> relocs = sec.getRelocs();
+  const coff_relocation *next = &rel + 1;
+  if (&rel >= relocs.data() && next < relocs.end() &&
+      next->Type == IMAGE_REL_RISCV64_ADDEND &&
+      next->VirtualAddress == rel.VirtualAddress)
+    return static_cast<int32_t>(next->SymbolTableIndex);
+  return 0;
+}
+
+static std::optional<int32_t> getRISCVPairOffset(const SectionChunk &sec,
+                                                 const coff_relocation &rel) {
+  ArrayRef<coff_relocation> relocs = sec.getRelocs();
+  const coff_relocation *next = &rel + 1;
+  if (&rel < relocs.data() || next >= relocs.end() ||
+      next->Type != IMAGE_REL_RISCV64_PAIR ||
+      next->VirtualAddress != rel.VirtualAddress) {
+    error("RISC-V PCREL_LO12 relocation without matching PAIR relocation in " +
+          toString(sec.file));
+    return std::nullopt;
+  }
+  return static_cast<int32_t>(next->SymbolTableIndex);
+}
+
+static void applyRelRISCV64(COFFLinkerContext &ctx, const SectionChunk &sec,
+                            uint8_t *off, const coff_relocation &rel,
+                            OutputSection *os, uint64_t s, uint64_t p,
+                            uint64_t imageBase) {
+  switch (rel.Type) {
+  case IMAGE_REL_RISCV64_ABSOLUTE:
+  case IMAGE_REL_RISCV64_PAIR:
+  case IMAGE_REL_RISCV64_ADDEND:
+    break;
+  case IMAGE_REL_RISCV64_ADDR64:
+    add64(off, s + imageBase);
+    break;
+  case IMAGE_REL_RISCV64_ADDR32: {
+    int64_t addend = SignExtend64<32>(read32le(off));
+    uint64_t v = s + imageBase + static_cast<uint64_t>(addend);
+    if (!isUInt<32>(v)) {
+      error("IMAGE_REL_RISCV64_ADDR32 relocation out of range in " +
+            toString(sec.file));
+      return;
+    }
+    write32le(off, static_cast<uint32_t>(v));
+    break;
+  }
+  case IMAGE_REL_RISCV64_ADDR32NB: {
+    int64_t addend = SignExtend64<32>(read32le(off));
+    uint64_t v = s + static_cast<uint64_t>(addend);
+    if (!isUInt<32>(v)) {
+      error("IMAGE_REL_RISCV64_ADDR32NB relocation out of range in " +
+            toString(sec.file));
+      return;
+    }
+    write32le(off, static_cast<uint32_t>(v));
+    break;
+  }
+  case IMAGE_REL_RISCV64_REL32: {
+    int64_t addend = SignExtend64<32>(read32le(off));
+    int64_t v = static_cast<int64_t>(s) + addend - static_cast<int64_t>(p);
+    if (!isInt<32>(v)) {
+      error("IMAGE_REL_RISCV64_REL32 relocation out of range in " +
+            toString(sec.file));
+      return;
+    }
+    write32le(off, static_cast<uint32_t>(v));
+    break;
+  }
+  case IMAGE_REL_RISCV64_SECTION:
+    applySecIdx(off, os, ctx.outputSections.size());
+    break;
+  case IMAGE_REL_RISCV64_SECREL:
+    applySecRel(&sec, off, os, s);
+    break;
+  case IMAGE_REL_RISCV64_SECREL_HI20: {
+    if (!checkSecRel(&sec, os))
+      return;
+    int64_t addend = getRISCVTrailingAddend(sec, rel);
+    int64_t v = static_cast<int64_t>(s - os->getRVA()) + addend;
+    if (v < 0 || v > 0x7FFFF7FFLL) {
+      error("overflow in SECREL_HI20 relocation in section: " +
+            sec.getSectionName());
+      return;
+    }
+    applyRISCVUImm20(off, v);
+    break;
+  }
+  case IMAGE_REL_RISCV64_SECREL_LO12I: {
+    if (!checkSecRel(&sec, os))
+      return;
+    int64_t v = static_cast<int64_t>(s - os->getRVA()) + readRISCVIImm12(off);
+    applyRISCVIImm12(off, v);
+    break;
+  }
+  case IMAGE_REL_RISCV64_SECREL_LO12S: {
+    if (!checkSecRel(&sec, os))
+      return;
+    int64_t v = static_cast<int64_t>(s - os->getRVA()) + readRISCVSImm12(off);
+    applyRISCVSImm12(off, v);
+    break;
+  }
+  case IMAGE_REL_RISCV64_BRANCH12: {
+    int64_t v = static_cast<int64_t>(s) + readRISCVBranchImm(off) -
+                static_cast<int64_t>(p);
+    if ((v & 1) || !isInt<13>(v)) {
+      error("IMAGE_REL_RISCV64_BRANCH12 relocation out of range or misaligned "
+            "in " +
+            toString(sec.file));
+      return;
+    }
+    applyRISCVBranchImm(off, v);
+    break;
+  }
+  case IMAGE_REL_RISCV64_JAL20: {
+    auto *sym =
+        dyn_cast_or_null<Defined>(sec.file->getSymbol(rel.SymbolTableIndex));
+    bool isThunk =
+        sym && isa_and_nonnull<RangeExtensionThunkRISCV64>(sym->getChunk());
+    int64_t addend = isThunk ? 0 : readRISCVJalImm(off);
+    int64_t targetVA = static_cast<int64_t>(s) + addend;
+    int64_t v = targetVA - static_cast<int64_t>(p);
+    if ((targetVA & 1) || (v & 1)) {
+      error("RISC-V JAL20 relocation is not 2-byte aligned in " +
+            toString(sec.file));
+      return;
+    }
+    if (!isInt<21>(v)) {
+      error("IMAGE_REL_RISCV64_JAL20 relocation out of range in " +
+            toString(sec.file));
+      return;
+    }
+    applyRISCVJalImm(off, v);
+    break;
+  }
+  case IMAGE_REL_RISCV64_CALL:
+  case IMAGE_REL_RISCV64_PCREL32_I: {
+    if (rel.VirtualAddress + 8 > sec.getSize()) {
+      error("relocation points beyond the end of its parent section");
+      return;
+    }
+    int64_t addend = readRISCVUImm20(off) + readRISCVIImm12(off + 4);
+    int64_t delta = static_cast<int64_t>(s) + addend - static_cast<int64_t>(p);
+    if (!isInt<32>(delta + 0x800LL)) {
+      error("RISC-V PC-relative relocation out of range in " +
+            toString(sec.file));
+      return;
+    }
+    applyRISCVPCRel32I(off, delta);
+    break;
+  }
+  case IMAGE_REL_RISCV64_PCREL32_S: {
+    if (rel.VirtualAddress + 8 > sec.getSize()) {
+      error("relocation points beyond the end of its parent section");
+      return;
+    }
+    int64_t addend = readRISCVUImm20(off) + readRISCVSImm12(off + 4);
+    int64_t delta = static_cast<int64_t>(s) + addend - static_cast<int64_t>(p);
+    if (!isInt<32>(delta + 0x800LL)) {
+      error("RISC-V PC-relative relocation out of range in " +
+            toString(sec.file));
+      return;
+    }
+    applyRISCVUImm20(off, delta);
+    applyRISCVSImm12(off + 4, delta);
+    break;
+  }
+  case IMAGE_REL_RISCV64_PCREL_HI20: {
+    int64_t addend = getRISCVTrailingAddend(sec, rel);
+    int64_t delta = static_cast<int64_t>(s) + addend - static_cast<int64_t>(p);
+    if (!isInt<32>(delta + 0x800LL)) {
+      error("IMAGE_REL_RISCV64_PCREL_HI20 relocation out of range in " +
+            toString(sec.file));
+      return;
+    }
+    applyRISCVUImm20(off, delta);
+    break;
+  }
+  case IMAGE_REL_RISCV64_PCREL_LO12I: {
+    std::optional<int32_t> pairDelta = getRISCVPairOffset(sec, rel);
+    if (!pairDelta)
+      return;
+    int64_t pHi = static_cast<int64_t>(p) + static_cast<int64_t>(*pairDelta);
+    int64_t delta = static_cast<int64_t>(s) + readRISCVIImm12(off) - pHi;
+    applyRISCVIImm12(off, delta);
+    break;
+  }
+  case IMAGE_REL_RISCV64_PCREL_LO12S: {
+    std::optional<int32_t> pairDelta = getRISCVPairOffset(sec, rel);
+    if (!pairDelta)
+      return;
+    int64_t pHi = static_cast<int64_t>(p) + static_cast<int64_t>(*pairDelta);
+    int64_t delta = static_cast<int64_t>(s) + readRISCVSImm12(off) - pHi;
+    applyRISCVSImm12(off, delta);
+    break;
+  }
+  case IMAGE_REL_RISCV64_TOKEN:
+    add32(off, static_cast<int32_t>(s + imageBase));
+    break;
+  default:
+    error("unsupported RISC-V relocation type 0x" +
+          Twine::utohexstr(rel.Type) + " in " + toString(sec.file));
+    break;
+  }
+}
+
+static std::optional<BaserelInfo>
+getBaserelRISCV64(const coff_relocation &rel) {
+  switch (rel.Type) {
+  case IMAGE_REL_RISCV64_ADDR64:
+    return makeBaserel(rel, IMAGE_REL_BASED_DIR64);
+  case IMAGE_REL_RISCV64_ADDR32:
+    return makeBaserel(rel, IMAGE_REL_BASED_HIGHLOW);
+  default:
+    return std::nullopt;
+  }
+}
+
+class RISCV64TargetInfo final : public TargetInfo {
+public:
+  using TargetInfo::TargetInfo;
+
+  bool isMetadataRelocation(const coff_relocation &rel) const override {
+    return rel.Type == IMAGE_REL_RISCV64_PAIR ||
+           rel.Type == IMAGE_REL_RISCV64_ADDEND;
+  }
+
+  bool isAddendRelocation(const coff_relocation &rel) const override {
+    return rel.Type == IMAGE_REL_RISCV64_PAIR ||
+           rel.Type == IMAGE_REL_RISCV64_ADDEND;
+  }
+
+  void applyRelocation(const SectionChunk &sec, uint8_t *off,
+                       const coff_relocation &rel, OutputSection *os,
+                       uint64_t s, uint64_t p) const override {
+    applyRelRISCV64(ctx, sec, off, rel, os, s, p, ctx.config.imageBase);
+  }
+
+  std::optional<BaserelInfo>
+  getBaserel(const SectionChunk &, const coff_relocation &rel, uint64_t,
+             std::optional<uint16_t>) const override {
+    return getBaserelRISCV64(rel);
+  }
+};
+
 } // namespace
 
 std::unique_ptr<TargetInfo> createTargetInfo(COFFLinkerContext &ctx,
@@ -2072,6 +2353,8 @@ std::unique_ptr<TargetInfo> createTargetInfo(COFFLinkerContext &ctx,
     return std::make_unique<PPCTargetInfo>(ctx);
   case IMAGE_FILE_MACHINE_IA64:
     return std::make_unique<IA64TargetInfo>(ctx);
+  case IMAGE_FILE_MACHINE_RISCV64:
+    return std::make_unique<RISCV64TargetInfo>(ctx);
   default:
     llvm_unreachable("unknown machine type");
   }
@@ -2224,6 +2507,34 @@ int64_t getIA64TrailingAddend(ArrayRef<coff_relocation> relocs,
 int64_t getIA64TrailingAddend(const SectionChunk &sec,
                               const coff_relocation &rel) {
   return getIA64TrailingAddend(sec.getRelocs(), rel);
+}
+
+void applyRISCVUImm20(uint8_t *off, int64_t v) {
+  uint32_t hi20 = static_cast<uint32_t>(v + 0x800LL) & 0xfffff000u;
+  write32le(off, (read32le(off) & 0x00000fffu) | hi20);
+}
+
+void applyRISCVIImm12(uint8_t *off, int64_t v) {
+  uint32_t lo12 = static_cast<uint32_t>(v) & 0xfffu;
+  write32le(off, (read32le(off) & 0x000fffffu) | (lo12 << 20));
+}
+
+void applyRISCVSImm12(uint8_t *off, int64_t v) {
+  uint32_t lo12 = static_cast<uint32_t>(v) & 0xfffu;
+  uint32_t encoded = (((lo12 >> 5) & 0x7fu) << 25) | ((lo12 & 0x1fu) << 7);
+  write32le(off, (read32le(off) & 0x01fff07fu) | encoded);
+}
+
+void applyRISCVPCRel32I(uint8_t *off, int64_t delta) {
+  applyRISCVUImm20(off, delta);
+  applyRISCVIImm12(off + 4, delta);
+}
+
+int64_t readRISCVJalImm(const uint8_t *off) {
+  uint32_t insn = read32le(off);
+  uint32_t imm = (((insn >> 31) & 1u) << 20) | (((insn >> 12) & 0xffu) << 12) |
+                 (((insn >> 20) & 1u) << 11) | (((insn >> 21) & 0x3ffu) << 1);
+  return SignExtend64<21>(imm);
 }
 
 } // namespace lld::coff
