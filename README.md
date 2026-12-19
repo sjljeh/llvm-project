@@ -1,3 +1,68 @@
+### Alpha architecture reintroduced
+* Windows Alpha support for 32-bit NT4 and 64-bit Alpha
+* Linux, NetBSD and OpenBSD are implemented, but untested
+* Full architecture modeling including errata, from 21064 to 21464 (optimizer)
+* New tool `llvm-asaxp`, a reimplementation of the Windows DEC Alpha assembler `AsAxp.exe`
+* Includes full C SEH support and C++ unwinding
+* Compiler flags in clang-cl reimplemented that were Alpha related (/Qa...)
+
+### Itanium architecture reintroduced
+* Windows Itanium support for Windows XP / Windows Server 2003 thru 2008
+* Linux support is implemented, but untested
+* Full architecture modeling including errata, from Merced to Kittson (optimizer)
+* New tool `llvm-ias`, a reimplementation of the Windows Itanium assembler `ias.exe`
+* Note: A0 to C stepping errata is not implemented
+
+### Windows for MIPS
+* Windows NT 4 MIPS support
+* Misc. fixes to MIPS in general
+* Includes full C SEH support and C++ unwinding
+* Compiler flags in clang-cl reimplemented that were MIPS related (e.g. /Qm...)
+
+### Windows for PowerPC
+* Windows NT 4 PowerPC support
+* Misc. fixes to legacy PowerPC in general
+* Includes full C SEH support and C++ unwinding
+* Compiler flags in clang-cl reimplemented that were PPC related (e.g. /Qp...)
+* PASM assembler support improved
+
+### Hypothetical RISC-V 64-bit Windows
+* RVA22 minimum target
+* `x4 == PTEB/KPCR`, `x3` is reserved, FH4 by default, Microsoft LLP64
+* If interested on a more technical basis, please read the commits!
+
+### Improved Windows compatibility across the board
+* Perfect C SEH support, including `/EHa` asynchronous exceptions
+* Compatibility for legacy C runtimes for multiple architectures (NT 4+)
+* Full C++ FH4 support and optimizations
+* `llvm-ml` and `llvm-ml64` are now fully compatible with MASM
+* Driver support (`/DRIVER`, `/DRIVER:WDM`, EFI)
+* `/APPCONTAINER`
+* `/PDBSTRIPPED` public PDB generation
+* ARM64X, ARM64EC support, including thunk generation
+* `/ALTERNATENAME`
+* `/SAFESEH`, `/GUARD:CF`, 
+* ARM32 has first-class support, dozens of bugfixes everywhere
+* X86-32 un-bitrotted, bugs fixed
+* Countless additions to support MSVC C++ behavior, flags, and other proprietary mechanics
+* Match name mangling everywhere
+* Match ABI everywhere
+* LTO on Windows improvements
+* Hotpatching support
+* CodeView support massively improved
+* llvm-mt tool made to be actually compatible with Windows Manifests
+* New llvm-armasm and llvm-armasm64 tools, compatible with the Microsoft ARM and ARM64 assemblers `armasm.exe` and `armasm64.exe`
+* New `llvm-ms-mc` tool, compatible with Windows SDK `mc.exe` (Microsoft Message Compiler)
+* New `llvm-mdmerge` tool, compatible with `mdmerge.exe`
+* New `llvm-midl` tool, compatible with `midl.exe` (Microsoft IDL compiler supporting COM/RPC, WinRT WinMD, ...)
+* New `llvm-mofcomp` tool, compatible with `mofcomp.exe` (WMI MOF compiler)
+* New `llvm-winmdidl` tool, compatible with `winmdidl.exe` (WinMD-to-MIDL decompiler)
+* New `llvm-editbin` tool, compatible with `editbin.exe` (PE32/PE32+ header, flag, section, rebase, bind, CET, and checksum editor tool)
+* Match MSVC in x86-32, x64, ARM32 and ARM64 intrinsics and builtins, e.g. `__lidt` et al.
+* Extended `#pragma section` and KMDF support
+* TLS bugfixes, everywhere
+* And much much more...
+
 # The LLVM Compiler Infrastructure
 
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/llvm/llvm-project/badge)](https://securityscorecards.dev/viewer/?uri=github.com/llvm/llvm-project)
