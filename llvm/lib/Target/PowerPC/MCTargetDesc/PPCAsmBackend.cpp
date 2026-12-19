@@ -9,6 +9,9 @@
 #include "MCTargetDesc/PPCFixupKinds.h"
 #include "MCTargetDesc/PPCMCAsmInfo.h"
 #include "MCTargetDesc/PPCMCTargetDesc.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/BinaryFormat/MachO.h"
@@ -20,6 +23,7 @@
 #include "llvm/MC/MCObjectWriter.h"
 #include "llvm/MC/MCSection.h"
 #include "llvm/MC/MCSubtargetInfo.h"
+#include "llvm/MC/MCWinCOFFObjectWriter.h"
 #include "llvm/MC/MCSymbolELF.h"
 #include "llvm/MC/MCSymbolXCOFF.h"
 #include "llvm/MC/MCValue.h"
@@ -68,6 +72,8 @@ static uint64_t adjustFixupValue(MCContext &Ctx, const MCFixup &Fixup,
   case FK_Data_2:
   case FK_Data_4:
   case FK_Data_8:
+  case FK_SecRel_2:
+  case FK_SecRel_4:
   case PPC::fixup_ppc_nofixup:
     return Value;
   case PPC::fixup_ppc_brcond14:
@@ -100,11 +106,13 @@ static unsigned getFixupKindNumBytes(unsigned Kind) {
   case FK_Data_1:
     return 1;
   case FK_Data_2:
+  case FK_SecRel_2:
   case PPC::fixup_ppc_half16:
   case PPC::fixup_ppc_half16ds:
   case PPC::fixup_ppc_half16dq:
     return 2;
   case FK_Data_4:
+  case FK_SecRel_4:
   case PPC::fixup_ppc_brcond14:
   case PPC::fixup_ppc_brcond14abs:
   case PPC::fixup_ppc_br24:
@@ -127,11 +135,37 @@ namespace {
 class PPCAsmBackend : public MCAsmBackend {
 protected:
   Triple TT;
+  DenseSet<std::pair<const MCFragment *, uint32_t>> BigEndianFixups;
+  DenseMap<std::pair<const MCFragment *, uint32_t>, bool> PASMBranchHints;
+  const MCFragment *CurrentFixupFrag = nullptr;
+
 public:
   PPCAsmBackend(const Target &T, const Triple &TT)
       : MCAsmBackend(TT.isLittleEndian() ? llvm::endianness::little
                                          : llvm::endianness::big),
         TT(TT) {}
+
+  void markBigEndianFixup(const MCFragment *F, uint32_t Offset) {
+    BigEndianFixups.insert({F, Offset});
+  }
+  bool isBigEndianFixup(const MCFragment *F, uint32_t Offset) const {
+    return BigEndianFixups.contains({F, Offset});
+  }
+  void markPASMBranchHint(const MCFragment *F, uint32_t Offset, bool IsTaken) {
+    PASMBranchHints[{F, Offset}] = IsTaken;
+  }
+  std::optional<bool> getPASMBranchHint(const MCFragment *F,
+                                        uint32_t Offset) const {
+    auto It = PASMBranchHints.find({F, Offset});
+    if (It == PASMBranchHints.end())
+      return std::nullopt;
+    return It->second;
+  }
+  std::optional<bool> getCurrentPASMBranchHint(uint32_t Offset) const {
+    if (!CurrentFixupFrag)
+      return std::nullopt;
+    return getPASMBranchHint(CurrentFixupFrag, Offset);
+  }
 
   MCFixupKindInfo getFixupKindInfo(MCFixupKind Kind) const override;
 
@@ -235,6 +269,9 @@ MCFixupKindInfo PPCAsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
 void PPCAsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
                                const MCValue &TargetVal, uint8_t *Data,
                                uint64_t Value, bool IsResolved) {
+  CurrentFixupFrag = &F;
+  scope_exit ClearFixupFrag([&] { CurrentFixupFrag = nullptr; });
+
   // In PPC64 ELFv1, .quad .TOC.@tocbase in the .opd section is expected to
   // reference the null symbol.
   auto Target = TargetVal;
@@ -242,12 +279,61 @@ void PPCAsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
     Target.setAddSym(nullptr);
   if (IsResolved && shouldForceRelocation(Fixup, Target))
     IsResolved = false;
-  if (!IsResolved)
+  MCFixupKind Kind = Fixup.getKind();
+  if (!IsResolved) {
     Asm->getWriter().recordRelocation(F, Fixup, Target, Value);
 
-  MCFixupKind Kind = Fixup.getKind();
+    // IMAGE_REL_PPC_IFGLUE is attached to a nop (0x60000000); keep the encoded
+    // nop intact even if the object writer adjusted Value for a local symbol.
+    if (TT.isOSBinFormatCOFF() && Target.getSpecifier() == PPC::S_IFGLUE)
+      Value = 0x60000000;
+
+    // The COFF writer records the low 16 bits of a REFHI addend in the
+    // following PAIR relocation. The instruction holds its high-adjusted
+    // portion so that the linker can reconstruct the complete addend.
+    if (TT.isOSBinFormatCOFF() && Kind == PPC::fixup_ppc_half16 &&
+        (Target.getSpecifier() == PPC::S_HA || Target.getSpecifier() == PPC::S_SECREL_HA))
+      Value = (Value + 0x8000) >> 16;
+
+    // Microsoft PowerPC COFF branch relocations are relative to the start of
+    // the input section contribution, rather than to the relocation address.
+    // Bias the encoded addend by the relocation's section offset so that LINK
+    // computes S + A - P. Resolved branches already contain that value.
+    if (TT.isOSBinFormatCOFF()) {
+      switch ((unsigned)Kind) {
+      case PPC::fixup_ppc_br24:
+      case PPC::fixup_ppc_br24_notoc:
+      case PPC::fixup_ppc_brcond14:
+        Value -= Asm->getFragmentOffset(F) + Fixup.getOffset();
+        break;
+      default:
+        break;
+      }
+    }
+  }
+
   if (mc::isRelocation(Kind))
     return;
+  unsigned NumBytes = getFixupKindNumBytes(Kind);
+  bool IsLittleEndian = Endian == llvm::endianness::little &&
+                        !isBigEndianFixup(&F, Fixup.getOffset());
+
+  // For resolved PASM hinted conditional branches, apply the 601-era y bit
+  // (bit 21 = 0x00200000) from the exact signed displacement.
+  if (IsResolved && (Kind == PPC::fixup_ppc_brcond14 ||
+                     Kind == PPC::fixup_ppc_brcond14abs)) {
+    if (std::optional<bool> HintIsPlus =
+            getPASMBranchHint(&F, Fixup.getOffset())) {
+      bool IsBackward = int64_t(Value) < 0;
+      bool WantToggle = *HintIsPlus ^ IsBackward;
+      unsigned ByteIdx = IsLittleEndian ? 2 : 1;
+      if (WantToggle)
+        Data[ByteIdx] |= 0x20;
+      else
+        Data[ByteIdx] &= ~uint8_t(0x20);
+    }
+  }
+
   const MCSection *Sec = F.getParent();
   Value = adjustFixupValue(getContext(), Fixup, Kind, Value, Target,
                            Sec ? Sec->getName() : StringRef(),
@@ -255,13 +341,11 @@ void PPCAsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
   if (!Value)
     return; // Doesn't change encoding.
 
-  unsigned NumBytes = getFixupKindNumBytes(Kind);
-
   // For each byte of the fragment that the fixup touches, mask in the bits
   // from the fixup value. The Value has been "split up" into the appropriate
   // bitfields above.
   for (unsigned i = 0; i != NumBytes; ++i) {
-    unsigned Idx = Endian == llvm::endianness::little ? i : (NumBytes - 1 - i);
+    unsigned Idx = IsLittleEndian ? i : (NumBytes - 1 - i);
     Data[i] |= uint8_t((Value >> (Idx * 8)) & 0xff);
   }
 }
@@ -318,8 +402,34 @@ public:
   }
 };
 
+class WinCOFFPPCAsmBackend : public PPCAsmBackend {
+public:
+  WinCOFFPPCAsmBackend(const Target &T, const Triple &TT)
+      : PPCAsmBackend(T, TT) {}
+
+  std::unique_ptr<MCObjectTargetWriter>
+  createObjectTargetWriter() const override {
+    return createPPCWinCOFFObjectWriter();
+  }
+};
+
 } // end anonymous namespace
 
+void PPC::markBigEndianFixup(MCAsmBackend &MAB, const MCFragment *F,
+                             uint32_t Offset) {
+  static_cast<PPCAsmBackend &>(MAB).markBigEndianFixup(F, Offset);
+}
+
+void PPC::markPASMBranchHint(MCAsmBackend &MAB, const MCFragment *F,
+                             uint32_t Offset, bool IsTaken) {
+  static_cast<PPCAsmBackend &>(MAB).markPASMBranchHint(F, Offset, IsTaken);
+}
+
+std::optional<bool> PPC::getPASMBranchHint(const MCAsmBackend &MAB,
+                                           uint32_t Offset) {
+  return static_cast<const PPCAsmBackend &>(MAB)
+      .getCurrentPASMBranchHint(Offset);
+}
 MCAsmBackend *llvm::createPPCAsmBackend(const Target &T,
                                         const MCSubtargetInfo &STI,
                                         const MCRegisterInfo &MRI,
@@ -327,6 +437,8 @@ MCAsmBackend *llvm::createPPCAsmBackend(const Target &T,
   const Triple &TT = STI.getTargetTriple();
   if (TT.isOSBinFormatXCOFF())
     return new XCOFFPPCAsmBackend(T, TT);
+  if (TT.isOSBinFormatCOFF())
+    return new WinCOFFPPCAsmBackend(T, TT);
 
   return new ELFPPCAsmBackend(T, TT);
 }

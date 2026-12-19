@@ -26,7 +26,44 @@ using namespace llvm;
 
 namespace {
 
+static bool getMicrosoftSectionProperties(StringRef Section,
+                                          unsigned &Characteristics,
+                                          Align &Alignment) {
+  if (Section == ".text") {
+    Characteristics = COFF::IMAGE_SCN_CNT_CODE | COFF::IMAGE_SCN_MEM_EXECUTE |
+                      COFF::IMAGE_SCN_MEM_READ;
+  } else if (Section == ".data") {
+    Characteristics = COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+                      COFF::IMAGE_SCN_MEM_READ | COFF::IMAGE_SCN_MEM_WRITE;
+  } else if (Section == ".bss") {
+    Characteristics = COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA |
+                      COFF::IMAGE_SCN_MEM_READ | COFF::IMAGE_SCN_MEM_WRITE;
+  } else if (Section == ".rdata" || Section == ".ydata" ||
+             Section == ".xdata") {
+    Characteristics =
+        COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ;
+    Alignment = Align(8);
+  } else if (Section == ".pdata") {
+    Characteristics =
+        COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ;
+    Alignment = Align(4);
+  } else if (Section == ".reldata" || Section == ".tocd" ||
+             Section == ".sdata") {
+    Characteristics = COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+                      COFF::IMAGE_SCN_MEM_READ | COFF::IMAGE_SCN_MEM_WRITE;
+    Alignment = Align(8);
+  } else if (Section == ".debug$S") {
+    Characteristics = COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+                      COFF::IMAGE_SCN_MEM_READ |
+                      COFF::IMAGE_SCN_MEM_DISCARDABLE;
+  } else {
+    return false;
+  }
+  return true;
+}
+
 class COFFAsmParser : public MCAsmParserExtension {
+  bool IsPPCWinCOFF = false;
   template<bool (COFFAsmParser::*HandlerMethod)(StringRef, SMLoc)>
   void addDirectiveHandler(StringRef Directive) {
     MCAsmParser::ExtensionDirectiveHandler Handler = std::make_pair(
@@ -34,23 +71,50 @@ class COFFAsmParser : public MCAsmParserExtension {
     getParser().addDirectiveHandler(Directive, Handler);
   }
 
-  bool parseSectionSwitch(StringRef Section, unsigned Characteristics);
+  bool parseSectionSwitch(StringRef Section, unsigned Characteristics,
+                          Align Alignment = Align(1));
 
   bool parseSectionSwitch(StringRef Section, unsigned Characteristics,
                           StringRef COMDATSymName, COFF::COMDATType Type,
-                          unsigned UniqueID);
+                          unsigned UniqueID, Align Alignment = Align(1),
+                          bool OmitAlignment = false);
 
   bool parseSectionName(StringRef &SectionName);
   bool parseSectionFlags(StringRef SectionName, StringRef FlagsString,
-                         unsigned *Flags);
+                         unsigned *Flags, Align *Alignment);
   void Initialize(MCAsmParser &Parser) override {
     // Call the base implementation.
     MCAsmParserExtension::Initialize(Parser);
 
+    IsPPCWinCOFF =
+        Parser.getContext().getTargetTriple().getArch() == Triple::ppcle;
+
     addDirectiveHandler<&COFFAsmParser::parseSectionDirectiveText>(".text");
     addDirectiveHandler<&COFFAsmParser::parseSectionDirectiveData>(".data");
     addDirectiveHandler<&COFFAsmParser::parseSectionDirectiveBSS>(".bss");
+    addDirectiveHandler<&COFFAsmParser::parseDirectiveMicrosoftSection>(
+        ".rdata");
+    addDirectiveHandler<&COFFAsmParser::parseDirectiveMicrosoftSection>(
+        ".pdata");
+    addDirectiveHandler<&COFFAsmParser::parseDirectiveMicrosoftSection>(
+        ".debug$S");
     addDirectiveHandler<&COFFAsmParser::parseDirectiveSection>(".section");
+    if (IsPPCWinCOFF) {
+      addDirectiveHandler<&COFFAsmParser::parseDirectiveSection>(
+          ".new_section");
+      addDirectiveHandler<&COFFAsmParser::parseDirectiveMicrosoftSection>(
+          ".ydata");
+      addDirectiveHandler<&COFFAsmParser::parseDirectiveMicrosoftSection>(
+          ".reldata");
+      addDirectiveHandler<&COFFAsmParser::parseDirectiveMicrosoftSection>(
+          ".tocd");
+      addDirectiveHandler<&COFFAsmParser::parseDirectiveMicrosoftSection>(
+          ".xdata");
+      addDirectiveHandler<&COFFAsmParser::parseDirectiveMicrosoftSection>(
+          ".sdata");
+      addDirectiveHandler<&COFFAsmParser::parseDirectiveComdat>(".comdat");
+      addDirectiveHandler<&COFFAsmParser::parseDirectivePrevious>(".previous");
+    }
     addDirectiveHandler<&COFFAsmParser::parseDirectivePushSection>(
         ".pushsection");
     addDirectiveHandler<&COFFAsmParser::parseDirectivePopSection>(
@@ -102,13 +166,15 @@ class COFFAsmParser : public MCAsmParserExtension {
   bool parseSectionDirectiveText(StringRef, SMLoc) {
     return parseSectionSwitch(".text", COFF::IMAGE_SCN_CNT_CODE |
                                            COFF::IMAGE_SCN_MEM_EXECUTE |
-                                           COFF::IMAGE_SCN_MEM_READ);
+                                           COFF::IMAGE_SCN_MEM_READ,
+                              IsPPCWinCOFF ? Align(8) : Align(1));
   }
 
   bool parseSectionDirectiveData(StringRef, SMLoc) {
     return parseSectionSwitch(".data", COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
                                            COFF::IMAGE_SCN_MEM_READ |
-                                           COFF::IMAGE_SCN_MEM_WRITE);
+                                           COFF::IMAGE_SCN_MEM_WRITE,
+                              IsPPCWinCOFF ? Align(8) : Align(1));
   }
 
   bool parseSectionDirectiveBSS(StringRef, SMLoc) {
@@ -118,9 +184,12 @@ class COFFAsmParser : public MCAsmParserExtension {
   }
 
   bool parseDirectiveSection(StringRef, SMLoc);
+  bool parseDirectiveMicrosoftSection(StringRef, SMLoc);
   bool parseSectionArguments(StringRef, SMLoc);
   bool parseDirectivePushSection(StringRef, SMLoc);
   bool parseDirectivePopSection(StringRef, SMLoc);
+  bool parseDirectivePrevious(StringRef, SMLoc);
+  bool parseDirectiveComdat(StringRef, SMLoc);
   bool parseDirectiveDef(StringRef, SMLoc);
   bool parseDirectiveScl(StringRef, SMLoc);
   bool parseDirectiveType(StringRef, SMLoc);
@@ -160,7 +229,8 @@ public:
 } // end anonymous namespace.
 
 bool COFFAsmParser::parseSectionFlags(StringRef SectionName,
-                                      StringRef FlagsString, unsigned *Flags) {
+                                      StringRef FlagsString, unsigned *Flags,
+                                      Align *Alignment) {
   enum {
     None = 0,
     Alloc = 1 << 0,
@@ -176,6 +246,7 @@ bool COFFAsmParser::parseSectionFlags(StringRef SectionName,
   };
 
   bool ReadOnlyRemoved = false;
+  bool HasAlignment = false;
   bool ExplicitInitData = false;
   unsigned SecFlags = None;
 
@@ -190,6 +261,17 @@ bool COFFAsmParser::parseSectionFlags(StringRef SectionName,
       if (ExplicitInitData)
         return TokError("conflicting section flags 'b' and 'd'.");
       SecFlags &= ~(InitData | Load);
+      break;
+
+    case 'c': // PASM code section
+      if (!IsPPCWinCOFF)
+        return TokError("unknown flag");
+      SecFlags |= Code;
+      SecFlags &= ~(Alloc | InitData);
+      if ((SecFlags & NoLoad) == 0)
+        SecFlags |= Load;
+      if (!ReadOnlyRemoved)
+        SecFlags |= NoWrite;
       break;
 
     case 'd': // data section
@@ -249,6 +331,13 @@ bool COFFAsmParser::parseSectionFlags(StringRef SectionName,
       break;
 
     default:
+      if (IsPPCWinCOFF && FlagChar >= '0' && FlagChar <= '9') {
+        if (HasAlignment)
+          return TokError("multiple section alignment flags");
+        HasAlignment = true;
+        *Alignment = Align(uint64_t(1) << (FlagChar - '0'));
+        break;
+      }
       return TokError("unknown flag");
     }
   }
@@ -316,22 +405,48 @@ bool COFFAsmParser::parseDirectiveCGProfile(StringRef S, SMLoc Loc) {
 }
 
 bool COFFAsmParser::parseSectionSwitch(StringRef Section,
-                                       unsigned Characteristics) {
+                                       unsigned Characteristics,
+                                       Align Alignment) {
   return parseSectionSwitch(Section, Characteristics, "", (COFF::COMDATType)0,
-                            MCSection::NonUniqueID);
+                            MCSection::NonUniqueID, Alignment);
+}
+
+bool COFFAsmParser::parseDirectiveMicrosoftSection(StringRef Directive, SMLoc) {
+  unsigned Characteristics;
+  Align Alignment(1);
+  bool Found =
+      getMicrosoftSectionProperties(Directive, Characteristics, Alignment);
+  assert(Found && "unexpected section directive");
+  (void)Found;
+
+  if (getLexer().isNot(AsmToken::EndOfStatement))
+    return TokError("unexpected token in section switching directive");
+  Lex();
+
+  MCSectionCOFF *Section =
+      getContext().getCOFFSection(Directive, Characteristics);
+  Section->ensureMinAlignment(Alignment);
+  getStreamer().switchSection(Section);
+  return false;
 }
 
 bool COFFAsmParser::parseSectionSwitch(StringRef Section,
                                        unsigned Characteristics,
                                        StringRef COMDATSymName,
                                        COFF::COMDATType Type,
-                                       unsigned UniqueID) {
+                                       unsigned UniqueID, Align Alignment,
+                                       bool OmitAlignment) {
   if (getLexer().isNot(AsmToken::EndOfStatement))
     return TokError("unexpected token in section switching directive");
   Lex();
 
-  getStreamer().switchSection(getContext().getCOFFSection(
-      Section, Characteristics, COMDATSymName, Type, UniqueID));
+  MCSectionCOFF *COFFSection = getContext().getCOFFSection(
+      Section, Characteristics, COMDATSymName, Type, UniqueID);
+  if (Alignment > Align(1))
+    COFFSection->ensureMinAlignment(Alignment);
+  if (OmitAlignment)
+    COFFSection->setOmitAlignment();
+  getStreamer().switchSection(COFFSection);
 
   return false;
 }
@@ -365,7 +480,7 @@ bool COFFAsmParser::parseDirectiveSection(StringRef directive, SMLoc loc) {
 //   y: Not-readable section (clears 'r')
 //
 // Subsections are not supported.
-bool COFFAsmParser::parseSectionArguments(StringRef, SMLoc) {
+bool COFFAsmParser::parseSectionArguments(StringRef Directive, SMLoc) {
   StringRef SectionName;
 
   if (parseSectionName(SectionName))
@@ -374,6 +489,11 @@ bool COFFAsmParser::parseSectionArguments(StringRef, SMLoc) {
   unsigned Flags = COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
                    COFF::IMAGE_SCN_MEM_READ |
                    COFF::IMAGE_SCN_MEM_WRITE;
+  Align Alignment(1);
+  bool OmitAlignment = IsPPCWinCOFF && Directive == ".new_section";
+
+  if (Directive == ".new_section")
+    getMicrosoftSectionProperties(SectionName, Flags, Alignment);
 
   if (getLexer().is(AsmToken::Comma)) {
     Lex();
@@ -384,7 +504,17 @@ bool COFFAsmParser::parseSectionArguments(StringRef, SMLoc) {
     StringRef FlagsStr = getTok().getStringContents();
     Lex();
 
-    if (parseSectionFlags(SectionName, FlagsStr, &Flags))
+    Alignment = Align(1);
+    if (IsPPCWinCOFF) {
+      bool HasAlignDigit =
+          FlagsStr.find_first_of("0123456789") != StringRef::npos;
+      if (HasAlignDigit)
+        OmitAlignment = false;
+      else if (FlagsStr.contains('c'))
+        OmitAlignment = true;
+    }
+
+    if (parseSectionFlags(SectionName, FlagsStr, &Flags, &Alignment))
       return true;
   }
 
@@ -424,7 +554,8 @@ bool COFFAsmParser::parseSectionArguments(StringRef, SMLoc) {
     if (T.getArch() == Triple::arm || T.getArch() == Triple::thumb)
       Flags |= COFF::IMAGE_SCN_MEM_16BIT;
   }
-  parseSectionSwitch(SectionName, Flags, COMDATSymName, Type, UniqueID);
+  parseSectionSwitch(SectionName, Flags, COMDATSymName, Type, UniqueID,
+                     Alignment, OmitAlignment);
   return false;
 }
 
@@ -443,6 +574,87 @@ bool COFFAsmParser::parseDirectivePopSection(StringRef, SMLoc) {
   if (!getStreamer().popSection())
     return TokError(".popsection without corresponding .pushsection");
   return false;
+}
+
+bool COFFAsmParser::parseDirectivePrevious(StringRef, SMLoc) {
+  if (getLexer().isNot(AsmToken::EndOfStatement))
+    return TokError("unexpected token in directive");
+  Lex();
+
+  MCSectionSubPair PreviousSection = getStreamer().getPreviousSection();
+  if (PreviousSection.first == nullptr)
+    return TokError(".previous without corresponding .section");
+  getStreamer().switchSection(PreviousSection.first, PreviousSection.second);
+  return false;
+}
+
+/// PASM .comdat directive:
+///   .comdat [section,] symbol [, selection]
+bool COFFAsmParser::parseDirectiveComdat(StringRef, SMLoc Loc) {
+  StringRef First;
+  if (getParser().parseIdentifier(First))
+    return TokError("expected section or symbol name in '.comdat' directive");
+
+  StringRef SectionName;
+  StringRef COMDATSymName;
+  unsigned Flags = 0;
+  Align Alignment(1);
+
+  if (!First.starts_with("..") && First.starts_with(".") &&
+      getLexer().is(AsmToken::Comma)) {
+    SectionName = First;
+    Lex();
+    if (getParser().parseIdentifier(COMDATSymName))
+      return TokError("expected COMDAT symbol name in '.comdat' directive");
+    if (!getMicrosoftSectionProperties(SectionName, Flags, Alignment))
+      Flags = COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
+              COFF::IMAGE_SCN_MEM_WRITE;
+  } else {
+    COMDATSymName = First;
+    const auto *Current = static_cast<const MCSectionCOFF *>(
+        getStreamer().getCurrentSectionOnly());
+    if (!Current)
+      return Error(Loc, "'.comdat' requires an active section");
+    SectionName = Current->getName();
+    Flags = Current->getCharacteristics();
+    Alignment = Current->getAlign();
+  }
+
+  COFF::COMDATType Type = COFF::IMAGE_COMDAT_SELECT_ANY;
+  if (getLexer().is(AsmToken::Comma)) {
+    Lex();
+    if (getLexer().is(AsmToken::Integer)) {
+      int64_t Val = getTok().getIntVal();
+      if (Val < COFF::IMAGE_COMDAT_SELECT_NODUPLICATES ||
+          Val > COFF::IMAGE_COMDAT_SELECT_NEWEST)
+        return TokError("unrecognized numeric COMDAT selection in '.comdat'");
+      Type = static_cast<COFF::COMDATType>(Val);
+      Lex();
+    } else if (getLexer().is(AsmToken::Identifier)) {
+      StringRef TypeId = getTok().getIdentifier();
+      if (TypeId.equals_insensitive("any")) {
+        Type = COFF::IMAGE_COMDAT_SELECT_ANY;
+        Lex();
+      } else if (TypeId.equals_insensitive("noduplicates")) {
+        Type = COFF::IMAGE_COMDAT_SELECT_NODUPLICATES;
+        Lex();
+      } else if (TypeId.equals_insensitive("exact_match")) {
+        Type = COFF::IMAGE_COMDAT_SELECT_EXACT_MATCH;
+        Lex();
+      } else if (parseCOMDATType(Type)) {
+        return true;
+      }
+      if (Type == COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE)
+        return TokError(
+            "associative COMDAT selection is not supported in '.comdat'");
+    } else {
+      return TokError("expected COMDAT selection type in '.comdat' directive");
+    }
+  }
+
+  Flags |= COFF::IMAGE_SCN_LNK_COMDAT;
+  return parseSectionSwitch(SectionName, Flags, COMDATSymName, Type,
+                            MCSection::NonUniqueID, Alignment);
 }
 
 bool COFFAsmParser::parseDirectiveDef(StringRef, SMLoc) {
@@ -714,6 +926,16 @@ bool COFFAsmParser::parseSEHDirectiveHandler(StringRef, SMLoc Loc) {
 }
 
 bool COFFAsmParser::parseSEHDirectiveHandlerData(StringRef, SMLoc Loc) {
+  if (getLexer().isNot(AsmToken::EndOfStatement)) {
+    MCSymbol *Sym;
+    if (getParser().parseSymbol(Sym))
+      return true;
+    if (getLexer().isNot(AsmToken::EndOfStatement))
+      return TokError("unexpected token in directive");
+    Lex();
+    getStreamer().emitWinEHHandlerDataSymbol(Sym, Loc);
+    return false;
+  }
   Lex();
   getStreamer().emitWinEHHandlerData();
   return false;

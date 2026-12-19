@@ -552,6 +552,7 @@ public:
   void emitWinEHHandler(const MCSymbol *Sym, bool Unwind, bool Except,
                         SMLoc Loc) override;
   void emitWinEHHandlerData(SMLoc Loc) override;
+  void emitWinEHHandlerDataSymbol(MCSymbol *Symbol, SMLoc Loc) override;
 
   void emitCGProfileEntry(const MCSymbolRefExpr *From,
                           const MCSymbolRefExpr *To, uint64_t Count) override;
@@ -2526,6 +2527,15 @@ void MCAsmStreamer::emitWinEHHandlerData(SMLoc Loc) {
   switchSectionNoPrint(XData);
 
   OS << "\t.seh_handlerdata";
+  EmitEOL();
+}
+
+void MCAsmStreamer::emitWinEHHandlerDataSymbol(MCSymbol *Symbol, SMLoc Loc) {
+  MCStreamer::emitWinEHHandlerDataSymbol(Symbol, Loc);
+  if (!getCurrentWinFrameInfo())
+    return;
+  OS << "\t.seh_handlerdata ";
+  Symbol->print(OS, MAI);
   EmitEOL();
 }
 

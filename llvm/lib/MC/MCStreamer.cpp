@@ -966,6 +966,13 @@ void MCStreamer::emitWinEHHandlerData(SMLoc Loc) {
     return;
 }
 
+void MCStreamer::emitWinEHHandlerDataSymbol(MCSymbol *Symbol, SMLoc Loc) {
+  WinEH::FrameInfo *CurFrame = EnsureValidWinFrameInfo(Loc);
+  if (!CurFrame)
+    return;
+  CurFrame->Symbol = Symbol;
+}
+
 void MCStreamer::emitCGProfileEntry(const MCSymbolRefExpr *From,
                                     const MCSymbolRefExpr *To, uint64_t Count) {
 }

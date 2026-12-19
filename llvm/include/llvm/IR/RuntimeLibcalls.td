@@ -5082,10 +5082,14 @@ def PPCLibc : LibcallLibrary<"libc",
 def PPCLibm : LibcallLibrary<"libm",
   (add LibmF128Libcalls, LibmCoreImpls_ldbl), isPPC>;
 
+def isPPCNotAIXHasStackChkGuard : RuntimeLibcallAvailability<
+  (all_of (not IsOSAIX), (not IsOSOpenBSD), (not IsWindowsMSVCEnv),
+          (not IsWindowsItaniumEnv))>;
+
 // PPC's stack protector, which uses __ssp_canary_word on AIX.
 def PPCStackProtectorLibc : LibcallLibrary<"libc",
-  (add AvailableIf<__stack_chk_fail, isNotOSOpenBSD>,
-       AvailableIf<__stack_chk_guard, isNotOSAIXAndNotOSOpenBSD>,
+  (add AvailableIf<__stack_chk_fail, hasStackChkFail>,
+       AvailableIf<__stack_chk_guard, isPPCNotAIXHasStackChkGuard>,
        AvailableIf<__ssp_canary_word, isAIX>,
        has__stack_smash_handler, has___guard_local), isPPC>;
 
