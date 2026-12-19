@@ -53,6 +53,7 @@
 #include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugInfo.h"
+#include "llvm/IR/AsyncEH.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
@@ -175,6 +176,8 @@ class SROA {
   AssumptionCache *const AC;
   const bool PreserveCFG;
   const bool AggregateToVector;
+  bool IsAsyncEH = false;
+  SmallPtrSet<const BasicBlock *, 16> AsyncEHReachable;
 
   /// Worklist of alloca instructions to simplify.
   ///
@@ -1635,9 +1638,9 @@ static bool isSafePHIToSpeculate(PHINode &PN) {
     }
 
     // Ensure that there are no instructions between the PHI and the load that
-    // could store.
+    // could store or throw (including faulting ops under asynchronous EH).
     for (BasicBlock::iterator BBI(PN); &*BBI != LI; ++BBI)
-      if (BBI->mayWriteToMemory())
+      if (BBI->mayWriteToMemory() || BBI->mayThrow())
         return false;
 
     MaxAlign = std::max(MaxAlign, LI->getAlign());
@@ -5901,6 +5904,10 @@ SROA::rewritePartition(AllocaInst &AI, AllocaSlices &AS, Partition &P) {
     NewSelectsToRewrite.emplace_back(std::make_pair(Sel, *Ops));
   }
 
+  if (Promotable && IsAsyncEH &&
+      isAllocaObservableInAsyncEH(*NewAI, AsyncEHReachable))
+    Promotable = false;
+
   if (Promotable) {
     for (Use *U : AS.getDeadUsesIfPromotable()) {
       auto *OldInst = dyn_cast<Instruction>(U->get());
@@ -6339,6 +6346,8 @@ private:
 };
 
 bool SROA::propagateStoredValuesToLoads(AllocaInst &AI, AllocaSlices &AS) {
+  if (IsAsyncEH && isAllocaObservableInAsyncEH(AI, AsyncEHReachable))
+    return false;
   // Look through each "partition", looking for slices with the same start/end
   // that do not overlap with any before them. The slices are sorted by
   // increasing beginOffset. We don't use AS.partitions(), as it will use a more
@@ -6426,8 +6435,9 @@ SROA::runOnAlloca(AllocaInst &AI) {
   LLVM_DEBUG(dbgs() << "SROA alloca: " << AI << "\n");
   ++NumAllocasAnalyzed;
 
-  // Special case dead allocas, as they're trivial.
-  if (AI.use_empty()) {
+  // Special case dead allocas, as they're trivial (unless async EH where a
+  // dynamic alloca lowers to __chkstk and may raise STATUS_STACK_OVERFLOW).
+  if (AI.use_empty() && !AI.mayThrow()) {
     DeadInsts.push_back(&AI);
     Changed = true;
     return {Changed, CFGChanged};
@@ -6546,7 +6556,8 @@ bool SROA::deleteDeadInstructions(
     Changed = true;
   }
 
-  if (!DeletedAllocas.contains(AI) && AI->hasNUndroppableUses(0)) {
+  if (!DeletedAllocas.contains(AI) && AI->hasNUndroppableUses(0) &&
+      !AI->mayThrow()) {
     DeletedAllocas.insert(AI);
     AI->dropDroppableUses();
     for (DbgVariableRecord *OldDII : findDVRDeclares(AI))
@@ -6582,13 +6593,19 @@ bool SROA::promoteAllocas() {
 std::pair<bool /*Changed*/, bool /*CFGChanged*/> SROA::runSROA(Function &F) {
   LLVM_DEBUG(dbgs() << "SROA function: " << F.getName() << "\n");
 
+  IsAsyncEH = F.hasPersonalityFn() && usesAsynchronousEH(F);
+  AsyncEHReachable.clear();
+  if (IsAsyncEH)
+    collectAsyncEHObservableBlocks(F, AsyncEHReachable);
+
   const DataLayout &DL = F.getDataLayout();
   BasicBlock &EntryBB = F.getEntryBlock();
   for (BasicBlock::iterator I = EntryBB.begin(), E = std::prev(EntryBB.end());
        I != E; ++I) {
     if (AllocaInst *AI = dyn_cast<AllocaInst>(I)) {
       std::optional<TypeSize> Size = AI->getAllocationSize(DL);
-      if (Size && Size->isScalable() && isAllocaPromotable(AI))
+      if (Size && Size->isScalable() && isAllocaPromotable(AI) &&
+          (!IsAsyncEH || !isAllocaObservableInAsyncEH(*AI, AsyncEHReachable)))
         PromotableAllocas.insert(AI);
       else
         Worklist.insert(AI);

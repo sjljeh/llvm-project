@@ -935,6 +935,14 @@ uint32_t GVNValueTable::lookupOrAdd(Value *V) {
     return NextValueNumber++;
   }
 
+  // Under asynchronous EH, non-memory/non-call instructions that may trap
+  // (e.g. FP ops whose trapping depends on MXCSR/controlfp, or integer div)
+  // must not be CSE'd across calls or SEH scopes.
+  if (!isa<CallInst, LoadInst, StoreInst>(I) && I->mayThrow()) {
+    ValueNumbering[V] = NextValueNumber;
+    return NextValueNumber++;
+  }
+
   Expression Exp;
   switch (I->getOpcode()) {
     case Instruction::Call:
@@ -2022,6 +2030,12 @@ void GVNPassImpl::eliminatePartiallyRedundantLoad(
 bool GVNPassImpl::performLoadPRE(LoadInst *Load,
                                  AvailValInBlkVect &ValuesPerBlock,
                                  UnavailBlkVect &UnavailableBlocks) {
+  // Do not hoist a potentially throwing load (e.g. under asynchronous EH) into
+  // predecessors: doing so can move the fault above earlier non-aliasing stores
+  // in LoadBB (observable by EH handlers) or across an SEH scope boundary.
+  if (Load->mayThrow())
+    return false;
+
   // Okay, we have *some* definitions of the value.  This means that the value
   // is available in some of our (transitive) predecessors.  Lets think about
   // doing PRE of this load.  This will involve inserting a new load into the
@@ -2105,6 +2119,21 @@ bool GVNPassImpl::performLoadPRE(LoadInst *Load,
 
     if (isValueFullyAvailableInBlock(*Opts, Pred, FullyAvailableBlocks)) {
       continue;
+    }
+
+    // Do not hoist potentially faulting loads across EH funclet exit boundaries
+    // (catchret or cleanupret), which would move the fault into a different
+    // funclet/EH state. Non-faulting dereferenceable loads (e.g. static
+    // allocas) may still be PRE'd to allow PHI-forwarding across catchret.
+    if ((isa<CatchReturnInst>(Pred->getTerminator()) ||
+         isa<CleanupReturnInst>(Pred->getTerminator())) &&
+        (Load->mayThrow() ||
+         !isDereferenceableAndAlignedPointer(
+             Load->getPointerOperand(), Load->getType(), Load->getAlign(),
+             SimplifyQuery(Load->getDataLayout(), Load)))) {
+      LLVM_DEBUG(dbgs() << "COULD NOT PRE LOAD ACROSS FUNCLET EXIT '"
+                        << Pred->getName() << "': " << *Load << '\n');
+      return false;
     }
 
     if (Pred->getTerminator()->getNumSuccessors() != 1) {
@@ -2276,6 +2305,9 @@ bool GVNPassImpl::performLoadPRE(LoadInst *Load,
 bool GVNPassImpl::performLoopLoadPRE(LoadInst *Load,
                                      AvailValInBlkVect &ValuesPerBlock,
                                      UnavailBlkVect &UnavailableBlocks) {
+  if (Load->mayThrow())
+    return false;
+
   const Loop *L = LI->getLoopFor(Load->getParent());
   // TODO: Generalize to other loop blocks that dominate the latch.
   if (!L || L->getHeader() != Load->getParent())
@@ -2283,7 +2315,7 @@ bool GVNPassImpl::performLoopLoadPRE(LoadInst *Load,
 
   BasicBlock *Preheader = L->getLoopPreheader();
   BasicBlock *Latch = L->getLoopLatch();
-  if (!Preheader || !Latch)
+  if (!Preheader || !Latch || isa<CatchReturnInst>(Preheader->getTerminator()))
     return false;
 
   Value *LoadPtr = Load->getPointerOperand();
@@ -3140,8 +3172,11 @@ bool GVNPassImpl::processLoad(LoadInst *L) {
     return false;
 
   if (L->use_empty()) {
-    salvageAndRemoveInstruction(L);
-    return true;
+    if (isInstructionTriviallyDead(L, TLI)) {
+      salvageAndRemoveInstruction(L);
+      return true;
+    }
+    return false;
   }
 
   ReachingMemVal MemVal = ReachingMemVal::getUnknown(nullptr, nullptr);
@@ -4133,8 +4168,14 @@ bool GVNPassImpl::performScalarPRE(Instruction *CurInst) {
         return false;
     }
 
-    // Don't do PRE across indirect branch.
-    if (isa<IndirectBrInst>(PREPred->getTerminator()))
+    // Don't do PRE across indirect branch or EH funclet exit boundaries
+    // (catchret/cleanupret). Cloning a call across catchret into a catchpad
+    // drops its required "funclet" operand bundle (causing WinEHPrepare to
+    // erase the catch handler), and hoisting faulting instructions changes
+    // their active EH state.
+    Instruction *PRETerm = PREPred->getTerminator();
+    if (isa<IndirectBrInst>(PRETerm) || isa<CatchReturnInst>(PRETerm) ||
+        isa<CleanupReturnInst>(PRETerm))
       return false;
 
     // We can't do PRE safely on a critical edge, so instead we schedule

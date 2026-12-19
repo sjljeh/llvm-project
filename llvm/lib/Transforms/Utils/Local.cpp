@@ -424,7 +424,7 @@ bool llvm::wouldInstructionBeTriviallyDead(const Instruction *I,
     return false;
 
   if (auto *CB = dyn_cast<CallBase>(I))
-    if (isRemovableAlloc(CB))
+    if (isRemovableAlloc(CB) && !CB->mayThrow())
       return true;
 
   if (!I->willReturn()) {
@@ -492,6 +492,8 @@ bool llvm::wouldInstructionBeTriviallyDead(const Instruction *I,
     }
 
     if (auto *FPI = dyn_cast<ConstrainedFPIntrinsic>(I)) {
+      if (I->mayThrow())
+        return false;
       std::optional<fp::ExceptionBehavior> ExBehavior =
           FPI->getExceptionBehavior();
       return *ExBehavior != fp::ebStrict;
@@ -502,15 +504,16 @@ bool llvm::wouldInstructionBeTriviallyDead(const Instruction *I,
     if (Value *FreedOp = getFreedOperand(Call))
       if (Constant *C = dyn_cast<Constant>(FreedOp))
         return C->isNullValue() || isa<UndefValue>(C);
-    if (isMathLibCallNoop(Call, TLI))
+    if (!Call->mayThrow() && isMathLibCallNoop(Call, TLI))
       return true;
   }
 
-  // Non-volatile atomic loads from constants can be removed.
+  // Non-volatile atomic loads from constants can be removed (unless async EH
+  // where an extern_weak or misaligned constant global load may still fault).
   if (auto *LI = dyn_cast<LoadInst>(I))
     if (auto *GV = dyn_cast<GlobalVariable>(
             LI->getPointerOperand()->stripPointerCasts()))
-      if (!LI->isVolatile() && GV->isConstant())
+      if (!LI->isVolatile() && !LI->mayThrow() && GV->isConstant())
         return true;
 
   return false;

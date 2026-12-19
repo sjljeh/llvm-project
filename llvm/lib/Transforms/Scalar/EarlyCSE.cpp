@@ -28,6 +28,7 @@
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/AsyncEH.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
@@ -90,6 +91,11 @@ struct SimpleValue {
   }
 
   static bool canHandle(Instruction *Inst) {
+    // Under asynchronous EH, potentially faulting ops (e.g. FP ops whose trap
+    // behavior depends on dynamic MXCSR/controlfp state, or trapping integer
+    // division) must not be CSE'd across calls or SEH scope boundaries.
+    if (Inst->mayThrow())
+      return false;
     // This can only handle non-void readnone functions.
     // Also handled are constrained intrinsic that look like the types
     // of instruction handled below (UnaryOperator, etc.).
@@ -591,6 +597,8 @@ public:
 
   /// This is the current generation of the memory value.
   unsigned CurrentGeneration = 0;
+  bool IsAsyncEH = false;
+  SmallPtrSet<const BasicBlock *, 16> AsyncEHReachable;
 
   /// Set up the EarlyCSE runner for a particular function.
   EarlyCSE(const ScalarOptions &Opts, const DataLayout &DL,
@@ -997,6 +1005,10 @@ bool EarlyCSE::isSameMemGeneration(unsigned EarlierGeneration,
                                    unsigned LaterGeneration,
                                    Instruction *EarlierInst,
                                    Instruction *LaterInst) {
+  if (IsAsyncEH && AsyncEHReachable.contains(LaterInst->getParent()) &&
+      EarlierInst->getParent() != LaterInst->getParent())
+    return false;
+
   // Check the simple memory generation tracking first.
   if (EarlierGeneration == LaterGeneration)
     return true;
@@ -1395,6 +1407,12 @@ bool EarlyCSE::processNode(DomTreeNode *Node) {
       continue;
     }
 
+    // Any non-store instruction that may throw (including faulting operations
+    // under asynchronous EH) acts as a barrier against intra-block DSE of
+    // LastStore. Checked after redundant-guard elimination above.
+    if (Inst.mayThrow() && !isa<StoreInst>(&Inst))
+      LastStore = nullptr;
+
     // If the instruction can be simplified (e.g. X+0 = X) then replace it with
     // its simpler value.
     if (Value *V = simplifyInstruction(&Inst, SQ)) {
@@ -1610,7 +1628,7 @@ bool EarlyCSE::processNode(DomTreeNode *Node) {
     // the store originally was.
     if (MemInst.isValid() && MemInst.isStore()) {
       LoadValue InVal = AvailableLoads.lookup(MemInst.getPointerOperand());
-      if (InVal.DefInst &&
+      if (InVal.DefInst && (!InVal.IsLoad || !Inst.mayThrow()) &&
           InVal.DefInst ==
               getMatchingValue(InVal, MemInst, CurrentGeneration)) {
         LLVM_DEBUG(dbgs() << "EarlyCSE DSE (writeback): " << Inst << '\n');
@@ -1686,6 +1704,14 @@ bool EarlyCSE::processNode(DomTreeNode *Node) {
 }
 
 bool EarlyCSE::run() {
+  if (DomTreeNode *Root = DT.getRootNode()) {
+    if (const Function *F = Root->getBlock()->getParent()) {
+      IsAsyncEH = usesAsynchronousEH(*F);
+      AsyncEHReachable.clear();
+      if (IsAsyncEH && F->hasPersonalityFn())
+        collectAsyncEHObservableBlocks(*F, AsyncEHReachable);
+    }
+  }
   // Note, deque is being used here because there is significant performance
   // gains over vector when the container becomes very large due to the
   // specific access patterns. For more information see the mailing list

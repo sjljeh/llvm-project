@@ -1560,8 +1560,11 @@ static bool foldLoadsRecursive(Value *V, LoadOps &LOps, const DataLayout &DL,
   } else
     Loc = MemoryLocation::get(End);
   unsigned NumScanned = 0;
+  bool MayThrowLoad = LI1->mayThrow() || LI2->mayThrow();
   for (Instruction &Inst :
        make_range(Start->getIterator(), End->getIterator())) {
+    if (MayThrowLoad && (Inst.mayWriteToMemory() || Inst.mayThrow()))
+      return false;
     if (Inst.mayWriteToMemory() && isModSet(AA.getModRefInfo(&Inst, Loc)))
       return false;
 
@@ -1844,7 +1847,11 @@ static bool foldConsecutiveStores(BasicBlock &BB, const DataLayout &DL,
       continue;
 
     if (I.mayThrow() ||
-        (I.mayReadOrWriteMemory() &&
+        (I.mayWriteToMemory() &&
+         (Parts[0].Store->mayThrow() ||
+          isModOrRefSet(BatchAA.getModRefInfo(
+              &I, MemoryLocation::getBeforeOrAfter(Parts[0].PtrBase))))) ||
+        (I.mayReadFromMemory() &&
          isModOrRefSet(BatchAA.getModRefInfo(
              &I, MemoryLocation::getBeforeOrAfter(Parts[0].PtrBase))))) {
       MadeChange |= mergePartStores(Parts, DL, TTI);

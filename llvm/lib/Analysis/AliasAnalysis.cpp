@@ -1005,13 +1005,19 @@ bool llvm::isNotVisibleOnUnwind(
   }
 
   // Byval goes out of scope on unwind (except if an in-function async-EH
-  // handler may inspect it on hardware fault).
+  // handler may inspect it on hardware fault, or if a Windows SEH Phase-1
+  // filter in a caller inspects an escaped byval argument before this frame
+  // is unwound).
   if (auto *A = dyn_cast<Argument>(Object)) {
     const Function *F = A->getParent();
-    if (F && F->hasPersonalityFn() &&
-        (AsyncEHReachable ? !AsyncEHReachable->empty()
-                          : usesAsynchronousEH(*F)))
-      return false;
+    if (F) {
+      if (F->hasPersonalityFn() &&
+          (AsyncEHReachable ? !AsyncEHReachable->empty()
+                            : usesAsynchronousEH(*F)))
+        return false;
+      if (usesAsynchronousEH(*F))
+        RequiresNoCaptureBeforeUnwind = true;
+    }
     return A->hasByValAttr() || A->hasAttribute(Attribute::DeadOnUnwind);
   }
 

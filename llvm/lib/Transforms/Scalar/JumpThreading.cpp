@@ -1307,6 +1307,8 @@ bool JumpThreadingPass::simplifyPartiallyRedundantLoad(LoadInst *LoadI) {
     BasicBlock *SinglePredBB = PredBB;
     while (!PredAvailable && SinglePredBB && BBIt == SinglePredBB->begin() &&
            NumScanedInst < DefMaxInstsToScan) {
+      if (SinglePredBB->isEHPad())
+        break;
       SinglePredBB = SinglePredBB->getSinglePredecessor();
       if (SinglePredBB) {
         BBIt = SinglePredBB->end();
@@ -1360,11 +1362,20 @@ bool JumpThreadingPass::simplifyPartiallyRedundantLoad(LoadInst *LoadI) {
     return *GuaranteedToTransfer;
   };
 
+  // Do not hoist a potentially throwing load (e.g. under asynchronous EH) into
+  // an unavailable predecessor above earlier non-aliasing stores in LoadBB.
+  if (PredsScanned.size() != AvailablePreds.size() && LoadI->mayThrow())
+    return false;
+
   // If there is exactly one predecessor where the value is unavailable, the
   // already computed 'OneUnavailablePred' block is it.  If it ends in an
   // unconditional branch, we know that it isn't a critical edge.
   if (PredsScanned.size() == AvailablePreds.size()+1 &&
       OneUnavailablePred->getTerminator()->getNumSuccessors() == 1) {
+    // Do not hoist loads across EH funclet exits into a catchpad/cleanuppad.
+    if (isa<CatchReturnInst>(OneUnavailablePred->getTerminator()) ||
+        isa<CleanupReturnInst>(OneUnavailablePred->getTerminator()))
+      return false;
     UnavailablePred = OneUnavailablePred;
     if (!CanSpeculateInto(UnavailablePred))
       return false;
@@ -1377,8 +1388,11 @@ bool JumpThreadingPass::simplifyPartiallyRedundantLoad(LoadInst *LoadI) {
 
     // Add all the unavailable predecessors to the PredsToSplit list.
     for (BasicBlock *P : predecessors(LoadBB)) {
-      // If the predecessor is an indirect goto, we can't split the edge.
-      if (isa<IndirectBrInst>(P->getTerminator()))
+      // If the predecessor is an indirect goto or funclet exit, we can't split
+      // the edge.
+      if (isa<IndirectBrInst>(P->getTerminator()) ||
+          isa<CatchReturnInst>(P->getTerminator()) ||
+          isa<CleanupReturnInst>(P->getTerminator()))
         return false;
 
       if (!AvailablePredSet.count(P)) {

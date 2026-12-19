@@ -28,6 +28,7 @@
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Analysis/VectorUtils.h"
+#include "llvm/IR/AsyncEH.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/PatternMatch.h"
@@ -838,6 +839,25 @@ static bool isTLIScalarize(const TargetLibraryInfo &TLI, const CallInst &CI) {
 }
 
 bool LoopVectorizationLegality::canVectorizeInstrs() {
+  // Under asynchronous exceptions (/EHa or explicit SEH __try), vectorizing a
+  // loop containing potentially faulting instructions can widen loads across a
+  // guard page or collapse/reorder observable stores past an earlier fault.
+  const Function *F = TheLoop->getHeader()->getParent();
+  if (usesAsynchronousEH(*F)) {
+    for (BasicBlock *BB : TheLoop->blocks()) {
+      for (Instruction &I : *BB) {
+        if (I.mayThrow()) {
+          reportVectorizationFailure(
+              "Loop contains potentially faulting instruction under "
+              "asynchronous exceptions",
+              "loop cannot be vectorized under asynchronous exceptions",
+              "AsyncEHFaultingInst", ORE, TheLoop, &I);
+          return false;
+        }
+      }
+    }
+  }
+
   bool DoExtraAnalysis = ORE->allowExtraAnalysis(DEBUG_TYPE);
   bool Result = true;
 
