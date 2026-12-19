@@ -78,20 +78,24 @@ extern "C" void use_seh() {
 // CHECK: invoke void @might_throw() #[[NOINLINE:[0-9]+]]
 // CHECK:       to label %[[cont:[^ ]*]] unwind label %[[lpad:[^ ]*]]
 //
-// CHECK: [[lpad]]
+// CHECK: [[cont]]:
+// CHECK: invoke void @llvm.seh.try.end()
+// CHECK:       to label %[[endcont:[^ ]*]] unwind label %[[lpad]]
+//
+// CHECK: [[lpad]]:
 // CHECK-NEXT: %[[switch:.*]] = catchswitch within none [label %[[cpad:.*]]] unwind to caller
 //
-// CHECK: [[cpad]]
+// CHECK: [[cpad]]:
 // CHECK-NEXT: catchpad within %[[switch]]
 // CHECK: catchret {{.*}} label %[[except:[^ ]*]]
 //
-// CHECK: [[except]]
+// CHECK: [[except]]:
 // CHECK: br label %[[ret:[^ ]*]]
 //
-// CHECK: [[ret]]
+// CHECK: [[ret]]:
 // CHECK: ret void
 //
-// CHECK: [[cont]]
+// CHECK: [[endcont]]:
 // CHECK: br label %[[ret]]
 
 extern "C" void nested_finally() {

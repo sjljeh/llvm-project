@@ -782,8 +782,9 @@ void CodeGenFunction::LexicalScope::rescopeLabels() {
 void CodeGenFunction::EmitLabelStmt(const LabelStmt &S) {
   EmitLabel(S.getDecl());
 
-  // IsEHa - emit eha.scope.begin if it's a side entry of a scope
-  if (getLangOpts().EHAsynch && S.isSideEntry())
+  // Emit seh.scope.begin if it's a side entry of an async EH cleanup scope.
+  if (useAsyncEHScopes() && S.isSideEntry() && HaveInsertPoint() &&
+      getInvokeDest())
     EmitSehCppScopeBegin();
 
   EmitStmt(S.getSubStmt());
@@ -874,6 +875,8 @@ void CodeGenFunction::EmitGotoStmt(const GotoStmt &S) {
   }
 
   ApplyAtomGroup Grp(getDebugInfo());
+  if (EmitSEHFinallyBailout(S))
+    return;
   EmitBranchThroughCleanup(getJumpDestForLabel(S.getLabel()));
 }
 
@@ -1591,6 +1594,7 @@ static bool isSwiftAsyncCallee(const CallExpr *CE) {
 /// non-void.  Fun stuff :).
 void CodeGenFunction::EmitReturnStmt(const ReturnStmt &S) {
   ApplyAtomGroup Grp(getDebugInfo());
+  SEHFinallyReturnScope SEHRet(*this, S);
   if (requiresReturnValueCheck()) {
     llvm::Constant *SLoc = EmitCheckSourceLocation(S.getBeginLoc());
     auto *SLocPtr =
@@ -1602,8 +1606,9 @@ void CodeGenFunction::EmitReturnStmt(const ReturnStmt &S) {
     Builder.CreateStore(SLocPtr, ReturnLocation);
   }
 
-  // Returning from an outlined SEH helper is UB, and we already warn on it.
-  if (IsOutlinedSEHHelper) {
+  // A return from an outlined filter remains unsupported. Returns from a
+  // finally helper are dispatched by the parent after the helper returns.
+  if (IsOutlinedSEHHelper && !SEHRet.isBailout()) {
     Builder.CreateUnreachable();
     Builder.ClearInsertionPoint();
   }
@@ -1642,6 +1647,7 @@ void CodeGenFunction::EmitReturnStmt(const ReturnStmt &S) {
   // Check if the NRVO candidate was not globalized in OpenMP mode.
   if (getLangOpts().ElideConstructors && S.getNRVOCandidate() &&
       S.getNRVOCandidate()->isNRVOVariable() &&
+      !isSEHFinallyNonNRVOLocal(S.getNRVOCandidate()) &&
       (!getLangOpts().OpenMP ||
        !CGM.getOpenMPRuntime()
             .getAddressOfLocalVariable(*this, S.getNRVOCandidate())
@@ -1701,6 +1707,8 @@ void CodeGenFunction::EmitReturnStmt(const ReturnStmt &S) {
     ++NumSimpleReturnExprs;
 
   cleanupScope.ForceCleanup();
+  if (SEHRet.finish())
+    return;
   EmitBranchThroughCleanup(ReturnBlock);
 }
 
@@ -1714,10 +1722,17 @@ void CodeGenFunction::EmitDeclStmt(const DeclStmt &S) {
     EmitDecl(*I, /*EvaluateConditionDecl=*/true);
 }
 
-auto CodeGenFunction::GetDestForLoopControlStmt(const LoopControlStmt &S)
-    -> const BreakContinue * {
-  if (!S.isNamed())
-    return &BreakContinueStack.back();
+auto CodeGenFunction::TryGetDestForLoopControlStmt(
+    const LoopControlStmt &S) const -> const BreakContinue * {
+  if (!S.isNamed()) {
+    if (isa<ContinueStmt>(S)) {
+      for (const BreakContinue &BC : llvm::reverse(BreakContinueStack))
+        if (BC.ContinueBlock.isValid())
+          return &BC;
+      return nullptr;
+    }
+    return BreakContinueStack.empty() ? nullptr : &BreakContinueStack.back();
+  }
 
   const Stmt *LoopOrSwitch = S.getNamedLoopOrSwitch();
   assert(LoopOrSwitch && "break/continue target label not available?");
@@ -1725,10 +1740,21 @@ auto CodeGenFunction::GetDestForLoopControlStmt(const LoopControlStmt &S)
     if (BC.LoopOrSwitch == LoopOrSwitch)
       return &BC;
 
+  return nullptr;
+}
+
+auto CodeGenFunction::GetDestForLoopControlStmt(const LoopControlStmt &S)
+    -> const BreakContinue * {
+  if (const BreakContinue *Dest = TryGetDestForLoopControlStmt(S))
+    return Dest;
+
   llvm_unreachable("break/continue target not found");
 }
 
 void CodeGenFunction::EmitBreakStmt(const BreakStmt &S) {
+  if (EmitSEHFinallyBailout(S))
+    return;
+
   assert(!BreakContinueStack.empty() && "break stmt not in a loop or switch!");
 
   // If this code is reachable then emit a stop point (if generating
@@ -1742,6 +1768,9 @@ void CodeGenFunction::EmitBreakStmt(const BreakStmt &S) {
 }
 
 void CodeGenFunction::EmitContinueStmt(const ContinueStmt &S) {
+  if (EmitSEHFinallyBailout(S))
+    return;
+
   assert(!BreakContinueStack.empty() && "continue stmt not in a loop!");
 
   // If this code is reachable then emit a stop point (if generating

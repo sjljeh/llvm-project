@@ -1806,13 +1806,18 @@ static RValue EmitMSVCRTSetJmp(CodeGenFunction &CGF, MSVCSetJmpKind SJKind,
     Name = SJKind == MSVCSetJmpKind::_setjmp ? "_setjmp" : "_setjmpex";
     Arg1Ty = CGF.Int8PtrTy;
     const llvm::Triple &T = CGF.getTarget().getTriple();
+    SmallVector<llvm::OperandBundleDef, 1> Bundles;
+    if (CGF.CurrentFuncletPad)
+      Bundles.emplace_back("funclet", CGF.CurrentFuncletPad);
     if (T.getArch() == llvm::Triple::aarch64 || T.isARM() || T.isThumb()) {
       Arg1 = CGF.Builder.CreateCall(
-          CGF.CGM.getIntrinsic(Intrinsic::sponentry, CGF.AllocaInt8PtrTy));
-    } else
+          CGF.CGM.getIntrinsic(Intrinsic::sponentry, CGF.AllocaInt8PtrTy), {},
+          Bundles);
+    } else {
       Arg1 = CGF.Builder.CreateCall(
           CGF.CGM.getIntrinsic(Intrinsic::frameaddress, CGF.AllocaInt8PtrTy),
-          llvm::ConstantInt::get(CGF.Int32Ty, 0));
+          {llvm::ConstantInt::get(CGF.Int32Ty, 0)}, Bundles);
+    }
   }
 
   // Mark the call site and declaration with ReturnsTwice.
@@ -3492,12 +3497,20 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
   case Builtin::BI__builtin_va_start:
   case Builtin::BI__va_start:
   case Builtin::BI__builtin_c23_va_start:
-  case Builtin::BI__builtin_va_end:
-    EmitVAStartEnd(BuiltinID == Builtin::BI__va_start
-                       ? EmitScalarExpr(E->getArg(0))
-                       : EmitVAListRef(E->getArg(0)).emitRawPointer(*this),
-                   BuiltinID != Builtin::BI__builtin_va_end);
+  case Builtin::BI__builtin_va_end: {
+    Value *VAList = BuiltinID == Builtin::BI__va_start
+                        ? EmitScalarExpr(E->getArg(0))
+                        : EmitVAListRef(E->getArg(0)).emitRawPointer(*this);
+    if (BuiltinID != Builtin::BI__builtin_va_end && SEHHelper &&
+        SEHHelper->RootVAListSlot.isValid()) {
+      Builder.CreateCall(
+          CGM.getIntrinsic(Intrinsic::vacopy, {VAList->getType()}),
+          {VAList, SEHHelper->RootVAListSlot.emitRawPointer(*this)});
+    } else {
+      EmitVAStartEnd(VAList, BuiltinID != Builtin::BI__builtin_va_end);
+    }
     return RValue::get(nullptr);
+  }
   case Builtin::BI__builtin_va_copy: {
     Value *DstPtr = EmitVAListRef(E->getArg(0)).emitRawPointer(*this);
     Value *SrcPtr = EmitVAListRef(E->getArg(1)).emitRawPointer(*this);
@@ -7312,10 +7325,16 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
   }
 
   case Builtin::BI__builtin_ms_va_start:
-  case Builtin::BI__builtin_ms_va_end:
+  case Builtin::BI__builtin_ms_va_end: {
+    Value *VAList = EmitMSVAListRef(E->getArg(0)).emitRawPointer(*this);
+    if (BuiltinID == Builtin::BI__builtin_ms_va_start && SEHHelper &&
+        SEHHelper->RootVAListSlot.isValid())
+      return RValue::get(Builder.CreateCall(
+          CGM.getIntrinsic(Intrinsic::vacopy, {VAList->getType()}),
+          {VAList, SEHHelper->RootVAListSlot.emitRawPointer(*this)}));
     return RValue::get(
-        EmitVAStartEnd(EmitMSVAListRef(E->getArg(0)).emitRawPointer(*this),
-                       BuiltinID == Builtin::BI__builtin_ms_va_start));
+        EmitVAStartEnd(VAList, BuiltinID == Builtin::BI__builtin_ms_va_start));
+  }
 
   case Builtin::BI__builtin_ms_va_copy: {
     // Lower this manually. We can't reliably determine whether or not any

@@ -143,14 +143,29 @@ int nested_try(void) {
 // CHECK: invoke {{.*}}void @j() #[[NOINLINE]]
 // CHECK:       to label %[[cont:[^ ]*]] unwind label %[[cswitch_inner:[^ ]*]]
 //
+// CHECK: [[cont]]:
+// CHECK: store {{volatile }}i32 0, ptr %[[r]]
+// CHECK: invoke void @llvm.seh.try.end()
+//
 // CHECK: [[cswitch_inner]]
 // CHECK: %[[cs_inner:[^ ]*]] = catchswitch within none [label %[[cpad_inner:[^ ]*]]] unwind label %[[cswitch_outer:[^ ]*]]
+//
+// CHECK: [[cpad_inner]]
+// CHECK: catchpad within %[[cs_inner]] [ptr @"?filt$1@0@nested_try@@"]
+// CHECK-NEXT: catchret {{.*}} to label %[[except_inner:[^ ]*]]
+//
+// CHECK: [[except_inner]]
+// CHECK: store {{volatile }}i32 123, ptr %[[r]]
+// CHECK: br label %[[inner_try_cont:[^ ]*]]
+//
+// CHECK: [[inner_try_cont]]
+// CHECK: {{invoke|call}}{{.*}}void @llvm.seh.try.end()
 //
 // CHECK: [[cswitch_outer]]
 // CHECK: %[[cs_outer:[^ ]*]] = catchswitch within none [label %[[cpad_outer:[^ ]*]]] unwind to caller
 //
 // CHECK: [[cpad_outer]]
-// CHECK: catchpad within %{{[^ ]*}} [ptr @"?filt$0@0@nested_try@@"]
+// CHECK: catchpad within %[[cs_outer]] [ptr @"?filt$0@0@nested_try@@"]
 // CHECK-NEXT: catchret {{.*}} to label %[[except_outer:[^ ]*]]
 //
 // CHECK: [[except_outer]]
@@ -160,21 +175,6 @@ int nested_try(void) {
 // CHECK: [[outer_try_cont]]
 // CHECK: %[[r_load:[^ ]*]] = load i32, ptr %[[r]]
 // CHECK: ret i32 %[[r_load]]
-//
-// CHECK: [[cpad_inner]]
-// CHECK: catchpad within %[[cs_inner]] [ptr @"?filt$1@0@nested_try@@"]
-// CHECK-NEXT: catchret {{.*}} to label %[[except_inner:[^ ]*]]
-//
-// CHECK: [[except_inner]]
-// CHECK: store i32 123, ptr %[[r]]
-// CHECK: br label %[[inner_try_cont:[^ ]*]]
-//
-// CHECK: [[inner_try_cont]]
-// CHECK: br label %[[outer_try_cont]]
-//
-// CHECK: [[cont]]
-// CHECK: store i32 0, ptr %[[r]]
-// CHECK: br label %[[inner_try_cont]]
 //
 // CHECK-LABEL: define internal {{.*}}i32 @"?filt$0@0@nested_try@@"({{.*}})
 // X86: call ptr @llvm.eh.recoverfp({{.*}})
@@ -239,17 +239,21 @@ int except_return(void) {
 // CHECK: %[[tmp:[^ ]*]] = invoke {{.*}}i32 @returns_int()
 // CHECK:       to label %[[cont:[^ ]*]] unwind label %[[catchpad:[^ ]*]]
 //
-// CHECK: [[catchpad]]
+// CHECK: [[cont]]:
+// CHECK: store {{volatile }}i32 %[[tmp]], ptr %[[rv:[^ ,]*]]
+// CHECK: invoke void @llvm.seh.try.end()
+// CHECK:       to label %[[end_cont:[^ ]*]] unwind label %[[catchpad]]
+//
+// CHECK: [[catchpad]]:
 // CHECK: catchpad
 // CHECK: catchret
-// CHECK: store i32 42, ptr %[[rv:[^ ]*]]
+// CHECK: store i32 42, ptr %[[rv]]
 // CHECK: br label %[[retbb:[^ ]*]]
 //
-// CHECK: [[cont]]
-// CHECK: store i32 %[[tmp]], ptr %[[rv]]
+// CHECK: [[end_cont]]:
 // CHECK: br label %[[retbb]]
 //
-// CHECK: [[retbb]]
+// CHECK: [[retbb]]:
 // CHECK: %[[r:[^ ]*]] = load i32, ptr %[[rv]]
 // CHECK: ret i32 %[[r]]
 
@@ -268,12 +272,12 @@ void finally_capture_twice(int x) {
 // CHECK:         [[X:%.*]] = alloca i32, align 4
 // CHECK:         call void (...) @llvm.localescape(ptr [[X]])
 // CHECK-NEXT:    store i32 {{.*}}, ptr [[X]], align 4
-// CHECK-NEXT:    [[LOCAL:%.*]] = call ptr @llvm.localaddress()
+// CHECK:         [[LOCAL:%.*]] = call ptr @llvm.localaddress()
 // CHECK-NEXT:    call {{.*}}void [[FINALLY:@.*]](i8 noundef{{ zeroext | }}0, ptr noundef [[LOCAL]])
 // CHECK:       define internal {{.*}}void [[FINALLY]](
-// CHECK:         [[LOCAL:%.*]] = call ptr @llvm.localrecover(
-// CHECK-NEXT:    [[Y:%.*]] = alloca i32, align 4
+// CHECK:         [[Y:%.*]] = alloca i32, align 4
 // CHECK-NEXT:    [[Z:%.*]] = alloca i32, align 4
+// CHECK-NEXT:    [[LOCAL:%.*]] = call ptr @llvm.localrecover(
 // CHECK-NEXT:    store ptr
 // CHECK-NEXT:    store i8
 // CHECK-NEXT:    [[T0:%.*]] = load i32, ptr [[LOCAL]], align 4
@@ -305,5 +309,33 @@ int exception_code_in_except(void) {
 // CHECK: store i32 %[[ret1]], ptr %[[ret_slot]]
 // CHECK: %[[ret2:[^ ]*]] = load i32, ptr %[[ret_slot]]
 // CHECK: ret i32 %[[ret2]]
+
+void goto_out_of_try_except(int *p, int *q) {
+  int x = 0;
+back:
+  *q = 1;
+  if (x)
+    return;
+  __try {
+    x = *p;
+    if (x)
+      goto back;
+    goto out;
+  } __except (1) {
+  }
+out:
+  *q = 2;
+}
+
+// CHECK-LABEL: define dso_local {{.*}}void @goto_out_of_try_except(
+// CHECK: back:
+// CHECK-NOT: store volatile
+// CHECK: store i32 1, ptr %{{.*}}
+// CHECK: invoke void @llvm.seh.try.begin()
+// CHECK: load volatile i32, ptr %{{.*}}
+// CHECK: invoke void @llvm.seh.try.end()
+// CHECK: out:
+// CHECK-NOT: store volatile
+// CHECK: store i32 2, ptr %{{.*}}
 
 // CHECK: attributes #[[NOINLINE]] = { {{.*noinline.*}} }

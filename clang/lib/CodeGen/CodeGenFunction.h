@@ -291,6 +291,111 @@ public:
     unsigned Index;
   };
 
+  /// Lazily allocated state for any function containing SEH __try scopes
+  /// (either a root host function or an outlined helper with nested __try).
+  struct SEHHostState {
+    struct BailoutInfo {
+      Address DestinationSlot = Address::invalid();
+      llvm::SmallVector<const Stmt *, 4> Statements;
+      llvm::BasicBlock *DispatchBlock = nullptr;
+      bool ChildWritesToStaging = false;
+    };
+
+    llvm::DenseMap<llvm::Function *, BailoutInfo> FinallyBailouts;
+    llvm::DenseMap<const SEHTryStmt *, llvm::Function *> LocalUnwindScopes;
+    llvm::SmallPtrSet<const SEHTryStmt *, 4> ReturnValueCleanupScopes;
+    /// Pending exception code slots created on __try entry and pushed onto
+    /// SEHCodeSlotStack only when entering the corresponding __except block.
+    llvm::SmallVector<std::pair<const SEHTryStmt *, Address>, 2>
+        PendingCodeSlots;
+    /// Memoized static entry-block spill slots for non-alloca values escaped
+    /// via llvm.localescape.
+    llvm::DenseMap<llvm::Value *, llvm::AllocaInst *> SpilledValues;
+    /// Root-only: entry-block i1 flag tracking a live non-trivially
+    /// destructible return object constructed into ReturnValue while an active
+    /// SEH __finally/catch could still intercept control flow.
+    Address ReturnValueActiveSlot = Address::invalid();
+    /// Root-only: entry-block va_list initialized with llvm.va_start so
+    /// outlined SEH helpers can implement va_start via llvm.va_copy.
+    Address RootVAListSlot = Address::invalid();
+  };
+
+  /// Lazily allocated state for an outlined SEH helper (__except filter or
+  /// __finally block).
+  struct SEHHelperState {
+    enum class Kind : uint8_t { Filter, Finally } HelperKind;
+
+    /// Recovered immediate-parent frame pointer (used if nested helpers chain
+    /// through this helper).
+    llvm::Value *ParentFP = nullptr;
+    llvm::AllocaInst *ParentFPSlot = nullptr;
+    /// Direct handles to the implicit parameter allocas in a __finally helper.
+    llvm::AllocaInst *FramePtrParamAlloca = nullptr;
+    Address AbnormalTerminationSlot = Address::invalid();
+    /// Ancestor ownership records for inherited SEH code / abnormal_termination
+    /// slots so deeply nested helpers walk the lexical chain directly.
+    std::pair<CodeGenFunction *, Address> InheritedCodeSlot = {
+        nullptr, Address::invalid()};
+    std::pair<CodeGenFunction *, Address> InheritedAbnTermSlot = {
+        nullptr, Address::invalid()};
+    /// Recovered host va_list slot (if helper calls va_start).
+    Address RootVAListSlot = Address::invalid();
+    /// Pending parent exception code slot (x86-32 Filter only).
+    Address FilterCodeSlotParent = Address::invalid();
+    /// Labels defined locally inside a Filter expression (Filter only).
+    llvm::DenseSet<const LabelDecl *> FilterLocalLabels;
+
+    /// Bailout / return-value forwarding state (valid only when HelperKind ==
+    /// Finally).
+    struct FinallyExitState {
+      Address BailoutParentAlloca = Address::invalid();
+      Address BailoutSlot = Address::invalid();
+      llvm::DenseMap<const Stmt *, unsigned> StmtToCode;
+      llvm::SmallVector<JumpDest, 4> ExitDests;
+      llvm::SmallVector<bool, 4> ExitCopiesReturnValue;
+
+      CodeGenFunction *ReturnValueOwner = nullptr;
+      Address ReturnValueParentAddr = Address::invalid();
+      Address ReturnValueSlot = Address::invalid();
+      Address ReturnValueStaging = Address::invalid();
+      Address ReturnValueStagingActiveSlot = Address::invalid();
+      CodeGenFunction *ReturnValueActiveOwner = nullptr;
+      Address ReturnValueActiveParentAddr = Address::invalid();
+      Address ReturnValueActiveSlot = Address::invalid();
+      QualType ParentReturnType;
+      const CGFunctionInfo *ParentFnInfo = nullptr;
+      llvm::SmallVector<const VarDecl *, 2> NRVOCandidates;
+      llvm::SmallPtrSet<const VarDecl *, 2> NonNRVOLocals;
+      FinallyExitState() {}
+    };
+    std::optional<FinallyExitState> FinallyExit;
+
+    explicit SEHHelperState(Kind K);
+    bool isFinally() const { return HelperKind == Kind::Finally; }
+    bool isFilter() const { return HelperKind == Kind::Filter; }
+  };
+
+  /// RAII helper managing SEH __finally return-statement bailout redirection
+  /// and non-trivially-destructible return-value abort tracking in
+  /// EmitReturnStmt.
+  class SEHFinallyReturnScope {
+    CodeGenFunction &CGF;
+    const ReturnStmt &S;
+    unsigned BailoutCode = 0;
+    bool UseStaging = false;
+    bool TrackStagingActive = false;
+    bool TrackNonTrivialActive = false;
+    Address SavedReturnValue = Address::invalid();
+    QualType SavedReturnType;
+    const CGFunctionInfo *SavedFnInfo = nullptr;
+
+  public:
+    SEHFinallyReturnScope(CodeGenFunction &CGF, const ReturnStmt &S);
+    ~SEHFinallyReturnScope();
+    bool isBailout() const { return BailoutCode != 0; }
+    bool finish();
+  };
+
   CodeGenModule &CGM; // Per-module state.
   const TargetInfo &Target;
 
@@ -711,6 +816,10 @@ public:
   llvm::DenseMap<const VarDecl *, llvm::Value *> NRVOFlags;
 
   EHScopeStack EHStack;
+  /// A function-level noexcept specification enforced by MSVC C++ EH metadata.
+  /// The personality is installed lazily when a potentially throwing call
+  /// appears.
+  bool MSVCXXNoexcept = false;
   llvm::SmallVector<char, 256> LifetimeExtendedCleanupStack;
 
   // A stack of cleanups which were added to EHStack but have to be deactivated
@@ -758,6 +867,8 @@ public:
   };
 
   llvm::SmallVector<const JumpDest *, 2> SEHTryEpilogueStack;
+  std::unique_ptr<SEHHostState> SEHHost;
+  std::unique_ptr<SEHHelperState> SEHHelper;
 
   llvm::Instruction *CurrentFuncletPad = nullptr;
 
@@ -830,6 +941,8 @@ public:
   llvm::BasicBlock *EmitLandingPad();
 
   llvm::BasicBlock *getInvokeDestImpl();
+
+  void activateMSVCXXNoexcept();
 
   /// Parent loop-based directive for scan directive.
   const OMPExecutableDirective *OMPParentLoopDirectiveForScan = nullptr;
@@ -2315,12 +2428,41 @@ public:
   }
 
   llvm::BasicBlock *getInvokeDest() {
+    if (MSVCXXNoexcept)
+      activateMSVCXXNoexcept();
     if (!EHStack.requiresLandingPad())
       return nullptr;
     return getInvokeDestImpl();
   }
 
   bool currentFunctionUsesSEHTry() const { return !!CurSEHParent; }
+
+  /// Return true if EH cleanups in this function must be bounded by
+  /// llvm.seh.scope.{begin,end} intrinsics for asynchronous (SEH) exceptions.
+  bool useAsyncEHScopes() const {
+    return getTarget().getCXXABI().isMicrosoft() &&
+           (getLangOpts().EHAsynch || currentFunctionUsesSEHTry());
+  }
+
+  SEHHostState &getOrCreateSEHHostState() {
+    if (!SEHHost)
+      SEHHost = std::make_unique<SEHHostState>();
+    return *SEHHost;
+  }
+  bool isOutlinedSEHFinally() const {
+    return SEHHelper && SEHHelper->isFinally();
+  }
+  bool isOutlinedSEHFilter() const {
+    return SEHHelper && SEHHelper->isFilter();
+  }
+  bool isSEHFinallyNonNRVOLocal(const VarDecl *VD) const {
+    return VD && isOutlinedSEHFinally() &&
+           SEHHelper->FinallyExit->NonNRVOLocals.contains(VD);
+  }
+  void recordSEHFinallyNonNRVOLocal(const VarDecl *VD) {
+    if (isOutlinedSEHFinally())
+      SEHHelper->FinallyExit->NonNRVOLocals.insert(VD);
+  }
 
   const TargetInfo &getTarget() const { return Target; }
   llvm::LLVMContext &getLLVMContext() { return CGM.getLLVMContext(); }
@@ -2330,6 +2472,10 @@ public:
     return LocalDeclMap.find(D);
   }
   DeclMapTy::iterator localDeclMapEnd() { return LocalDeclMap.end(); }
+  bool hasVLASize(const Expr *E) const { return VLASizeMap.contains(E); }
+  int getOrCreateEscapedLocalIndex(llvm::AllocaInst *Alloca) {
+    return EscapedLocals.insert({Alloca, EscapedLocals.size()}).first->second;
+  }
   std::pair<DeclMapTy::iterator, bool> insertLocalDecl(const Decl *D,
                                                        Address Addr) {
     return LocalDeclMap.insert({D, Addr});
@@ -3802,6 +3948,13 @@ public:
   void EmitAsmStmt(const AsmStmt &S);
 
   const BreakContinue *GetDestForLoopControlStmt(const LoopControlStmt &S);
+  const BreakContinue *
+  TryGetDestForLoopControlStmt(const LoopControlStmt &S) const;
+  bool hasActiveSEHInterceptingCleanup() const;
+  Address getOrCreateSEHFinallyReturnValueStaging();
+  Address getOrCreateSEHFinallyReturnValueStagingActiveSlot();
+  JumpDest getSEHFinallyBailoutDest(unsigned Code, bool CopiesReturnValue);
+  bool EmitSEHFinallyBailout(const Stmt &S, bool CopiesReturnValue = false);
 
   void EmitObjCForCollectionStmt(const ObjCForCollectionStmt &S);
   void EmitObjCAtTryStmt(const ObjCAtTryStmt &S);
@@ -3843,9 +3996,9 @@ public:
 
   llvm::Function *GenerateSEHFinallyFunction(CodeGenFunction &ParentCGF,
                                              const SEHFinallyStmt &Finally);
+  llvm::Function *GenerateSEHLocalUnwindFunction();
+  void EmitSEHLocalUnwind();
 
-  void EmitSEHExceptionCodeSave(CodeGenFunction &ParentCGF,
-                                llvm::Value *ParentFP, llvm::Value *EntryEBP);
   llvm::Value *EmitSEHExceptionCode();
   llvm::Value *EmitSEHExceptionInfo();
   llvm::Value *EmitSEHAbnormalTermination();
@@ -3853,19 +4006,34 @@ public:
   /// Emit simple code for OpenMP directives in Simd-only mode.
   void EmitSimpleOMPExecutableDirective(const OMPExecutableDirective &D);
 
-  /// Scan the outlined statement for captures from the parent function. For
-  /// each capture, mark the capture as escaped and emit a call to
-  /// llvm.localrecover. Insert the localrecover result into the LocalDeclMap.
+  /// Scan the outlined statement for captures from enclosing lexical frames,
+  /// escape them via llvm.localescape, and emit llvm.localrecover at
+  /// PostAllocaInsertPt.
   void EmitCapturedLocals(CodeGenFunction &ParentCGF, const Stmt *OutlinedStmt,
                           bool IsFilter);
 
-  /// Recovers the address of a local in a parent function. ParentVar is the
-  /// address of the variable used in the immediate parent function. It can
-  /// either be an alloca or a call to llvm.localrecover if there are nested
-  /// outlined functions. ParentFP is the frame pointer of the outermost parent
-  /// frame.
-  Address recoverAddrOfEscapedLocal(CodeGenFunction &ParentCGF,
-                                    Address ParentVar, llvm::Value *ParentFP);
+  /// Returns the outermost non-outlined host CodeGenFunction for SEH helpers.
+  CodeGenFunction &getSEHRootCGF() {
+    CodeGenFunction *Root = this;
+    while (Root->IsOutlinedSEHHelper && Root->ParentCGF)
+      Root = Root->ParentCGF;
+    return *Root;
+  }
+
+  /// Lazily creates an entry-block i1 flag on the root host tracking a live
+  /// non-trivially destructible ReturnValue while an SEH finally may intercept.
+  Address getOrCreateSEHReturnValueActiveSlot();
+
+  /// Lazily creates an entry-block va_list initialized with llvm.va_start on
+  /// the root variadic host for va_start inside outlined SEH helpers.
+  Address getOrCreateSEHVAListSlot();
+
+  /// Lazily returns the static entry-block alloca holding this helper's
+  /// immediate-parent recovered frame pointer.
+  llvm::AllocaInst *getOrCreateSEHParentFPSlot();
+
+  /// Emit the raw incoming parent frame pointer for an outlined SEH filter.
+  llvm::Value *emitSEHFilterEntryFP(CGBuilderTy &EntryBuilder);
 
   void EmitCXXForRangeStmt(const CXXForRangeStmt &S,
                            ArrayRef<const Attr *> Attrs = {});
