@@ -40,6 +40,7 @@ public:
   const uint32_t *getCallPreservedMask(const MachineFunction &MF,
                                        CallingConv::ID) const override;
   static const uint32_t *getMips16RetHelperMask();
+  const uint32_t *getNoPreservedMask() const override;
 
   BitVector getReservedRegs(const MachineFunction &MF) const override;
 
@@ -53,6 +54,7 @@ public:
 
   /// Debug information queries.
   Register getFrameRegister(const MachineFunction &MF) const override;
+  bool isIgnoredCVReg(MCRegister LLVMReg) const override;
 
   /// Return GPR register class.
   virtual const TargetRegisterClass *intRegClass(unsigned Size) const = 0;

@@ -41,6 +41,7 @@
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instructions.h"
@@ -175,6 +176,37 @@ void MipsAsmPrinter::emitDirectiveRelocJalr(const MachineInstr &MI,
   }
 }
 
+/// Return from a Windows EH funclet. The NT unwinder treats every PC before
+/// `jr $ra` as body code, so the funclet's frame is released in its delay
+/// slot (MipsSEFrameLowering::emitEpilogue leaves it to this point).
+void MipsAsmPrinter::emitFuncletReturn() {
+  uint64_t StackSize = MF->getFrameInfo().getStackSize();
+  MCInst Release;
+  if (!Subtarget->getTargetTriple().isOSWindows() || StackSize == 0) {
+    Release =
+        MCInstBuilder(Mips::SLL).addReg(Mips::R0).addReg(Mips::R0).addImm(0);
+  } else if (isInt<16>(StackSize)) {
+    Release = MCInstBuilder(Mips::ADDiu)
+                  .addReg(Mips::R29)
+                  .addReg(Mips::R29)
+                  .addImm(StackSize);
+  } else {
+    EmitToStreamer(
+        *OutStreamer,
+        MCInstBuilder(Mips::LUi).addReg(Mips::R1).addImm(StackSize >> 16));
+    EmitToStreamer(
+        *OutStreamer,
+        MCInstBuilder(Mips::ORi).addReg(Mips::R1).addReg(Mips::R1).addImm(
+            StackSize & 0xffff));
+    Release = MCInstBuilder(Mips::ADDu)
+                  .addReg(Mips::R29)
+                  .addReg(Mips::R29)
+                  .addReg(Mips::R1);
+  }
+  EmitToStreamer(*OutStreamer, MCInstBuilder(Mips::JR).addReg(Mips::RA));
+  EmitToStreamer(*OutStreamer, Release);
+}
+
 void MipsAsmPrinter::emitInstruction(const MachineInstr *MI) {
   // FIXME: Enable feature predicate checks once all the test pass.
   // Mips_MC::verifyInstructionPredicates(MI->getOpcode(),
@@ -256,6 +288,48 @@ void MipsAsmPrinter::emitInstruction(const MachineInstr *MI) {
     // Skip the BUNDLE pseudo instruction and lower the contents
     if (I->isBundle())
       continue;
+
+    if (I->getOpcode() == Mips::SEH_PrologEnd) {
+      OutStreamer->emitWinCFIEndProlog();
+      continue;
+    }
+
+    if (I->getOpcode() == Mips::SEH_RecoverFrameOffset) {
+      const MCSymbolRefExpr *Offset =
+          MCSymbolRefExpr::create(I->getOperand(1).getMCSymbol(), OutContext);
+      Register Dst = I->getOperand(0).getReg();
+      EmitToStreamer(*OutStreamer, MCInstBuilder(Mips::LUi).addReg(Dst).addExpr(
+                                       MCSpecifierExpr::create(
+                                           Offset, Mips::S_HI, OutContext)));
+      EmitToStreamer(*OutStreamer, MCInstBuilder(Mips::ADDiu)
+                                       .addReg(Dst)
+                                       .addReg(Dst)
+                                       .addExpr(MCSpecifierExpr::create(
+                                           Offset, Mips::S_LO, OutContext)));
+      continue;
+    }
+
+    if (I->getOpcode() == Mips::CATCHRET) {
+      const MCSymbolRefExpr *Target = MCSymbolRefExpr::create(
+          I->getOperand(0).getMBB()->getSymbol(), OutContext);
+      const MCExpr *Hi =
+          MCSpecifierExpr::create(Target, Mips::S_HI, OutContext);
+      const MCExpr *Lo =
+          MCSpecifierExpr::create(Target, Mips::S_LO, OutContext);
+      EmitToStreamer(*OutStreamer,
+                     MCInstBuilder(Mips::LUi).addReg(Mips::R2).addExpr(Hi));
+      EmitToStreamer(*OutStreamer, MCInstBuilder(Mips::ADDiu)
+                                         .addReg(Mips::R2)
+                                         .addReg(Mips::R2)
+                                         .addExpr(Lo));
+      emitFuncletReturn();
+      continue;
+    }
+
+    if (I->getOpcode() == Mips::CLEANUPRET) {
+      emitFuncletReturn();
+      continue;
+    }
 
     if (I->getOpcode() == Mips::PseudoReturn ||
         I->getOpcode() == Mips::PseudoReturn64 ||
@@ -461,7 +535,9 @@ void MipsAsmPrinter::emitFunctionBodyEnd() {
 void MipsAsmPrinter::emitBasicBlockEnd(const MachineBasicBlock &MBB) {
   AsmPrinter::emitBasicBlockEnd(MBB);
   MipsTargetStreamer &TS = getTargetStreamer();
-  if (MBB.empty())
+  if (llvm::all_of(MBB, [](const MachineInstr &MI) {
+        return MI.isMetaInstruction();
+      }))
     TS.emitDirectiveInsn();
 }
 
@@ -638,6 +714,8 @@ void MipsAsmPrinter::printOperand(const MachineInstr *MI, int opNum,
   case MipsII::MO_GOTTPREL: O << "%gottprel("; break;
   case MipsII::MO_TPREL_HI: O << "%tprel_hi("; break;
   case MipsII::MO_TPREL_LO: O << "%tprel_lo("; break;
+  case MipsII::MO_SECREL_HI: O << "%secrel_hi("; break;
+  case MipsII::MO_SECREL_LO: O << "%secrel_lo("; break;
   case MipsII::MO_GPOFF_HI: O << "%hi(%neg(%gp_rel("; break;
   case MipsII::MO_GPOFF_LO: O << "%lo(%neg(%gp_rel("; break;
   case MipsII::MO_GOT_DISP: O << "%got_disp("; break;

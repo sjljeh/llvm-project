@@ -135,6 +135,15 @@ using TargetRegisterClass = MCRegisterClass;
     EmitInstrWithCustomInserter(MachineInstr &MI,
                                 MachineBasicBlock *MBB) const override;
 
+    /// Windows MIPS (o32) touches every page of a large frame or alloca
+    /// before moving $sp past it, for functions with
+    /// "probe-stack"="inline-asm" (clang's default on Windows).
+    bool hasInlineStackProbe(const MachineFunction &MF) const override;
+    /// The probe interval: "stack-probe-size" (default 4096), at least the
+    /// stack alignment and at most 16384, so that every probe offset fits
+    /// an addiu or sw immediate.
+    unsigned getStackProbeSize(const MachineFunction &MF) const;
+
     void AdjustInstrPostInstrSelection(MachineInstr &MI,
                                        SDNode *Node) const override;
 
@@ -150,6 +159,10 @@ using TargetRegisterClass = MCRegisterClass;
     Register
     getExceptionPointerRegister(ExceptionHandling EH,
                                 const Constant *PersonalityFn) const override {
+      // NT RtlUnwind enters an SEH __except block with the exception code in
+      // $v0.
+      if (EH == ExceptionHandling::WinEH)
+        return ABI.IsN64() ? Mips::R2_64 : Mips::R2;
       return ABI.getArgRegPtr(0);
     }
 
@@ -160,6 +173,12 @@ using TargetRegisterClass = MCRegisterClass;
                                  const Constant *PersonalityFn) const override {
       return ABI.getArgRegPtr(1);
     }
+
+    bool needsFixedCatchObjects() const override { return true; }
+
+    std::pair<const char *, SDValue>
+    getWinSEHLocalUnwindCallInfo(SelectionDAG &DAG,
+                                 const SDLoc &DL) const override;
 
     bool isJumpTableRelative() const override {
       return getTargetMachine().isPositionIndependent();
@@ -378,6 +397,7 @@ using TargetRegisterClass = MCRegisterClass;
     SDValue lowerFNEG(SDValue Op, SelectionDAG &DAG) const;
     SDValue lowerFCANONICALIZE(SDValue Op, SelectionDAG &DAG) const;
     SDValue lowerFRAMEADDR(SDValue Op, SelectionDAG &DAG) const;
+    SDValue lowerSPONENTRY(SDValue Op, SelectionDAG &DAG) const;
     SDValue lowerRETURNADDR(SDValue Op, SelectionDAG &DAG) const;
     SDValue lowerEH_RETURN(SDValue Op, SelectionDAG &DAG) const;
     SDValue lowerATOMIC_FENCE(SDValue Op, SelectionDAG& DAG) const;
@@ -385,6 +405,7 @@ using TargetRegisterClass = MCRegisterClass;
     SDValue lowerShiftRightParts(SDValue Op, SelectionDAG& DAG,
                                  bool IsSRA) const;
     SDValue lowerEH_DWARF_CFA(SDValue Op, SelectionDAG &DAG) const;
+    SDValue lowerDYNAMIC_STACKALLOC(SDValue Op, SelectionDAG &DAG) const;
     SDValue lowerFP_TO_SINT(SDValue Op, SelectionDAG &DAG) const;
     SDValue lowerSTRICT_FP_TO_SINT(SDValue Op, SelectionDAG &DAG) const;
     SDValue lowerGET_ROUNDING(SDValue Op, SelectionDAG &DAG) const;
@@ -535,6 +556,8 @@ using TargetRegisterClass = MCRegisterClass;
                                                  unsigned Size) const;
     MachineBasicBlock *emitPseudoSELECT(MachineInstr &MI, MachineBasicBlock *BB,
                                         bool isFPCmp, unsigned Opc) const;
+    MachineBasicBlock *emitProbedAlloca(MachineInstr &MI,
+                                        MachineBasicBlock *BB) const;
     MachineBasicBlock *emitPseudoD_SELECT(MachineInstr &MI,
                                           MachineBasicBlock *BB) const;
     MachineBasicBlock *emitLDR_W(MachineInstr &MI, MachineBasicBlock *BB) const;

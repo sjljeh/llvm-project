@@ -265,6 +265,7 @@ void MipsBranchExpansionImpl::splitMBB(MachineBasicBlock *MBB) {
   // Create a new MBB. Move instructions in MBB to the newly created MBB.
   MachineBasicBlock *NewMBB =
       MFp->CreateMachineBasicBlock(MBB->getBasicBlock());
+  NewMBB->setAsyncEHState(MBB->getAsyncEHState());
 
   // Insert NewMBB and fix control flow.
   MachineBasicBlock *Tgt = getTargetMBB(*FirstBr);
@@ -410,12 +411,14 @@ void MipsBranchExpansionImpl::expandToLongBranch(MBBInfo &I) {
   const BasicBlock *BB = MBB->getBasicBlock();
   MachineFunction::iterator FallThroughMBB = ++MachineFunction::iterator(MBB);
   MachineBasicBlock *LongBrMBB = MFp->CreateMachineBasicBlock(BB);
+  LongBrMBB->setAsyncEHState(MBB->getAsyncEHState());
 
   MFp->insert(FallThroughMBB, LongBrMBB);
   MBB->replaceSuccessor(TgtMBB, LongBrMBB);
 
   if (IsPIC) {
     MachineBasicBlock *BalTgtMBB = MFp->CreateMachineBasicBlock(BB);
+    BalTgtMBB->setAsyncEHState(MBB->getAsyncEHState());
     MFp->insert(FallThroughMBB, BalTgtMBB);
     LongBrMBB->addSuccessor(BalTgtMBB);
     BalTgtMBB->addSuccessor(TgtMBB);

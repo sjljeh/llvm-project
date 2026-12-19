@@ -521,6 +521,22 @@ bool MipsSEInstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
   case Mips::MIPSeh_return64:
     expandEhReturn(MBB, MI);
     break;
+  case Mips::LOAD_DYNAREA_OFF: {
+    const MachineFunction &MF = *MBB.getParent();
+    const MachineFrameInfo &MFI = MF.getFrameInfo();
+    const TargetFrameLowering *TFI = Subtarget.getFrameLowering();
+    int64_t CallFrame = (MFI.adjustsStack() && TFI->hasReservedCallFrame(MF))
+                            ? MFI.getMaxCallFrameSize()
+                            : 0;
+    assert(isAligned(TFI->getStackAlign(), CallFrame) &&
+           "Reserved call frame must be stack-aligned");
+    assert(isInt<16>(CallFrame) && "Reserved call frame exceeds 16-bit offset");
+    BuildMI(MBB, MI, MI.getDebugLoc(), get(Mips::ADDiu),
+            MI.getOperand(0).getReg())
+        .addReg(Mips::R0)
+        .addImm(CallFrame);
+    break;
+  }
   }
 
   MBB.erase(MI);

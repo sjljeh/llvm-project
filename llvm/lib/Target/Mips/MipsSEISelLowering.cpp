@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "MipsSEISelLowering.h"
+#include "Mips.h"
 #include "MipsMachineFunction.h"
 #include "MipsRegisterInfo.h"
 #include "MipsSubtarget.h"
@@ -31,9 +32,12 @@
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/CodeGen/ValueTypes.h"
 #include "llvm/CodeGenTypes/MachineValueType.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugLoc.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/IntrinsicsMips.h"
+#include "llvm/MC/MCContext.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -97,6 +101,10 @@ MipsSETargetLowering::MipsSETargetLowering(const MipsTargetMachine &TM,
 
   if (Subtarget.isGP64bit())
     addRegisterClass(MVT::i64, &Mips::GPR64RegClass);
+
+  if (Subtarget.hasMips4_32() && !Subtarget.hasMips32r6() &&
+      !Subtarget.inMicroMipsMode() && !Subtarget.hasNanoMips())
+    setOperationAction(ISD::PREFETCH, MVT::Other, Legal);
 
   if (Subtarget.hasDSP() || Subtarget.hasMSA()) {
     // Expand all truncating stores and extending loads.
@@ -269,6 +277,9 @@ MipsSETargetLowering::MipsSETargetLowering(const MipsTargetMachine &TM,
 
   setOperationAction(ISD::INTRINSIC_WO_CHAIN, MVT::i64, Custom);
   setOperationAction(ISD::INTRINSIC_W_CHAIN,  MVT::i64, Custom);
+  // llvm.localaddress and llvm.eh.recoverfp for Windows SEH.
+  if (Subtarget.getTargetTriple().isOSWindows())
+    setOperationAction(ISD::INTRINSIC_WO_CHAIN, MVT::i32, Custom);
 
   setOperationAction(ISD::SDIVREM, MVT::i32, Custom);
   setOperationAction(ISD::UDIVREM, MVT::i32, Custom);
@@ -1784,6 +1795,26 @@ SDValue MipsSETargetLowering::lowerINTRINSIC_WO_CHAIN(SDValue Op,
   switch (Intrinsic) {
   default:
     return SDValue();
+  case Intrinsic::localaddress: {
+    // Outlined SEH code addresses the parent's escaped locals from its
+    // incoming $sp (or incoming $sp rounded down to MaxAlign in a realigned
+    // frame). Frame index elimination resolves that from $sp, $fp, or $s7.
+    MachineFunction &MF = DAG.getMachineFunction();
+    int FI = MF.getInfo<MipsFunctionInfo>()->getWinEHLocalAddressFI(MF);
+    return DAG.getFrameIndex(FI, Op.getValueType());
+  }
+  case Intrinsic::eh_recoverfp: {
+    // The NT dispatcher passes a filter the parent's establisher frame. It is
+    // the parent's incoming $sp, less the first step of a two-step frame
+    // allocation, which the parent publishes as $parent_frame_offset, masked
+    // with $parent_frame_align_mask (-MaxAlign if realigned, -1 otherwise).
+    SDValue IncomingFP = Op.getOperand(2);
+    auto *GSD = dyn_cast<GlobalAddressSDNode>(Op.getOperand(1));
+    auto *Fn = dyn_cast_or_null<Function>(GSD ? GSD->getGlobal() : nullptr);
+    if (!Fn || !Fn->hasPersonalityFn())
+      return IncomingFP;
+    return lowerWinEHRecoverFP(DAG, DL, Fn, IncomingFP);
+  }
   case Intrinsic::mips_shilo:
     return lowerDSPIntr(Op, DAG, MipsISD::SHILO);
   case Intrinsic::mips_dpau_h_qbl:

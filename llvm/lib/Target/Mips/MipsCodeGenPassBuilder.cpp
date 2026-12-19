@@ -48,6 +48,7 @@ protected:
 
   void addPreRegAlloc(PassManagerWrapper &PMW) override;
   void addPreEmitPass(PassManagerWrapper &PMW) override;
+  void addPreEmitPass2(PassManagerWrapper &PMW) override;
   void addAsmPrinterBegin(PassManagerWrapper &PMW) override;
   void addAsmPrinter(PassManagerWrapper &PMW) override;
   void addAsmPrinterEnd(PassManagerWrapper &PMW) override;
@@ -117,8 +118,13 @@ void MipsCodeGenPassBuilder::addPreEmitPass(PassManagerWrapper &PMW) {
   // instructions when the "mfix4300" flag is passed.
   if (getTM().getCLOpts().mfix4300)
     addMachineFunctionPass(MipsMulMulBugFixPass(), PMW);
+}
 
-  // The delay slot filler pass can potientially create forbidden slot hazards
+void MipsCodeGenPassBuilder::addPreEmitPass2(PassManagerWrapper &PMW) {
+  // Run after FuncletLayout so any branches materialized during WinEH funclet
+  // layout get delay slots filled and accurate branch distances, and async-EH
+  // EH_LABEL boundaries are visible to delay slot filling.
+  // The delay slot filler pass can potentially create forbidden slot hazards
   // for MIPSR6 and therefore it should go before MipsBranchExpansion pass.
   addMachineFunctionPass(MipsDelaySlotFillerPass(), PMW);
 

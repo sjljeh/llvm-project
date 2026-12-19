@@ -685,9 +685,12 @@ static int getEquivalentCallShort(int Opcode) {
 }
 
 static bool terminateSearch(const MachineInstr &Candidate) {
+  // LOCAL_ESCAPE emits no instruction, only the frame-escape symbols, which
+  // a delay slot would not define.
   return (Candidate.isTerminator() || Candidate.isCall() ||
           Candidate.isPosition() || Candidate.isInlineAsm() ||
-          Candidate.hasUnmodeledSideEffects());
+          Candidate.hasUnmodeledSideEffects() ||
+          Candidate.getOpcode() == TargetOpcode::LOCAL_ESCAPE);
 }
 
 /// Return the first instruction of MBB that emits code, or null if there is
@@ -745,6 +748,14 @@ static bool delayHasHazard(const MipsSubtarget &STI,
 
   HasHazard |= IM.hasHazard(Candidate);
   HasHazard |= RegDU.update(Candidate, 0, Candidate.getNumOperands());
+
+  // Under asynchronous EH (/EHa), never move a potentially faulting, ordered,
+  // trapping, or FP-exception-raising instruction into a delay slot where it
+  // could cross an EH_LABEL boundary or reorder faults across a call/branch.
+  if (Candidate.getParent()->getParent()->usesAsynchronousEH() &&
+      (Candidate.hasOrderedMemoryRef() || Candidate.mayRaiseFPException() ||
+       Candidate.getDesc().isTrap()))
+    HasHazard = true;
 
   if (!HasHazard) {
     const MipsInstrInfo *TII = STI.getInstrInfo();
@@ -814,6 +825,16 @@ static bool searchRange(MachineBasicBlock &MBB, IterTy Begin, IterTy End,
     }
 
     const MipsSubtarget &STI = MBB.getParent()->getSubtarget<MipsSubtarget>();
+    // On Windows MIPS, do not pull prologue/epilogue (FrameSetup/FrameDestroy)
+    // instructions into unrelated branch delay slots, which can break Windows
+    // NT reverse-execution unwind. Return $sp-release is handled explicitly
+    // before searchRange.
+    if (STI.getTargetTriple().isOSWindows() &&
+        (CurrI->getFlag(MachineInstr::FrameSetup) ||
+         CurrI->getFlag(MachineInstr::FrameDestroy))) {
+      RegDU.update(*CurrI, 0, CurrI->getNumOperands());
+      continue;
+    }
     if (delayHasHazard(STI, *CurrI, BranchInfo, RegDU, IM))
       continue;
 
@@ -889,8 +910,11 @@ static bool searchForward(MachineBasicBlock &MBB, Iter Slot,
                           const BranchInformation &BranchInfo) {
   const MipsOptions &CLOpts =
       MBB.getParent()->getSubtarget<MipsSubtarget>().getCLOpts();
-  // Can handle only calls.
-  if (CLOpts.disable_mips_df_forward_search || !Slot->isCall())
+  // Can handle only calls. Do not hoist post-call instructions into a call's
+  // delay slot when the call may unwind (the delay slot executes before the
+  // call, which would mutate state visible to an exception/unwind handler).
+  if (CLOpts.disable_mips_df_forward_search || !Slot->isCall() ||
+      MBB.getParent()->usesAsynchronousEH() || MBB.hasEHPadSuccessor())
     return false;
 
   RegDefsUses RegDU(*MBB.getParent()->getSubtarget().getRegisterInfo());
@@ -1006,7 +1030,7 @@ searchSuccBBs(MachineBasicBlock &MBB, Iter Slot,
 
   MachineBasicBlock *SuccBB = selectSuccBB(MBB, GetMBPI);
 
-  if (!SuccBB)
+  if (!SuccBB || !MBB.isAsyncEHCompatibleWith(*SuccBB))
     return false;
 
   RegDefsUses RegDU(*MBB.getParent()->getSubtarget().getRegisterInfo());
@@ -1018,7 +1042,8 @@ searchSuccBBs(MachineBasicBlock &MBB, Iter Slot,
 
   // Iterate over SuccBB's predecessor list.
   for (MachineBasicBlock *Pred : SuccBB->predecessors())
-    if (!examinePred(*Pred, *SuccBB, RegDU, HasMultipleSuccs, BrMap))
+    if (!Pred->isAsyncEHCompatibleWith(*SuccBB) ||
+        !examinePred(*Pred, *SuccBB, RegDU, HasMultipleSuccs, BrMap))
       return false;
 
   // Do not allow moving instructions which have unallocatable register operands
@@ -1074,11 +1099,65 @@ runOnMachineBasicBlock(MachineBasicBlock &MBB,
       SkipForFixR5900 = true;
     }
 
-    // Delay slot filling is disabled at -O0, in microMIPS32R6, or for R5900
-    // short loop branches.
+    // The NT unwinder recognizes an epilogue only at `jr $ra` and only an $sp
+    // release in its delay slot. Any earlier PC is unwound as body code by
+    // reverse-executing the prologue, which is wrong once $sp has moved or a
+    // frame pointer has been reloaded. Keep the final $sp adjustment in the
+    // return's delay slot at every optimization level.
+    if (STI.getTargetTriple().isOSWindows() && I->isReturn() &&
+        I != MBB.begin()) {
+      Iter Prev = I;
+      while (Prev != MBB.begin()) {
+        --Prev;
+        if (!Prev->isMetaInstruction())
+          break;
+      }
+      if (!Prev->isMetaInstruction()) {
+        unsigned SP = STI.getABI().GetStackPtr();
+        bool IsSPRelease =
+            !Prev->isBundled() && Prev->getNumOperands() >= 3 &&
+            Prev->getOperand(0).isReg() && Prev->getOperand(0).getReg() == SP &&
+            Prev->getOperand(1).isReg() && Prev->getOperand(1).getReg() == SP &&
+            ((Prev->getOpcode() == STI.getABI().GetPtrAddiuOp() &&
+              Prev->getOperand(2).isImm() && Prev->getOperand(2).getImm() > 0) ||
+             Prev->getOpcode() == STI.getABI().GetPtrAdduOp());
+        if (IsSPRelease) {
+          MBB.splice(std::next(I), &MBB, Prev);
+          MIBundleBuilder(MBB, I, std::next(I, 2));
+          ++FilledSlots;
+          Changed = true;
+          continue;
+        }
+      }
+    }
+
+    // Branch-likely instructions nullify their delay slot when not taken, so
+    // never move an instruction from before or after the branch into the slot.
+    bool IsBranchLikely = false;
+    switch (I->getOpcode()) {
+    case Mips::BEQL:
+    case Mips::BEQL64:
+    case Mips::BNEL:
+    case Mips::BGEZL:
+    case Mips::BGTZL:
+    case Mips::BLEZL:
+    case Mips::BLTZL:
+    case Mips::BGEZALL:
+    case Mips::BLTZALL:
+    case Mips::BC1FL:
+    case Mips::BC1TL:
+      IsBranchLikely = true;
+      break;
+    default:
+      break;
+    }
+
+    // Delay slot filling is disabled at -O0, in microMIPS32R6, for branch-likely
+    // instructions, or for R5900 short loop branches.
     if (!CLOpts.disable_mips_delay_filler &&
         (TM.getOptLevel() != CodeGenOptLevel::None) &&
-        !(InMicroMipsMode && STI.hasMips32r6()) && !SkipForFixR5900) {
+        !(InMicroMipsMode && STI.hasMips32r6()) && !SkipForFixR5900 &&
+        !IsBranchLikely) {
 
       bool Filled = false;
       const auto BranchInfo =

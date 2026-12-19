@@ -223,6 +223,7 @@ public:
   void addIRPasses() override;
   bool addInstSelector() override;
   void addPreEmitPass() override;
+  void addPreEmitPass2() override;
   void addPreRegAlloc() override;
   bool addIRTranslator() override;
   void addPreLegalizeMachineIR() override;
@@ -289,8 +290,15 @@ void MipsPassConfig::addPreEmitPass() {
   // instructions when the "mfix4300" flag is passed.
   if (getMipsTargetMachine().getCLOpts().mfix4300)
     addPass(createMipsMulMulBugFixLegacyPass());
+}
 
-  // The delay slot filler pass can potientially create forbidden slot hazards
+void MipsPassConfig::addPreEmitPass2() {
+  // Run delay slot filling, branch expansion, and constant islands after
+  // FuncletLayout so any branches materialized when laying out WinEH funclets
+  // have their delay slots filled and distances computed, and so async-EH
+  // EH_LABEL boundaries are visible to the delay slot filler.
+  //
+  // The delay slot filler pass can potentially create forbidden slot hazards
   // for MIPSR6 and therefore it should go before MipsBranchExpansion pass.
   addPass(createMipsDelaySlotFillerLegacyPass());
 

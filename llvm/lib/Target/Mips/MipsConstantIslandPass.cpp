@@ -819,6 +819,7 @@ MipsConstantIslandImpl::splitBlockBeforeInstr(MachineInstr &MI) {
   // Create a new MBB for the code after the OrigBB.
   MachineBasicBlock *NewBB =
     MF->CreateMachineBasicBlock(OrigBB->getBasicBlock());
+  NewBB->setAsyncEHState(OrigBB->getAsyncEHState());
   MachineFunction::iterator MBBI = ++OrigBB->getIterator();
   MF->insert(MBBI, NewBB);
 
