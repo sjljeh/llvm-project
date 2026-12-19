@@ -184,8 +184,8 @@ int nested_try(void) {
 //
 // CHECK-LABEL: define internal {{.*}}i32 @"?filt$1@0@nested_try@@"({{.*}})
 // X86: call ptr @llvm.eh.recoverfp({{.*}})
-// CHECK: load ptr, ptr
-// CHECK: load i32, ptr
+// CHECK: call {{.*}}ptr @llvm.trapping.load.p0.p0(ptr
+// CHECK: call {{.*}}i32 @llvm.trapping.load.i32.p0(ptr
 // CHECK: icmp eq i32 %{{.*}}, 123
 
 int basic_finally(int g) {

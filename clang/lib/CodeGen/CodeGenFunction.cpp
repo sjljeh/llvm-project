@@ -52,6 +52,7 @@
 #include "llvm/Support/SipHash.h"
 #include "llvm/Support/xxhash.h"
 #include "llvm/Transforms/Scalar/LowerExpectIntrinsic.h"
+#include "llvm/Transforms/Utils/LowerTrappingEH.h"
 #include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include <optional>
 
@@ -553,6 +554,11 @@ void CodeGenFunction::FinishFunction(SourceLocation EndLoc) {
       ReturnValue = Address::invalid();
     }
   }
+
+  bool WholeFnTrapping = getLangOpts().EHAsynch ||
+                         CurFn->hasFnAttribute("async-exceptions");
+  if (WholeFnTrapping || currentFunctionUsesSEHTry())
+    llvm::lowerTrappingAsyncEHOps(*CurFn, WholeFnTrapping);
 }
 
 /// ShouldInstrumentFunction - Return true if the current function should be

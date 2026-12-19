@@ -29,12 +29,12 @@ NonTrivial override_nontrivial_return_in_finally(int cond) {
 // CHECK-LABEL: define dso_local void @"?override_nontrivial_return_in_finally@@YA?AUNonTrivial@@H@Z"(
 // CHECK:       %seh.finally.retval.active = alloca i1, align 1
 // CHECK:       call void (...) @llvm.localescape(ptr %cond.addr, ptr %seh.finally.bailout, ptr %result.ptr, ptr %seh.finally.retval.active)
-// CHECK:       store i1 false, ptr %seh.finally.retval.active, align 1
+// CHECK:       store {{(volatile )?}}i1 false, ptr %seh.finally.retval.active, align 1
 // CHECK:       invoke noundef ptr @"??0NonTrivial@@QEAA@H@Z"(ptr {{.*}}%agg.result, i32 noundef 1)
 // CHECK:       store volatile i1 true, ptr %seh.finally.retval.active, align 1
 // CHECK:       invoke void @"?fin$0@0@override_nontrivial_return_in_finally@@"(
 // CHECK:       cleanuppad within none []
-// CHECK:       load i1, ptr %seh.finally.retval.active
+// CHECK:       load {{(volatile )?}}i1, ptr %seh.finally.retval.active
 // CHECK:       call void @"??1NonTrivial@@QEAA@XZ"(ptr {{.*}}%agg.result)
 //
 // CHECK-LABEL: define internal void @"?fin$0@0@override_nontrivial_return_in_finally@@"(
@@ -80,7 +80,7 @@ escape:
 // CHECK-LABEL: define dso_local void @"?nested_finally_aborts_nontrivial_return@@YA?AUNonTrivial@@H@Z"(
 // CHECK:       %seh.finally.retval.active = alloca i1, align 1
 // CHECK:       seh.finally.bailout.case{{.*}}:
-// CHECK:       load i1, ptr %seh.finally.retval.active, align 1
+// CHECK:       load {{(volatile )?}}i1, ptr %seh.finally.retval.active, align 1
 // CHECK:       invoke void @"??1NonTrivial@@QEAA@XZ"(ptr {{.*}}%agg.result)
 // CHECK:       br label %escape
 // CHECK-LABEL: define internal void @"?fin$0@0@nested_finally_aborts_nontrivial_return@@"(
@@ -105,11 +105,11 @@ NonTrivial throwing_finally_after_nontrivial_return() {
 
 // CHECK-LABEL: define dso_local void @"?throwing_finally_after_nontrivial_return@@YA?AUNonTrivial@@XZ"(
 // CHECK:       %seh.finally.retval.active = alloca i1, align 1
-// CHECK:       store i1 false, ptr %seh.finally.retval.active, align 1
+// CHECK:       store {{(volatile )?}}i1 false, ptr %seh.finally.retval.active, align 1
 // CHECK:       invoke noundef ptr @"??0NonTrivial@@QEAA@H@Z"(ptr {{.*}}%agg.result, i32 noundef 1)
 // CHECK:       store volatile i1 true, ptr %seh.finally.retval.active, align 1
 // CHECK:       cleanuppad within none []
-// CHECK:       load i1, ptr %seh.finally.retval.active, align 1
+// CHECK:       load {{(volatile )?}}i1, ptr %seh.finally.retval.active, align 1
 // CHECK:       call void @"??1NonTrivial@@QEAA@XZ"(ptr {{.*}}%agg.result)
 
 // A BlockExpr inside __finally inside a C++ lambda must capture the

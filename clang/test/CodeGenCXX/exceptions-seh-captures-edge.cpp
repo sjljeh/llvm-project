@@ -77,4 +77,4 @@ v4i vec_div_zero_eha(v4i a) {
 // CHECK-O0: call ptr @llvm.localrecover(ptr @"??R<lambda_0>@?0??lambda_structured_binding_seh@@YAHUPair@@@Z@QEBA?A?<auto>@@XZ", ptr %frame_pointer, i32 1)
 
 // CHECK-O2-LABEL: define dso_local noundef <4 x i32> @"?vec_div_zero_eha@@YA
-// CHECK-O2: sdiv <4 x i32>
+// CHECK-O2: call <4 x i32> @llvm.trapping.sdiv.v4i32(

@@ -2887,6 +2887,9 @@ struct StrBoolAttr {
 
 bool AttributeFuncs::areInlineCompatible(const Function &Caller,
                                          const Function &Callee) {
+  if (Caller.hasFnAttribute("trapping-eh") &&
+      !Callee.hasFnAttribute("trapping-eh"))
+    return false;
   return hasCompatibleFnAttrs(Caller, Callee);
 }
 

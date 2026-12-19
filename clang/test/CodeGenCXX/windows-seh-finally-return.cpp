@@ -134,7 +134,7 @@ escape:
 // CHECK: switch i32 %{{.+}}, label %{{.+}} [
 // CHECK-NEXT: i32 1, label %[[ESC_CASE:.+]]
 // CHECK: [[ESC_CASE]]:
-// CHECK: load i1, ptr %seh.finally.retval.active
+// CHECK: load {{(volatile )?}}i1, ptr %seh.finally.retval.active
 // CHECK: invoke void @"??1NonTrivial@@QEAA@XZ"(ptr {{.*}}%agg.result)
 // CHECK: br label %escape
 // CHECK: escape:

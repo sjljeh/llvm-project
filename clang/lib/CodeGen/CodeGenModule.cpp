@@ -84,6 +84,7 @@
 #include "llvm/TargetParser/X86TargetParser.h"
 #include "llvm/Transforms/Utils/BuildLibCalls.h"
 #include "llvm/Transforms/Utils/KCFIHash.h"
+#include "llvm/Transforms/Utils/LowerTrappingEH.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include <optional>
 #include <set>
@@ -1323,6 +1324,10 @@ void CodeGenModule::Release() {
   emitAtAvailableLinkGuard();
   if (Context.getTargetInfo().getTriple().isWasm())
     EmitMainVoidAlias();
+
+  if (!getLangOpts().EHAsynch && CodeGenOpts.OptimizationLevel > 0 &&
+      TheModule.getFunction("llvm.seh.try.begin"))
+    llvm::lowerTrappingSEHCallGraph(TheModule);
 
   if (getTriple().isAMDGPU() ||
       (getTriple().isSPIRV() && getTriple().getVendor() == llvm::Triple::AMD)) {

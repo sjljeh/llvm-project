@@ -63,7 +63,7 @@ int seh_filter(volatile int *p, int selector) {
 // ASM: .Lseh_filter$parent_frame_offset = 0
 // ASM: .long {{.*}} # LabelEnd
 // ASM-NEXT: .long "?filt$0@0@seh_filter@@" # FilterFunction
-// ASM-NEXT: .long .LBB0_4 # ExceptionHandler
+// ASM-NEXT: .long .LBB0_{{[0-9]+}} # ExceptionHandler
 
 // ASM-LABEL: "?filt$0@0@seh_filter@@":
 // ASM: lui $1, %hi(.Lseh_filter$parent_frame_offset)

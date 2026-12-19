@@ -38,12 +38,11 @@ int side_exit_return(int cond) {
   }
 }
 
-// guardAsyncEHDivisor inline asm call must be marked nounwind at -O0 so x86-32
-// WinEH state tracking does not reset the EH state to -1 before idiv.
+// Integer division inside try under /EHa lowers to @llvm.trapping.sdiv.
 // CHECK-LABEL: define dso_local noundef i32 @"?div_in_try@@YAHH@Z"(
-// CHECK: call i32 asm sideeffect "", "=r,0"(i32 {{.*}}) #[[ASM_ATTR:[0-9]+]]
+// CHECK: call i32 @llvm.trapping.sdiv.i32(i32 100, i32
 // X86-LABEL: define dso_local noundef i32 @"?div_in_try@@YAHH@Z"(
-// X86: call i32 asm sideeffect "", "=r,0"(i32 {{.*}}) #[[X86_ASM_ATTR:[0-9]+]]
+// X86: call i32 @llvm.trapping.sdiv.i32(i32 100, i32
 int div_in_try(int x) {
   try {
     return 100 / x;
@@ -59,7 +58,7 @@ int div_in_try(int x) {
 // CHECK-NOT: nonnull
 // CHECK-NOT: dereferenceable
 // CHECK: invoke void @llvm.seh.try.begin()
-// CHECK: load i32, ptr
+// CHECK: call i32 @llvm.trapping.load.i32.p0(ptr align 4
 // CHECK: invoke void @llvm.seh.try.end()
 // CHECK: catchpad within
 int typed_catch_only(int *p) {
@@ -81,6 +80,3 @@ struct RefObj {
 int ref_param(const int &r) { return r; }
 // CHECK-LABEL: define dso_local noundef i32 @"?read@RefObj@@QEBAHXZ"(ptr noundef align 4 %this)
 int RefObj::read() const { return val; }
-
-// CHECK: attributes #[[ASM_ATTR]] = { nounwind }
-// X86: attributes #[[X86_ASM_ATTR]] = { nounwind }

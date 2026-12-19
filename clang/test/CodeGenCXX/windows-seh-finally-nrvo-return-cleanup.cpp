@@ -35,12 +35,12 @@ out:
 
 // CHECK-LABEL: define dso_local void @"?nrvo_overridden_by_finally_return@@YA?AUTracked@@XZ"
 // CHECK: %seh.finally.retval.active = alloca i1
-// CHECK: store i1 false, ptr %seh.finally.retval.active
+// CHECK: store {{(volatile )?}}i1 false, ptr %seh.finally.retval.active
 // CHECK: call{{.*}}@"??0Tracked@@
 // CHECK: store {{(volatile )?}}i1 true, ptr %seh.finally.retval.active
 
 // CHECK-LABEL: define dso_local void @"?nrvo_aborted_by_finally_goto@@YA?AUTracked@@XZ"
 // CHECK: %seh.finally.retval.active = alloca i1
-// CHECK: store i1 false, ptr %seh.finally.retval.active
+// CHECK: store {{(volatile )?}}i1 false, ptr %seh.finally.retval.active
 // CHECK: invoke{{.*}}@"??0Tracked@@
 // CHECK: store {{(volatile )?}}i1 true, ptr %seh.finally.retval.active

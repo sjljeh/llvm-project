@@ -15,8 +15,7 @@ __declspec(noinline) int get_zero() { return 0; }
 // to unreachable (which would skip destructors and catch handlers).
 // CHECK-LABEL: define dso_local void @"?test_null_deref@@YAXXZ"()
 // CHECK-SAME: #[[EHA_ATTR:[0-9]+]]
-// CHECK-NOT: volatile
-// CHECK: store i32 123, ptr null
+// CHECK: call void @llvm.trapping.store.i32.p0(i32 123, ptr align 4 null)
 // CHECK-NOT: unreachable
 // CHECK: ret void
 void test_null_deref() {
@@ -29,11 +28,10 @@ void test_null_deref() {
   }
 }
 
-// Under /EHa at -O2, provable divide-by-zero must not be folded to poison, and
-// the divisor inline-asm barrier is marked nounwind.
+// Under /EHa at -O2, provable divide-by-zero lowers to @llvm.trapping.sdiv
+// instead of folding to poison.
 // CHECK-LABEL: define dso_local void @"?test_div_zero@@YAXXZ"()
-// CHECK: call i32 asm sideeffect "", "=r,0"(i32 {{.*}}) #[[NOUNWIND_ATTR:[0-9]+]]
-// CHECK: sdiv i32 100,
+// CHECK: call i32 @llvm.trapping.sdiv.i32(i32 100, i32 0)
 // CHECK-NOT: @"?sink@@YAXH@Z"(i32 noundef poison)
 // CHECK: ret void
 void test_div_zero() {
@@ -45,8 +43,9 @@ void test_div_zero() {
   }
 }
 
-// Non-zero constant divisions do not need an inline asm barrier.
+// Non-zero constant divisions do not need a trapping intrinsic.
 // CHECK-LABEL: define dso_local noundef {{.*}}i32 @"?test_const_div@@YAHH@Z"(
+// CHECK-NOT: llvm.trapping.sdiv
 // CHECK-NOT: asm
 // CHECK: ret i32
 int test_const_div(int x) {
@@ -65,5 +64,4 @@ int test_nonconst_div(int x, int y) {
   return x / y;
 }
 
-// CHECK: attributes #[[EHA_ATTR]] = { {{.*}}null_pointer_is_valid{{.*}}"async-exceptions"{{.*}} }
-// CHECK: attributes #[[NOUNWIND_ATTR]] = { {{.*}}nounwind{{.*}} }
+// CHECK: attributes #[[EHA_ATTR]] = { {{.*}}null_pointer_is_valid{{.*}}"async-exceptions"{{.*}}"trapping-eh"{{.*}} }

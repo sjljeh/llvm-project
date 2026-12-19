@@ -1,19 +1,17 @@
 // RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -fms-extensions -fexceptions -fcxx-exceptions -fasync-exceptions -O2 -emit-llvm -o - %s | FileCheck %s
 // RUN: %clang_cc1 -triple i686-pc-windows-msvc -fms-extensions -fexceptions -fcxx-exceptions -fasync-exceptions -O2 -emit-llvm -o - %s | FileCheck %s
 
-// Verify that under /EHa (-fasync-exceptions) at -O2, handler-observable local
-// variable updates before a direct or inlined hardware fault are preserved by
-// LLVM's async-EH IR passes (SROA/DSE/EarlyCSE/GVN/LICM) WITHOUT frontend
-// volatilization, while non-handler-observed locals/parameters remain in
-// registers.
+// Verify that under /EHa (-fasync-exceptions) at -O2, potentially faulting
+// operations lower to explicit @llvm.trapping.* intrinsics and handler-observed
+// local updates are pinned volatile so SROA/DSE/LICM preserve their state on
+// unwind, while non-handler-observed locals/parameters remain in registers.
 
 // CHECK-LABEL: define dso_local noundef i32 @"?test_store_state@@YAHP{{E?}}AH@Z"(
-// CHECK-NOT:   volatile
-// CHECK:       store i32 1, ptr %state
-// CHECK:       store i32 42, ptr %p
-// CHECK:       store i32 2, ptr %state
+// CHECK:       store volatile i32 1, ptr %state
+// CHECK:       call void @llvm.trapping.store.i32.p0(i32 42, ptr align 4 %p)
+// CHECK:       store volatile i32 2, ptr %state
 // CHECK-LABEL: catch:
-// CHECK:       load i32, ptr %state
+// CHECK:       load volatile i32, ptr %state
 int test_store_state(int *p) {
   int state = 0;
   try {
@@ -27,10 +25,9 @@ int test_store_state(int *p) {
 }
 
 // CHECK-LABEL: define dso_local noundef i32 @"?test_div_state@@YAHHH@Z"(
-// CHECK-NOT:   volatile
-// CHECK:       store i32 1, ptr %state
-// CHECK:       sdiv i32
-// CHECK:       store i32 2, ptr %state
+// CHECK:       store volatile i32 1, ptr %state
+// CHECK:       call i32 @llvm.trapping.sdiv.i32(i32 %a, i32 %b)
+// CHECK:       store volatile i32 2, ptr %state
 int test_div_state(int a, int b) {
   int state = 0;
   int q = 0;
@@ -52,12 +49,10 @@ static inline int loop_step(const int *p, int &counter, int i) {
 // Loop updates to a handler-observable alloca must not be sunk past faulting
 // loads by LICM store promotion.
 // CHECK-LABEL: define dso_local noundef i32 @"?test_loop_counter@@YAHP{{E?}}BH@Z"(
-// CHECK-NOT:   volatile
-// CHECK:       store i32 1, ptr %counter
-// CHECK:       load i32, ptr %p
-// CHECK:       store i32 2, ptr %counter
+// CHECK:       invoke void @llvm.trapping.store.i32.p0(i32 %{{.*}}, ptr {{.*}}%counter)
+// CHECK:       invoke {{.*}}i32 @llvm.trapping.load.i32.p0(ptr {{.*}}%arrayidx
 // CHECK-LABEL: catch:
-// CHECK:       load i32, ptr %counter
+// CHECK:       load volatile i32, ptr %counter
 int test_loop_counter(const int *p) {
   int counter = 0;
   try {
@@ -74,7 +69,7 @@ int test_loop_counter(const int *p) {
 // CHECK-LABEL: define dso_local noundef {{.*}}i32 @"?test_reg_local@@YAHP{{E?}}BH@Z"(
 // CHECK-NOT:   alloca
 // CHECK-NOT:   volatile
-// CHECK:       load i32, ptr %p
+// CHECK:       call i32 @llvm.trapping.load.i32.p0(ptr align 4 %p)
 int test_reg_local(const int *p) {
   try {
     int x = *p;
