@@ -940,11 +940,17 @@ public:
       assert(e.ordinal >= baseOrdinal && "Export symbol has invalid ordinal");
       // Subtract the OrdinalBase to get the index.
       uint8_t *p = buf + (e.ordinal - baseOrdinal) * 4;
-      uint32_t bit = 0;
-      // Pointer to thumb code must have the LSB set, so adjust it.
-      if (symtab.machine == ARMNT && !e.data)
-        bit = 1;
-      write32le(p, getExportRVA(e) | bit);
+      if (e.forwardChunk) {
+        // The RVA of a forwarder's name string.
+        write32le(p, e.forwardChunk->getRVA());
+      } else {
+        auto *sym = cast<Defined>(e.sym);
+        assert(sym->getRVA() != 0 && "Exported symbol unmapped");
+        // Exports of Thumb code have the LSB set. Like link.exe, this follows
+        // the defining section rather than whether the export is DATA.
+        write32le(p, symtab.machine == ARMNT ? getARMTargetRVA(sym)
+                                             : sym->getRVA());
+      }
     }
   }
 
@@ -952,9 +958,10 @@ public:
                  std::vector<pdb::FixupRecord> &out) const override {
     for (const Export &e : symtab.exports) {
       uint32_t site = rva + (e.ordinal - baseOrdinal) * sizeof(uint32_t);
-      uint32_t target = getExportRVA(e);
-      if (symtab.machine == ARMNT && !e.data && !e.forwardChunk)
-        target |= 1;
+      uint32_t target =
+          (!e.forwardChunk && symtab.machine == ARMNT)
+              ? static_cast<uint32_t>(getARMTargetRVA(cast<Defined>(e.sym)))
+              : getExportRVA(e);
       addTableRVAFixup(ctx, out, site, target, getExportFixupFlags(e));
     }
   }
