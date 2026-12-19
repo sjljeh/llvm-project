@@ -34,7 +34,7 @@ unsigned int _CountTrailingZeros(unsigned long);
 unsigned int _CountTrailingZeros64(unsigned __int64);
 #endif
 
-#if defined(__aarch64__) || defined(__arm64ec__)
+#if defined(__aarch64__) || defined(__arm64ec__) || defined(_M_RISCV64)
 unsigned char _InterlockedCompareExchange128_acq(__int64 volatile *_Destination,
                                                  __int64 _ExchangeHigh,
                                                  __int64 _ExchangeLow,
@@ -60,11 +60,16 @@ unsigned __int64 __shiftright128(unsigned __int64 _LowPart,
                                  unsigned char _Shift);
 #endif
 
-#if defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))
+#if defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__)) ||     \
+    defined(_M_RISCV64)
 void _mm_pause(void);
 #endif
 
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(_M_RISCV64)
+void _mm_prefetch(char const *, int);
+#endif
+
+#if defined(__x86_64__) || defined(__aarch64__) || defined(_M_RISCV64)
 unsigned char _InterlockedCompareExchange128(__int64 volatile *_Destination,
                                              __int64 _ExchangeHigh,
                                              __int64 _ExchangeLow,
@@ -72,13 +77,13 @@ unsigned char _InterlockedCompareExchange128(__int64 volatile *_Destination,
 #endif
 
 #if defined(__x86_64__) || defined(__arm__) || defined(__aarch64__) ||         \
-    defined(__ia64__)
+    defined(__ia64__) || defined(_M_RISCV64)
 unsigned char _BitScanForward64(unsigned long *_Index, unsigned __int64 _Mask);
 unsigned char _BitScanReverse64(unsigned long *_Index, unsigned __int64 _Mask);
 #endif
 
 #if defined(__i386__) || defined(__x86_64__) || defined(__arm__) ||            \
-    defined(__aarch64__) || defined(__ia64__)
+    defined(__aarch64__) || defined(__ia64__) || defined(_M_RISCV64)
 __int64 _InterlockedDecrement64(__int64 volatile *_Addend);
 __int64 _InterlockedExchange64(__int64 volatile *_Target, __int64 _Value);
 __int64 _InterlockedExchangeAdd64(__int64 volatile *_Addend, __int64 _Value);
@@ -89,7 +94,8 @@ __int64 _InterlockedXor64(__int64 volatile *_Value, __int64 _Mask);
 __int64 _InterlockedAnd64(__int64 volatile *_Value, __int64 _Mask);
 #endif
 
-#if defined(__arm__) || defined(__aarch64__) || defined(__arm64ec__)
+#if defined(__arm__) || defined(__aarch64__) || defined(__arm64ec__) ||        \
+    defined(_M_RISCV64)
 /*----------------------------------------------------------------------------*\
 |* Interlocked Exchange Add
 \*----------------------------------------------------------------------------*/

@@ -1076,9 +1076,223 @@ Value *CodeGenFunction::EmitRISCVCpuIs(StringRef CPUStr) {
   return Result;
 }
 
+static std::optional<CodeGenFunction::MSVCIntrin>
+translateRISCVToMsvcIntrin(unsigned BuiltinID) {
+  using MSVCIntrin = CodeGenFunction::MSVCIntrin;
+  namespace RV = clang::RISCV;
+  switch (BuiltinID) {
+  default:
+    return std::nullopt;
+  case RV::BI_ReadWriteBarrier:
+  case RV::BI_ReadBarrier:
+  case RV::BI_WriteBarrier:
+    return MSVCIntrin::_ReadWriteBarrier;
+  case RV::BI_BitScanForward:
+  case RV::BI_BitScanForward64:
+    return MSVCIntrin::_BitScanForward;
+  case RV::BI_BitScanReverse:
+  case RV::BI_BitScanReverse64:
+    return MSVCIntrin::_BitScanReverse;
+  case RV::BI_InterlockedAdd:
+  case RV::BI_InterlockedAdd64:
+    return MSVCIntrin::_InterlockedAdd;
+  case RV::BI_InterlockedAdd_acq:
+  case RV::BI_InterlockedAdd64_acq:
+    return MSVCIntrin::_InterlockedAdd_acq;
+  case RV::BI_InterlockedAdd_rel:
+  case RV::BI_InterlockedAdd64_rel:
+    return MSVCIntrin::_InterlockedAdd_rel;
+  case RV::BI_InterlockedAdd_nf:
+  case RV::BI_InterlockedAdd64_nf:
+    return MSVCIntrin::_InterlockedAdd_nf;
+  case RV::BI_InterlockedAnd64:
+    return MSVCIntrin::_InterlockedAnd;
+  case RV::BI_InterlockedAnd8_acq:
+  case RV::BI_InterlockedAnd16_acq:
+  case RV::BI_InterlockedAnd_acq:
+  case RV::BI_InterlockedAnd64_acq:
+    return MSVCIntrin::_InterlockedAnd_acq;
+  case RV::BI_InterlockedAnd8_rel:
+  case RV::BI_InterlockedAnd16_rel:
+  case RV::BI_InterlockedAnd_rel:
+  case RV::BI_InterlockedAnd64_rel:
+    return MSVCIntrin::_InterlockedAnd_rel;
+  case RV::BI_InterlockedAnd8_nf:
+  case RV::BI_InterlockedAnd16_nf:
+  case RV::BI_InterlockedAnd_nf:
+  case RV::BI_InterlockedAnd64_nf:
+    return MSVCIntrin::_InterlockedAnd_nf;
+  case RV::BI_InterlockedOr64:
+    return MSVCIntrin::_InterlockedOr;
+  case RV::BI_InterlockedOr8_acq:
+  case RV::BI_InterlockedOr16_acq:
+  case RV::BI_InterlockedOr_acq:
+  case RV::BI_InterlockedOr64_acq:
+    return MSVCIntrin::_InterlockedOr_acq;
+  case RV::BI_InterlockedOr8_rel:
+  case RV::BI_InterlockedOr16_rel:
+  case RV::BI_InterlockedOr_rel:
+  case RV::BI_InterlockedOr64_rel:
+    return MSVCIntrin::_InterlockedOr_rel;
+  case RV::BI_InterlockedOr8_nf:
+  case RV::BI_InterlockedOr16_nf:
+  case RV::BI_InterlockedOr_nf:
+  case RV::BI_InterlockedOr64_nf:
+    return MSVCIntrin::_InterlockedOr_nf;
+  case RV::BI_InterlockedXor64:
+    return MSVCIntrin::_InterlockedXor;
+  case RV::BI_InterlockedXor8_acq:
+  case RV::BI_InterlockedXor16_acq:
+  case RV::BI_InterlockedXor_acq:
+  case RV::BI_InterlockedXor64_acq:
+    return MSVCIntrin::_InterlockedXor_acq;
+  case RV::BI_InterlockedXor8_rel:
+  case RV::BI_InterlockedXor16_rel:
+  case RV::BI_InterlockedXor_rel:
+  case RV::BI_InterlockedXor64_rel:
+    return MSVCIntrin::_InterlockedXor_rel;
+  case RV::BI_InterlockedXor8_nf:
+  case RV::BI_InterlockedXor16_nf:
+  case RV::BI_InterlockedXor_nf:
+  case RV::BI_InterlockedXor64_nf:
+    return MSVCIntrin::_InterlockedXor_nf;
+  case RV::BI_InterlockedExchange64:
+    return MSVCIntrin::_InterlockedExchange;
+  case RV::BI_InterlockedExchange8_acq:
+  case RV::BI_InterlockedExchange16_acq:
+  case RV::BI_InterlockedExchange_acq:
+  case RV::BI_InterlockedExchange64_acq:
+  case RV::BI_InterlockedExchangePointer_acq:
+    return MSVCIntrin::_InterlockedExchange_acq;
+  case RV::BI_InterlockedExchange8_rel:
+  case RV::BI_InterlockedExchange16_rel:
+  case RV::BI_InterlockedExchange_rel:
+  case RV::BI_InterlockedExchange64_rel:
+  case RV::BI_InterlockedExchangePointer_rel:
+    return MSVCIntrin::_InterlockedExchange_rel;
+  case RV::BI_InterlockedExchange8_nf:
+  case RV::BI_InterlockedExchange16_nf:
+  case RV::BI_InterlockedExchange_nf:
+  case RV::BI_InterlockedExchange64_nf:
+  case RV::BI_InterlockedExchangePointer_nf:
+    return MSVCIntrin::_InterlockedExchange_nf;
+  case RV::BI_InterlockedCompareExchange8_acq:
+  case RV::BI_InterlockedCompareExchange16_acq:
+  case RV::BI_InterlockedCompareExchange_acq:
+  case RV::BI_InterlockedCompareExchange64_acq:
+  case RV::BI_InterlockedCompareExchangePointer_acq:
+    return MSVCIntrin::_InterlockedCompareExchange_acq;
+  case RV::BI_InterlockedCompareExchange8_rel:
+  case RV::BI_InterlockedCompareExchange16_rel:
+  case RV::BI_InterlockedCompareExchange_rel:
+  case RV::BI_InterlockedCompareExchange64_rel:
+  case RV::BI_InterlockedCompareExchangePointer_rel:
+    return MSVCIntrin::_InterlockedCompareExchange_rel;
+  case RV::BI_InterlockedCompareExchange8_nf:
+  case RV::BI_InterlockedCompareExchange16_nf:
+  case RV::BI_InterlockedCompareExchange_nf:
+  case RV::BI_InterlockedCompareExchange64_nf:
+    return MSVCIntrin::_InterlockedCompareExchange_nf;
+  case RV::BI_InterlockedCompareExchange128:
+    return MSVCIntrin::_InterlockedCompareExchange128;
+  case RV::BI_InterlockedCompareExchange128_acq:
+    return MSVCIntrin::_InterlockedCompareExchange128_acq;
+  case RV::BI_InterlockedCompareExchange128_rel:
+    return MSVCIntrin::_InterlockedCompareExchange128_rel;
+  case RV::BI_InterlockedCompareExchange128_nf:
+    return MSVCIntrin::_InterlockedCompareExchange128_nf;
+  case RV::BI_InterlockedExchangeAdd64:
+    return MSVCIntrin::_InterlockedExchangeAdd;
+  case RV::BI_InterlockedExchangeAdd8_acq:
+  case RV::BI_InterlockedExchangeAdd16_acq:
+  case RV::BI_InterlockedExchangeAdd_acq:
+  case RV::BI_InterlockedExchangeAdd64_acq:
+    return MSVCIntrin::_InterlockedExchangeAdd_acq;
+  case RV::BI_InterlockedExchangeAdd8_rel:
+  case RV::BI_InterlockedExchangeAdd16_rel:
+  case RV::BI_InterlockedExchangeAdd_rel:
+  case RV::BI_InterlockedExchangeAdd64_rel:
+    return MSVCIntrin::_InterlockedExchangeAdd_rel;
+  case RV::BI_InterlockedExchangeAdd8_nf:
+  case RV::BI_InterlockedExchangeAdd16_nf:
+  case RV::BI_InterlockedExchangeAdd_nf:
+  case RV::BI_InterlockedExchangeAdd64_nf:
+    return MSVCIntrin::_InterlockedExchangeAdd_nf;
+  case RV::BI_InterlockedExchangeSub64:
+    return MSVCIntrin::_InterlockedExchangeSub;
+  case RV::BI_InterlockedIncrement64:
+    return MSVCIntrin::_InterlockedIncrement;
+  case RV::BI_InterlockedIncrement16_acq:
+  case RV::BI_InterlockedIncrement_acq:
+  case RV::BI_InterlockedIncrement64_acq:
+    return MSVCIntrin::_InterlockedIncrement_acq;
+  case RV::BI_InterlockedIncrement16_rel:
+  case RV::BI_InterlockedIncrement_rel:
+  case RV::BI_InterlockedIncrement64_rel:
+    return MSVCIntrin::_InterlockedIncrement_rel;
+  case RV::BI_InterlockedIncrement16_nf:
+  case RV::BI_InterlockedIncrement_nf:
+  case RV::BI_InterlockedIncrement64_nf:
+    return MSVCIntrin::_InterlockedIncrement_nf;
+  case RV::BI_InterlockedDecrement64:
+    return MSVCIntrin::_InterlockedDecrement;
+  case RV::BI_InterlockedDecrement16_acq:
+  case RV::BI_InterlockedDecrement_acq:
+  case RV::BI_InterlockedDecrement64_acq:
+    return MSVCIntrin::_InterlockedDecrement_acq;
+  case RV::BI_InterlockedDecrement16_rel:
+  case RV::BI_InterlockedDecrement_rel:
+  case RV::BI_InterlockedDecrement64_rel:
+    return MSVCIntrin::_InterlockedDecrement_rel;
+  case RV::BI_InterlockedDecrement16_nf:
+  case RV::BI_InterlockedDecrement_nf:
+  case RV::BI_InterlockedDecrement64_nf:
+    return MSVCIntrin::_InterlockedDecrement_nf;
+  }
+}
+
 Value *CodeGenFunction::EmitRISCVBuiltinExpr(unsigned BuiltinID,
                                              const CallExpr *E,
                                              ReturnValueSlot ReturnValue) {
+  if (auto MsvcIntId = translateRISCVToMsvcIntrin(BuiltinID))
+    return EmitMSVCBuiltinExpr(*MsvcIntId, E);
+
+  if (BuiltinID == clang::RISCV::BI__yield ||
+      BuiltinID == clang::RISCV::BI_mm_pause) {
+    llvm::Function *Fn = CGM.getIntrinsic(llvm::Intrinsic::riscv_pause);
+    return Builder.CreateCall(Fn);
+  }
+  if (BuiltinID == clang::RISCV::BI_mm_prefetch) {
+    Value *Address = EmitScalarExpr(E->getArg(0));
+    uint64_t Hint =
+        E->getArg(1)->EvaluateKnownConstInt(getContext()).getZExtValue();
+    Value *RW = llvm::ConstantInt::get(Int32Ty, (Hint >> 2) & 0x1);
+    Value *Locality = llvm::ConstantInt::get(Int32Ty, Hint & 0x3);
+    Value *Data = llvm::ConstantInt::get(Int32Ty, 1);
+    llvm::Function *Fn =
+        CGM.getIntrinsic(llvm::Intrinsic::prefetch, Address->getType());
+    return Builder.CreateCall(Fn, {Address, RW, Locality, Data});
+  }
+  if (BuiltinID == clang::RISCV::BI_AddressOfReturnAddress) {
+    llvm::Function *Fn =
+        CGM.getIntrinsic(llvm::Intrinsic::addressofreturnaddress,
+                         AllocaInt8PtrTy);
+    return Builder.CreateCall(Fn);
+  }
+  if (BuiltinID == clang::RISCV::BI__mulh ||
+      BuiltinID == clang::RISCV::BI__umulh) {
+    Value *X = EmitScalarExpr(E->getArg(0));
+    Value *Y = EmitScalarExpr(E->getArg(1));
+    llvm::Type *I128Ty = llvm::Type::getInt128Ty(getLLVMContext());
+    bool IsSigned = (BuiltinID == clang::RISCV::BI__mulh);
+    Value *ExtX = IsSigned ? Builder.CreateSExt(X, I128Ty)
+                           : Builder.CreateZExt(X, I128Ty);
+    Value *ExtY = IsSigned ? Builder.CreateSExt(Y, I128Ty)
+                           : Builder.CreateZExt(Y, I128Ty);
+    Value *Prod = Builder.CreateMul(ExtX, ExtY);
+    Value *High = Builder.CreateLShr(Prod, llvm::ConstantInt::get(I128Ty, 64));
+    return Builder.CreateTrunc(High, Int64Ty);
+  }
 
   if (BuiltinID == Builtin::BI__builtin_cpu_supports)
     return EmitRISCVCpuSupports(E);

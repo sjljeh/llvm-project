@@ -404,7 +404,8 @@ static __inline__ void __outdword(unsigned short port, unsigned long data) {
 #endif
 #endif
 
-#if (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)) &&      \
+#if (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) ||       \
+     defined(_M_RISCV64)) &&                                                   \
     (!__has_builtin(__nop))
 static __inline__ void __DEFAULT_FN_ATTRS __nop(void) {
   __asm__ volatile("nop");
@@ -545,6 +546,68 @@ void __cdecl __prefetch2(const void *, unsigned char);
                        :                                                       \
                        : "i"((unsigned __int64)(unsigned __int32)(__opcode)))
 
+#endif
+
+/*----------------------------------------------------------------------------*\
+|* MS RISC-V 64-bit specific
+\*----------------------------------------------------------------------------*/
+#if defined(_M_RISCV64)
+long _InterlockedAdd(long volatile *, long);
+long _InterlockedAdd_acq(long volatile *, long);
+long _InterlockedAdd_nf(long volatile *, long);
+long _InterlockedAdd_rel(long volatile *, long);
+__int64 _InterlockedAdd64(__int64 volatile *, __int64);
+__int64 _InterlockedAdd64_acq(__int64 volatile *, __int64);
+__int64 _InterlockedAdd64_nf(__int64 volatile *, __int64);
+__int64 _InterlockedAdd64_rel(__int64 volatile *, __int64);
+
+unsigned char _bittest16(short const *, short);
+unsigned char _bittest64(__int64 const *, __int64);
+unsigned char _bittestandcomplement16(short *, short);
+unsigned char _bittestandcomplement64(__int64 *, __int64);
+unsigned char _bittestandreset16(short *, short);
+unsigned char _bittestandreset64(__int64 *, __int64);
+unsigned char _bittestandset16(short *, short);
+unsigned char _bittestandset64(__int64 *, __int64);
+unsigned char _interlockedbittestandreset16(short volatile *, short);
+unsigned char _interlockedbittestandreset16_acq(short volatile *, short);
+unsigned char _interlockedbittestandreset16_nf(short volatile *, short);
+unsigned char _interlockedbittestandreset16_rel(short volatile *, short);
+unsigned char _interlockedbittestandreset64(__int64 volatile *, __int64);
+unsigned char _interlockedbittestandreset64_acq(__int64 volatile *, __int64);
+unsigned char _interlockedbittestandreset64_nf(__int64 volatile *, __int64);
+unsigned char _interlockedbittestandreset64_rel(__int64 volatile *, __int64);
+unsigned char _interlockedbittestandset16(short volatile *, short);
+unsigned char _interlockedbittestandset16_acq(short volatile *, short);
+unsigned char _interlockedbittestandset16_nf(short volatile *, short);
+unsigned char _interlockedbittestandset16_rel(short volatile *, short);
+unsigned char _interlockedbittestandset64(__int64 volatile *, __int64);
+unsigned char _interlockedbittestandset64_acq(__int64 volatile *, __int64);
+unsigned char _interlockedbittestandset64_nf(__int64 volatile *, __int64);
+unsigned char _interlockedbittestandset64_rel(__int64 volatile *, __int64);
+
+__int64 __mulh(__int64 __a, __int64 __b);
+unsigned __int64 __umulh(unsigned __int64 __a, unsigned __int64 __b);
+void __yield(void);
+
+#ifndef _MM_HINT_NTA
+#define _MM_HINT_NTA 0
+#endif
+#ifndef _MM_HINT_T2
+#define _MM_HINT_T2 1
+#endif
+#ifndef _MM_HINT_T1
+#define _MM_HINT_T1 2
+#endif
+#ifndef _MM_HINT_T0
+#define _MM_HINT_T0 3
+#endif
+#ifndef _MM_HINT_ET1
+#define _MM_HINT_ET1 6
+#endif
+#ifndef _MM_HINT_ET0
+#define _MM_HINT_ET0 7
+#endif
 #endif
 
 /*----------------------------------------------------------------------------*\

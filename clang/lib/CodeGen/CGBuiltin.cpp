@@ -1963,7 +1963,7 @@ static RValue EmitMSVCRTSetJmp(CodeGenFunction &CGF, MSVCSetJmpKind SJKind,
     if (CGF.CurrentFuncletPad)
       Bundles.emplace_back("funclet", CGF.CurrentFuncletPad);
     if (T.getArch() == llvm::Triple::aarch64 || T.isARM() || T.isThumb() ||
-        T.isIA64()) {
+        T.isIA64() || T.isRISCV64()) {
       Arg1 = CGF.Builder.CreateCall(
           CGF.CGM.getIntrinsic(Intrinsic::sponentry, CGF.AllocaInt8PtrTy), {},
           Bundles);
@@ -2235,6 +2235,10 @@ Value *CodeGenFunction::EmitMSVCBuiltinExpr(MSVCIntrin BuiltinID,
     case llvm::Triple::ia64:
       Asm = "break.m 0x80003";
       Constraints = "{r8}";
+      break;
+    case llvm::Triple::riscv64:
+      Asm = ".word 0xC000D073";
+      Constraints = "{a0}";
       break;
     }
     llvm::FunctionType *FTy = llvm::FunctionType::get(VoidTy, {Int32Ty}, false);
@@ -6915,7 +6919,8 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
       const llvm::Triple &T = getTarget().getTriple();
       if (T.getArch() == llvm::Triple::x86)
         return EmitMSVCRTSetJmp(*this, MSVCSetJmpKind::_setjmp3, E);
-      else if (T.getArch() == llvm::Triple::aarch64 || T.isIA64())
+      else if (T.getArch() == llvm::Triple::aarch64 || T.isIA64() ||
+               T.isRISCV64())
         return EmitMSVCRTSetJmp(*this, MSVCSetJmpKind::_setjmpex, E);
       else if (T.getArch() == llvm::Triple::mipsel ||
                T.getArch() == llvm::Triple::ppcle || T.isAlpha())

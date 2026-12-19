@@ -72,7 +72,8 @@ static const EHPersonality &getCPersonality(const TargetInfo &Target,
     if (T.getArch() == llvm::Triple::x86 && LangOpts.isCompatibleWithMSVC() &&
         !LangOpts.isCompatibleWithMSVC(LangOptions::MSVC2005))
       return EHPersonality::MSVC_CxxFrameHandler;
-    if (T.getArch() == llvm::Triple::x86_64 && CGOpts.MSVCCXXEH4)
+    if (T.getArch() == llvm::Triple::riscv64 ||
+        (T.getArch() == llvm::Triple::x86_64 && CGOpts.MSVCCXXEH4))
       return EHPersonality::MSVC_CxxFrameHandler4;
     return EHPersonality::MSVC_CxxFrameHandler3;
   }
