@@ -619,6 +619,14 @@ RegisterId codeview::decodeFramePtrReg(EncodedFramePtrReg EncodedReg,
   case CPUType::Ia64_2:
     // Windows IA-64 debuggers do not decode S_FRAMEPROC base-pointer encodings.
     return RegisterId::IA64_NOREG;
+  case CPUType::RISCV64:
+    switch (EncodedReg) {
+    case EncodedFramePtrReg::None:     return RegisterId::RISCV64_NOREG;
+    case EncodedFramePtrReg::StackPtr: return RegisterId::RISCV64_SP;
+    case EncodedFramePtrReg::FramePtr: return RegisterId::RISCV64_FP;
+    case EncodedFramePtrReg::BasePtr:  return RegisterId::RISCV64_S1;
+    }
+    llvm_unreachable("bad encoding");
   }
   return RegisterId::NONE;
 }
@@ -735,6 +743,18 @@ EncodedFramePtrReg codeview::encodeFramePtrReg(RegisterId Reg, CPUType CPU) {
   case CPUType::Ia64_2:
     // Windows IA-64 debuggers do not decode S_FRAMEPROC base-pointer encodings.
     return EncodedFramePtrReg::None;
+  case CPUType::RISCV64:
+    switch (Reg) {
+    case RegisterId::RISCV64_SP:
+      return EncodedFramePtrReg::StackPtr;
+    case RegisterId::RISCV64_FP:
+      return EncodedFramePtrReg::FramePtr;
+    case RegisterId::RISCV64_S1:
+      return EncodedFramePtrReg::BasePtr;
+    default:
+      break;
+    }
+    break;
   }
   return EncodedFramePtrReg::None;
 }

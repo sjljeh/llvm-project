@@ -18,6 +18,8 @@
 ; RUN: llvm-readobj %t.a | FileCheck --check-prefix=PPC %s
 ; RUN: llvm-dlltool -m ia64 -d %s -l %t.a
 ; RUN: llvm-readobj %t.a | FileCheck --check-prefix=IA64 %s
+; RUN: llvm-dlltool -m riscv64 -d %s -l %t.a
+; RUN: llvm-readobj %t.a | FileCheck --check-prefix=RISCV64 %s
 
 LIBRARY test.dll
 EXPORTS
@@ -32,3 +34,4 @@ TestFunction
 ; ALPHA64: Format: COFF-Alpha64
 ; PPC: Format: COFF-PowerPC
 ; IA64: Format: COFF-IA64
+; RISCV64: Format: COFF-riscv64

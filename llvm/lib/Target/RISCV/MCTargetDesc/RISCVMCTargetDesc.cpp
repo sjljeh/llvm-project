@@ -18,6 +18,7 @@
 #include "RISCVMCOptions.h"
 #include "RISCVTargetStreamer.h"
 #include "TargetInfo/RISCVTargetInfo.h"
+#include "llvm/DebugInfo/CodeView/CodeView.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCCodeEmitter.h"
@@ -57,9 +58,186 @@ static MCInstrInfo *createRISCVMCInstrInfo() {
   return X;
 }
 
+void RISCV_MC::initLLVMToCVRegMapping(MCRegisterInfo *MRI) {
+  // Mapping from CodeView register ID to LLVM MC register ID (Spec §8.1).
+  static const struct {
+    codeview::RegisterId CVReg;
+    MCPhysReg Reg;
+  } RegMap[] = {
+      // 64-bit GPRs (x0..x31)
+      {codeview::RegisterId::RISCV64_X0, RISCV::X0},
+      {codeview::RegisterId::RISCV64_X1, RISCV::X1},
+      {codeview::RegisterId::RISCV64_X2, RISCV::X2},
+      {codeview::RegisterId::RISCV64_X3, RISCV::X3},
+      {codeview::RegisterId::RISCV64_X4, RISCV::X4},
+      {codeview::RegisterId::RISCV64_X5, RISCV::X5},
+      {codeview::RegisterId::RISCV64_X6, RISCV::X6},
+      {codeview::RegisterId::RISCV64_X7, RISCV::X7},
+      {codeview::RegisterId::RISCV64_X8, RISCV::X8},
+      {codeview::RegisterId::RISCV64_X9, RISCV::X9},
+      {codeview::RegisterId::RISCV64_X10, RISCV::X10},
+      {codeview::RegisterId::RISCV64_X11, RISCV::X11},
+      {codeview::RegisterId::RISCV64_X12, RISCV::X12},
+      {codeview::RegisterId::RISCV64_X13, RISCV::X13},
+      {codeview::RegisterId::RISCV64_X14, RISCV::X14},
+      {codeview::RegisterId::RISCV64_X15, RISCV::X15},
+      {codeview::RegisterId::RISCV64_X16, RISCV::X16},
+      {codeview::RegisterId::RISCV64_X17, RISCV::X17},
+      {codeview::RegisterId::RISCV64_X18, RISCV::X18},
+      {codeview::RegisterId::RISCV64_X19, RISCV::X19},
+      {codeview::RegisterId::RISCV64_X20, RISCV::X20},
+      {codeview::RegisterId::RISCV64_X21, RISCV::X21},
+      {codeview::RegisterId::RISCV64_X22, RISCV::X22},
+      {codeview::RegisterId::RISCV64_X23, RISCV::X23},
+      {codeview::RegisterId::RISCV64_X24, RISCV::X24},
+      {codeview::RegisterId::RISCV64_X25, RISCV::X25},
+      {codeview::RegisterId::RISCV64_X26, RISCV::X26},
+      {codeview::RegisterId::RISCV64_X27, RISCV::X27},
+      {codeview::RegisterId::RISCV64_X28, RISCV::X28},
+      {codeview::RegisterId::RISCV64_X29, RISCV::X29},
+      {codeview::RegisterId::RISCV64_X30, RISCV::X30},
+      {codeview::RegisterId::RISCV64_X31, RISCV::X31},
+      // 64-bit FP registers (D)
+      {codeview::RegisterId::RISCV64_F0, RISCV::F0_D},
+      {codeview::RegisterId::RISCV64_F1, RISCV::F1_D},
+      {codeview::RegisterId::RISCV64_F2, RISCV::F2_D},
+      {codeview::RegisterId::RISCV64_F3, RISCV::F3_D},
+      {codeview::RegisterId::RISCV64_F4, RISCV::F4_D},
+      {codeview::RegisterId::RISCV64_F5, RISCV::F5_D},
+      {codeview::RegisterId::RISCV64_F6, RISCV::F6_D},
+      {codeview::RegisterId::RISCV64_F7, RISCV::F7_D},
+      {codeview::RegisterId::RISCV64_F8, RISCV::F8_D},
+      {codeview::RegisterId::RISCV64_F9, RISCV::F9_D},
+      {codeview::RegisterId::RISCV64_F10, RISCV::F10_D},
+      {codeview::RegisterId::RISCV64_F11, RISCV::F11_D},
+      {codeview::RegisterId::RISCV64_F12, RISCV::F12_D},
+      {codeview::RegisterId::RISCV64_F13, RISCV::F13_D},
+      {codeview::RegisterId::RISCV64_F14, RISCV::F14_D},
+      {codeview::RegisterId::RISCV64_F15, RISCV::F15_D},
+      {codeview::RegisterId::RISCV64_F16, RISCV::F16_D},
+      {codeview::RegisterId::RISCV64_F17, RISCV::F17_D},
+      {codeview::RegisterId::RISCV64_F18, RISCV::F18_D},
+      {codeview::RegisterId::RISCV64_F19, RISCV::F19_D},
+      {codeview::RegisterId::RISCV64_F20, RISCV::F20_D},
+      {codeview::RegisterId::RISCV64_F21, RISCV::F21_D},
+      {codeview::RegisterId::RISCV64_F22, RISCV::F22_D},
+      {codeview::RegisterId::RISCV64_F23, RISCV::F23_D},
+      {codeview::RegisterId::RISCV64_F24, RISCV::F24_D},
+      {codeview::RegisterId::RISCV64_F25, RISCV::F25_D},
+      {codeview::RegisterId::RISCV64_F26, RISCV::F26_D},
+      {codeview::RegisterId::RISCV64_F27, RISCV::F27_D},
+      {codeview::RegisterId::RISCV64_F28, RISCV::F28_D},
+      {codeview::RegisterId::RISCV64_F29, RISCV::F29_D},
+      {codeview::RegisterId::RISCV64_F30, RISCV::F30_D},
+      {codeview::RegisterId::RISCV64_F31, RISCV::F31_D},
+      // 32-bit FP sub-registers (F)
+      {codeview::RegisterId::RISCV64_F0_32, RISCV::F0_F},
+      {codeview::RegisterId::RISCV64_F1_32, RISCV::F1_F},
+      {codeview::RegisterId::RISCV64_F2_32, RISCV::F2_F},
+      {codeview::RegisterId::RISCV64_F3_32, RISCV::F3_F},
+      {codeview::RegisterId::RISCV64_F4_32, RISCV::F4_F},
+      {codeview::RegisterId::RISCV64_F5_32, RISCV::F5_F},
+      {codeview::RegisterId::RISCV64_F6_32, RISCV::F6_F},
+      {codeview::RegisterId::RISCV64_F7_32, RISCV::F7_F},
+      {codeview::RegisterId::RISCV64_F8_32, RISCV::F8_F},
+      {codeview::RegisterId::RISCV64_F9_32, RISCV::F9_F},
+      {codeview::RegisterId::RISCV64_F10_32, RISCV::F10_F},
+      {codeview::RegisterId::RISCV64_F11_32, RISCV::F11_F},
+      {codeview::RegisterId::RISCV64_F12_32, RISCV::F12_F},
+      {codeview::RegisterId::RISCV64_F13_32, RISCV::F13_F},
+      {codeview::RegisterId::RISCV64_F14_32, RISCV::F14_F},
+      {codeview::RegisterId::RISCV64_F15_32, RISCV::F15_F},
+      {codeview::RegisterId::RISCV64_F16_32, RISCV::F16_F},
+      {codeview::RegisterId::RISCV64_F17_32, RISCV::F17_F},
+      {codeview::RegisterId::RISCV64_F18_32, RISCV::F18_F},
+      {codeview::RegisterId::RISCV64_F19_32, RISCV::F19_F},
+      {codeview::RegisterId::RISCV64_F20_32, RISCV::F20_F},
+      {codeview::RegisterId::RISCV64_F21_32, RISCV::F21_F},
+      {codeview::RegisterId::RISCV64_F22_32, RISCV::F22_F},
+      {codeview::RegisterId::RISCV64_F23_32, RISCV::F23_F},
+      {codeview::RegisterId::RISCV64_F24_32, RISCV::F24_F},
+      {codeview::RegisterId::RISCV64_F25_32, RISCV::F25_F},
+      {codeview::RegisterId::RISCV64_F26_32, RISCV::F26_F},
+      {codeview::RegisterId::RISCV64_F27_32, RISCV::F27_F},
+      {codeview::RegisterId::RISCV64_F28_32, RISCV::F28_F},
+      {codeview::RegisterId::RISCV64_F29_32, RISCV::F29_F},
+      {codeview::RegisterId::RISCV64_F30_32, RISCV::F30_F},
+      {codeview::RegisterId::RISCV64_F31_32, RISCV::F31_F},
+      // 16-bit FP sub-registers (Zfhmin / Zfh)
+      {codeview::RegisterId::RISCV64_F0_16, RISCV::F0_H},
+      {codeview::RegisterId::RISCV64_F1_16, RISCV::F1_H},
+      {codeview::RegisterId::RISCV64_F2_16, RISCV::F2_H},
+      {codeview::RegisterId::RISCV64_F3_16, RISCV::F3_H},
+      {codeview::RegisterId::RISCV64_F4_16, RISCV::F4_H},
+      {codeview::RegisterId::RISCV64_F5_16, RISCV::F5_H},
+      {codeview::RegisterId::RISCV64_F6_16, RISCV::F6_H},
+      {codeview::RegisterId::RISCV64_F7_16, RISCV::F7_H},
+      {codeview::RegisterId::RISCV64_F8_16, RISCV::F8_H},
+      {codeview::RegisterId::RISCV64_F9_16, RISCV::F9_H},
+      {codeview::RegisterId::RISCV64_F10_16, RISCV::F10_H},
+      {codeview::RegisterId::RISCV64_F11_16, RISCV::F11_H},
+      {codeview::RegisterId::RISCV64_F12_16, RISCV::F12_H},
+      {codeview::RegisterId::RISCV64_F13_16, RISCV::F13_H},
+      {codeview::RegisterId::RISCV64_F14_16, RISCV::F14_H},
+      {codeview::RegisterId::RISCV64_F15_16, RISCV::F15_H},
+      {codeview::RegisterId::RISCV64_F16_16, RISCV::F16_H},
+      {codeview::RegisterId::RISCV64_F17_16, RISCV::F17_H},
+      {codeview::RegisterId::RISCV64_F18_16, RISCV::F18_H},
+      {codeview::RegisterId::RISCV64_F19_16, RISCV::F19_H},
+      {codeview::RegisterId::RISCV64_F20_16, RISCV::F20_H},
+      {codeview::RegisterId::RISCV64_F21_16, RISCV::F21_H},
+      {codeview::RegisterId::RISCV64_F22_16, RISCV::F22_H},
+      {codeview::RegisterId::RISCV64_F23_16, RISCV::F23_H},
+      {codeview::RegisterId::RISCV64_F24_16, RISCV::F24_H},
+      {codeview::RegisterId::RISCV64_F25_16, RISCV::F25_H},
+      {codeview::RegisterId::RISCV64_F26_16, RISCV::F26_H},
+      {codeview::RegisterId::RISCV64_F27_16, RISCV::F27_H},
+      {codeview::RegisterId::RISCV64_F28_16, RISCV::F28_H},
+      {codeview::RegisterId::RISCV64_F29_16, RISCV::F29_H},
+      {codeview::RegisterId::RISCV64_F30_16, RISCV::F30_H},
+      {codeview::RegisterId::RISCV64_F31_16, RISCV::F31_H},
+      // Scalable RVV vector registers (V 1.0)
+      {codeview::RegisterId::RISCV64_V0, RISCV::V0},
+      {codeview::RegisterId::RISCV64_V1, RISCV::V1},
+      {codeview::RegisterId::RISCV64_V2, RISCV::V2},
+      {codeview::RegisterId::RISCV64_V3, RISCV::V3},
+      {codeview::RegisterId::RISCV64_V4, RISCV::V4},
+      {codeview::RegisterId::RISCV64_V5, RISCV::V5},
+      {codeview::RegisterId::RISCV64_V6, RISCV::V6},
+      {codeview::RegisterId::RISCV64_V7, RISCV::V7},
+      {codeview::RegisterId::RISCV64_V8, RISCV::V8},
+      {codeview::RegisterId::RISCV64_V9, RISCV::V9},
+      {codeview::RegisterId::RISCV64_V10, RISCV::V10},
+      {codeview::RegisterId::RISCV64_V11, RISCV::V11},
+      {codeview::RegisterId::RISCV64_V12, RISCV::V12},
+      {codeview::RegisterId::RISCV64_V13, RISCV::V13},
+      {codeview::RegisterId::RISCV64_V14, RISCV::V14},
+      {codeview::RegisterId::RISCV64_V15, RISCV::V15},
+      {codeview::RegisterId::RISCV64_V16, RISCV::V16},
+      {codeview::RegisterId::RISCV64_V17, RISCV::V17},
+      {codeview::RegisterId::RISCV64_V18, RISCV::V18},
+      {codeview::RegisterId::RISCV64_V19, RISCV::V19},
+      {codeview::RegisterId::RISCV64_V20, RISCV::V20},
+      {codeview::RegisterId::RISCV64_V21, RISCV::V21},
+      {codeview::RegisterId::RISCV64_V22, RISCV::V22},
+      {codeview::RegisterId::RISCV64_V23, RISCV::V23},
+      {codeview::RegisterId::RISCV64_V24, RISCV::V24},
+      {codeview::RegisterId::RISCV64_V25, RISCV::V25},
+      {codeview::RegisterId::RISCV64_V26, RISCV::V26},
+      {codeview::RegisterId::RISCV64_V27, RISCV::V27},
+      {codeview::RegisterId::RISCV64_V28, RISCV::V28},
+      {codeview::RegisterId::RISCV64_V29, RISCV::V29},
+      {codeview::RegisterId::RISCV64_V30, RISCV::V30},
+      {codeview::RegisterId::RISCV64_V31, RISCV::V31},
+  };
+  for (const auto &Entry : RegMap)
+    MRI->mapLLVMRegToCVReg(Entry.Reg, static_cast<int>(Entry.CVReg));
+}
+
 static MCRegisterInfo *createRISCVMCRegisterInfo(const Triple &TT) {
   MCRegisterInfo *X = new MCRegisterInfo();
   InitRISCVMCRegisterInfo(X, RISCV::X1);
+  RISCV_MC::initLLVMToCVRegMapping(X);
   return X;
 }
 
@@ -71,7 +249,12 @@ static MCAsmInfo *createRISCVMCAsmInfo(const MCRegisterInfo &MRI,
     MAI = new RISCVMCAsmInfo(TT, Options);
   else if (TT.isOSBinFormatMachO())
     MAI = new RISCVMCAsmInfoDarwin(Options);
-  else
+  else if (TT.isOSBinFormatCOFF()) {
+    if (TT.isWindowsGNUEnvironment())
+      MAI = new RISCVMCAsmInfoGNUCOFF(Options);
+    else
+      MAI = new RISCVMCAsmInfoMicrosoftCOFF(Options);
+  } else
     reportFatalUsageError("unsupported object format");
 
   unsigned SP = MRI.getDwarfRegNum(RISCV::X2, true);
@@ -460,6 +643,7 @@ LLVMInitializeRISCVTargetMC() {
     TargetRegistry::RegisterMCSubtargetInfo(*T, createRISCVMCSubtargetInfo);
     TargetRegistry::RegisterELFStreamer(*T, createRISCVELFStreamer);
     TargetRegistry::RegisterMachOStreamer(*T, createMachOStreamer);
+    TargetRegistry::RegisterCOFFStreamer(*T, createRISCVWinCOFFStreamer);
     TargetRegistry::RegisterObjectTargetStreamer(
         *T, createRISCVObjectTargetStreamer);
     TargetRegistry::RegisterMCInstrAnalysis(*T, createRISCVInstrAnalysis);

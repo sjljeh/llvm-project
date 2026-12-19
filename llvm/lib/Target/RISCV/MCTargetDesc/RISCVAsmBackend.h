@@ -19,8 +19,16 @@
 
 namespace llvm {
 class MCAssembler;
+class MCFragment;
 class MCObjectTargetWriter;
+class MCSpecifierExpr;
 class raw_ostream;
+} // namespace llvm
+
+const llvm::MCFixup *getPCRelHiFixup(const llvm::MCSpecifierExpr &Expr,
+                                     const llvm::MCFragment **DFOut);
+
+namespace llvm {
 
 class RISCVAsmBackend : public MCAsmBackend {
 protected:

@@ -305,6 +305,31 @@ void ScalarEnumerationTraits<COFF::RelocationTypesPPC>::enumeration(
   IO.enumFallback<Hex16>(Value);
 }
 
+void ScalarEnumerationTraits<COFF::RelocationTypeRISCV64>::enumeration(
+    IO &IO, COFF::RelocationTypeRISCV64 &Value) {
+  ECase(IMAGE_REL_RISCV64_ABSOLUTE);
+  ECase(IMAGE_REL_RISCV64_ADDR64);
+  ECase(IMAGE_REL_RISCV64_ADDR32);
+  ECase(IMAGE_REL_RISCV64_ADDR32NB);
+  ECase(IMAGE_REL_RISCV64_REL32);
+  ECase(IMAGE_REL_RISCV64_SECTION);
+  ECase(IMAGE_REL_RISCV64_SECREL);
+  ECase(IMAGE_REL_RISCV64_SECREL_HI20);
+  ECase(IMAGE_REL_RISCV64_SECREL_LO12I);
+  ECase(IMAGE_REL_RISCV64_SECREL_LO12S);
+  ECase(IMAGE_REL_RISCV64_BRANCH12);
+  ECase(IMAGE_REL_RISCV64_JAL20);
+  ECase(IMAGE_REL_RISCV64_CALL);
+  ECase(IMAGE_REL_RISCV64_PCREL32_I);
+  ECase(IMAGE_REL_RISCV64_PCREL32_S);
+  ECase(IMAGE_REL_RISCV64_PCREL_HI20);
+  ECase(IMAGE_REL_RISCV64_PCREL_LO12I);
+  ECase(IMAGE_REL_RISCV64_PCREL_LO12S);
+  ECase(IMAGE_REL_RISCV64_PAIR);
+  ECase(IMAGE_REL_RISCV64_ADDEND);
+  ECase(IMAGE_REL_RISCV64_TOKEN);
+}
+
 void ScalarEnumerationTraits<COFF::WindowsSubsystem>::enumeration(
     IO &IO, COFF::WindowsSubsystem &Value) {
   ECase(IMAGE_SUBSYSTEM_UNKNOWN);
@@ -525,6 +550,10 @@ void MappingTraits<COFFYAML::Relocation>::mapping(IO &IO,
     IO.mapRequired("Type", NT->Type);
   } else if (H.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC) {
     MappingNormalization<NType<COFF::RelocationTypesPPC>, uint16_t> NT(IO, Rel.Type);
+    IO.mapRequired("Type", NT->Type);
+  } else if (H.Machine == COFF::IMAGE_FILE_MACHINE_RISCV64) {
+    MappingNormalization<NType<COFF::RelocationTypeRISCV64>, uint16_t> NT(
+        IO, Rel.Type);
     IO.mapRequired("Type", NT->Type);
   } else {
     IO.mapRequired("Type", Rel.Type);

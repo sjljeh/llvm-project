@@ -221,6 +221,20 @@ raw_ostream &llvm::pdb::operator<<(raw_ostream &OS,
     default:
       break;
     }
+  } else if (CpuReg.Cpu == llvm::codeview::CPUType::RISCV64) {
+    switch (CpuReg.Reg) {
+#define CV_REGISTERS_RISCV64
+#define CV_REGISTER(name, val)                                                 \
+  case codeview::RegisterId::name:                                             \
+    OS << #name;                                                               \
+    return OS;
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_RISCV64
+
+    default:
+      break;
+    }
   } else {
     switch (CpuReg.Reg) {
 #define CV_REGISTERS_X86
@@ -408,6 +422,7 @@ raw_ostream &llvm::pdb::operator<<(raw_ostream &OS,
     CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, PowerPC, OS)
     CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, PowerPCFP, OS)
     CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, R4000, OS)
+    CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, RiscV64, OS)
     CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, SH3, OS)
     CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, SH3DSP, OS)
     CASE_OUTPUT_ENUM_CLASS_NAME(PDB_Machine, SH4, OS)

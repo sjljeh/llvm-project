@@ -1010,7 +1010,10 @@ static Triple::ObjectFormatType getDefaultFormat(const Triple &T) {
       return Triple::COFF;
     return Triple::ELF;
   case Triple::riscv32:
+    return T.isOSDarwin() ? Triple::MachO : Triple::ELF;
   case Triple::riscv64:
+    if (T.isOSWindowsOrUEFI())
+      return Triple::COFF;
     return T.isOSDarwin() ? Triple::MachO : Triple::ELF;
   case Triple::ia64:
     return T.isOSWindowsOrUEFI() ? Triple::COFF : Triple::ELF;
@@ -2632,11 +2635,14 @@ Reloc::Model Triple::getDefaultRelocModel() const {
   case Triple::armeb:
   case Triple::thumb:
   case Triple::thumbeb:
+    return isOSBinFormatMachO() ? Reloc::PIC_ : Reloc::Static;
   case Triple::riscv32:
   case Triple::riscv64:
   case Triple::riscv32be:
   case Triple::riscv64be:
-    return isOSBinFormatMachO() ? Reloc::PIC_ : Reloc::Static;
+    return (isOSBinFormatMachO() || isOSWindows() || isOSBinFormatCOFF())
+               ? Reloc::PIC_
+               : Reloc::Static;
   case Triple::ppc:
   case Triple::ppcle:
   case Triple::ppc64le:

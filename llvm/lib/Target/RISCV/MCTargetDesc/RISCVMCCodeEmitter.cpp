@@ -150,6 +150,8 @@ static void addFixup(SmallVectorImpl<MCFixup> &Fixups, uint32_t Offset,
   case RISCV::fixup_riscv_rvc_branch:
   case RISCV::fixup_riscv_call:
   case RISCV::fixup_riscv_call_plt:
+  case RISCV::fixup_riscv_pcrel32_i:
+  case RISCV::fixup_riscv_pcrel32_s:
   case RISCV::fixup_riscv_qc_e_branch:
   case RISCV::fixup_riscv_qc_e_call_plt:
   case RISCV::fixup_riscv_nds_branch_10:
@@ -314,7 +316,8 @@ void RISCVMCCodeEmitter::expandAddTPRel(const MCInst &MI,
          "Expected tprel_add relocation on TP-relative symbol");
 
   addFixup(Fixups, 0, Expr, ELF::R_RISCV_TPREL_ADD);
-  if (STI.hasFeature(RISCV::FeatureRelax))
+  if (STI.hasFeature(RISCV::FeatureRelax) &&
+      !STI.getTargetTriple().isOSBinFormatCOFF())
     Fixups.back().setLinkerRelaxable();
 
   // Emit a normal ADD instruction with the given operands.
@@ -554,7 +557,8 @@ void RISCVMCCodeEmitter::expandPseudoQCAccess(
   // Only emit the qc.access fixup if linker relaxation is enabled. The pass has
   // already checked for this before using the Pseudos, but the user may have
   // written the instructions directly in assembly.
-  if (!STI.hasFeature(RISCV::FeatureRelax))
+  if (!STI.hasFeature(RISCV::FeatureRelax) ||
+      STI.getTargetTriple().isOSBinFormatCOFF())
     return;
 
   const MCOperand &AccessSymbol = MI.getOperand(3);
@@ -783,7 +787,8 @@ RISCVMCCodeEmitter::getImmOpValueZibi(const MCInst &MI, unsigned OpNo,
 uint64_t RISCVMCCodeEmitter::getImmOpValue(const MCInst &MI, unsigned OpNo,
                                            SmallVectorImpl<MCFixup> &Fixups,
                                            const MCSubtargetInfo &STI) const {
-  bool EnableRelax = STI.hasFeature(RISCV::FeatureRelax);
+  bool EnableRelax = STI.hasFeature(RISCV::FeatureRelax) &&
+                     !STI.getTargetTriple().isOSBinFormatCOFF();
   const MCOperand &MO = MI.getOperand(OpNo);
 
   MCInstrDesc const &Desc = MCII.get(MI.getOpcode());
@@ -871,6 +876,17 @@ uint64_t RISCVMCCodeEmitter::getImmOpValue(const MCInst &MI, unsigned OpNo,
       else
         llvm_unreachable("VK_TPREL_LO used with unexpected instruction format");
       RelaxCandidate = true;
+      break;
+    case RISCV::S_SECREL_HI:
+      FixupKind = RISCV::fixup_riscv_secrel_hi20;
+      break;
+    case RISCV::S_SECREL_LO:
+      if (MIFrm == RISCVII::InstFormatI)
+        FixupKind = RISCV::fixup_riscv_secrel_lo12_i;
+      else if (MIFrm == RISCVII::InstFormatS)
+        FixupKind = RISCV::fixup_riscv_secrel_lo12_s;
+      else
+        llvm_unreachable("S_SECREL_LO used with unexpected instruction format");
       break;
     case RISCV::S_CALL_PLT:
       if (Ctx.getTargetTriple().isOSBinFormatMachO()) {

@@ -46,6 +46,7 @@ template <> struct ScalarEnumerationTraits<llvm::pdb::PDB_Machine> {
     io.enumCase(Value, "PowerPC", PDB_Machine::PowerPC);
     io.enumCase(Value, "PowerPCFP", PDB_Machine::PowerPCFP);
     io.enumCase(Value, "R4000", PDB_Machine::R4000);
+    io.enumCase(Value, "RiscV64", PDB_Machine::RiscV64);
     io.enumCase(Value, "SH3", PDB_Machine::SH3);
     io.enumCase(Value, "SH3DSP", PDB_Machine::SH3DSP);
     io.enumCase(Value, "SH4", PDB_Machine::SH4);
