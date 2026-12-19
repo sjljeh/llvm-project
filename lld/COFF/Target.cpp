@@ -1317,6 +1317,399 @@ public:
   }
 };
 
+static uint16_t getAlphaRefQ3(uint64_t v) {
+  return ((v + 0x80008000ULL) >> 32) & 0xffff;
+}
+
+static uint16_t getAlphaRefQ2(uint64_t v) {
+  return ((v + 0x8000) >> 16) & 0xffff;
+}
+
+static uint16_t getAlphaRefQ1(uint64_t v) { return v & 0xffff; }
+
+static void applyAlphaBranch(uint8_t *off, uint64_t s, uint64_t p) {
+  uint32_t inst = read32le(off);
+  int64_t addend = SignExtend64<21>(inst & 0x1fffff) * 4;
+  int64_t v = int64_t(s) + addend - int64_t(p) - 4;
+  if (v & 3) {
+    error("Alpha branch target is not 4-byte aligned");
+    return;
+  }
+  int64_t disp = v >> 2;
+  if (!isInt<21>(disp)) {
+    error("Alpha branch relocation out of range");
+    return;
+  }
+  write32le(off, (inst & 0xffe00000) | (uint32_t(disp) & 0x1fffff));
+}
+
+static std::optional<int32_t>
+getAlphaMatchOffset(const SectionChunk &sec, const coff_relocation &rel,
+                    bool is64, bool reportError = true) {
+  ArrayRef<coff_relocation> relocs = sec.getRelocs();
+  const coff_relocation *next = &rel + 1;
+  int32_t disp = 0;
+  if (&rel >= relocs.data() && next < relocs.end() &&
+      next->Type == IMAGE_REL_ALPHA_MATCH) {
+    disp = static_cast<int32_t>(next->SymbolTableIndex);
+  } else if (!is64 && &rel >= relocs.data() &&
+             (next >= relocs.end() ||
+              next->Type == IMAGE_REL_ALPHA_ABSOLUTE ||
+              next->VirtualAddress != rel.VirtualAddress)) {
+    // Legacy 32-bit Alpha COFF objects may omit MATCH (or pair with ABSOLUTE)
+    // when the low instruction immediately follows ldah at +4.
+    disp = 4;
+  } else {
+    if (reportError)
+      error("Alpha INLINE_REFLONG relocation without matching MATCH "
+            "relocation in " +
+            toString(sec.file));
+    return std::nullopt;
+  }
+  int64_t lowAddr = int64_t(rel.VirtualAddress) + disp;
+  if ((disp & 3) != 0 || lowAddr < 0 ||
+      uint64_t(lowAddr) + 4 > sec.getSize()) {
+    if (reportError)
+      error("Alpha MATCH relocation displacement out of range in " +
+            toString(sec.file));
+    return std::nullopt;
+  }
+  return disp;
+}
+
+static void applyRelAlpha(COFFLinkerContext &ctx, const TargetInfo &target,
+                          const SectionChunk &sec, uint8_t *off,
+                          const coff_relocation &rel, OutputSection *os,
+                          uint64_t s, uint64_t p, uint64_t imageBase,
+                          bool is64) {
+  switch (rel.Type) {
+  case IMAGE_REL_ALPHA_ABSOLUTE:
+  case IMAGE_REL_ALPHA_LITUSE:
+  case IMAGE_REL_ALPHA_PAIR:
+  case IMAGE_REL_ALPHA_MATCH:
+    break;
+  case IMAGE_REL_ALPHA_REFLONG:
+    add32(off, s + imageBase);
+    break;
+  case IMAGE_REL_ALPHA_REFQUAD:
+    if (is64) {
+      add64(off, s + imageBase);
+    } else {
+      // On 32-bit Windows Alpha, REFQUAD sign-extends the 32-bit virtual
+      // address to canonical 64-bit form.
+      int32_t v = static_cast<int32_t>(s + imageBase + read64le(off));
+      write64le(off, static_cast<uint64_t>(static_cast<int64_t>(v)));
+    }
+    break;
+  case IMAGE_REL_ALPHA_GPREL32:
+    if (!ctx.alphaGlobalPointerRVA || s < ctx.alphaSmallDataStartRVA ||
+        s >= ctx.alphaSmallDataEndRVA) {
+      error("Alpha GP-relative relocation target is not in .sdata");
+      break;
+    }
+    add32(off, s - *ctx.alphaGlobalPointerRVA);
+    break;
+  case IMAGE_REL_ALPHA_LITERAL: {
+    if (!ctx.alphaGlobalPointerRVA || s < ctx.alphaSmallDataStartRVA ||
+        s >= ctx.alphaSmallDataEndRVA) {
+      error("Alpha literal relocation target is not in .sdata");
+      break;
+    }
+    int64_t value = SignExtend64<16>(read16le(off)) + int64_t(s) -
+                    int64_t(*ctx.alphaGlobalPointerRVA);
+    if (!isInt<16>(value)) {
+      error("Alpha literal relocation out of range");
+      break;
+    }
+    write16le(off, value);
+    break;
+  }
+  case IMAGE_REL_ALPHA_GPDISP: {
+    if (!ctx.alphaGlobalPointerRVA) {
+      error("Alpha GPDISP relocation without global pointer in " +
+            toString(sec.file));
+      break;
+    }
+    uint32_t pairOff = rel.SymbolTableIndex;
+    if (pairOff == 0 || (pairOff & 3) != 0 ||
+        uint64_t(rel.VirtualAddress) + pairOff + 4 > sec.getSize()) {
+      error("Alpha GPDISP relocation pair offset out of range in " +
+            toString(sec.file));
+      break;
+    }
+    uint8_t *loOff = off + pairOff;
+    int64_t addend = (SignExtend64<16>(read16le(off)) << 16) +
+                     SignExtend64<16>(read16le(loOff));
+    int64_t v = int64_t(*ctx.alphaGlobalPointerRVA) - int64_t(p) + addend;
+    if (!isInt<32>(v) || !isInt<32>(v + 0x8000)) {
+      error("Alpha GPDISP relocation out of range in " + toString(sec.file));
+      break;
+    }
+    write16le(off, ((uint64_t(v) + 0x8000) >> 16) & 0xffff);
+    write16le(loOff, uint64_t(v) & 0xffff);
+    break;
+  }
+  case IMAGE_REL_ALPHA_BRADDR:
+    applyAlphaBranch(off, s, p);
+    break;
+  case IMAGE_REL_ALPHA_HINT: {
+    uint32_t inst = read32le(off);
+    int64_t addend = SignExtend64<14>(inst & 0x3fff) * 4;
+    int64_t disp = (int64_t(s) + addend - int64_t(p) - 4) >> 2;
+    write32le(off, (inst & 0xffffc000) | (uint32_t(disp) & 0x3fff));
+    break;
+  }
+  case IMAGE_REL_ALPHA_INLINE_REFLONG: {
+    std::optional<int32_t> matchDisp = getAlphaMatchOffset(sec, rel, is64);
+    if (!matchDisp)
+      break;
+    uint8_t *loOff = off + *matchDisp;
+    int64_t v = int64_t(s + imageBase +
+                        (uint64_t(SignExtend64<16>(read16le(off))) << 16)) +
+                SignExtend64<16>(read16le(loOff));
+    if (!is64)
+      v = SignExtend64<32>(v);
+    if (!isInt<32>(v) || !isInt<32>(v + 0x8000)) {
+      error("Alpha INLINE_REFLONG relocation out of range in " +
+            toString(sec.file));
+      break;
+    }
+    write16le(off, ((uint64_t(v) + 0x8000) >> 16) & 0xffff);
+    write16le(loOff, uint64_t(v) & 0xffff);
+    break;
+  }
+  case IMAGE_REL_ALPHA_REFHI: {
+    int64_t v = int64_t(s + imageBase +
+                        (uint64_t(SignExtend64<16>(read16le(off))) << 16)) +
+                target.getPairAddend(sec, rel);
+    if (!is64)
+      v = SignExtend64<32>(v);
+    if (!isInt<32>(v) || !isInt<32>(v + 0x8000)) {
+      error("Alpha REFHI relocation out of range in " + toString(sec.file));
+      break;
+    }
+    write16le(off, ((uint64_t(v) + 0x8000) >> 16) & 0xffff);
+    break;
+  }
+  case IMAGE_REL_ALPHA_REFLO:
+    write16le(off, (s + imageBase + SignExtend64<16>(read16le(off))) & 0xffff);
+    break;
+  case IMAGE_REL_ALPHA_REFQ3: {
+    uint64_t v = s + imageBase +
+                 (uint64_t(SignExtend64<16>(read16le(off))) << 32) +
+                 target.getPairAddend(sec, rel);
+    write16le(off, getAlphaRefQ3(v));
+    break;
+  }
+  case IMAGE_REL_ALPHA_REFQ2: {
+    uint64_t v = s + imageBase +
+                 (uint64_t(SignExtend64<16>(read16le(off))) << 16) +
+                 target.getPairAddend(sec, rel);
+    write16le(off, getAlphaRefQ2(v));
+    break;
+  }
+  case IMAGE_REL_ALPHA_REFQ1:
+    write16le(off,
+              getAlphaRefQ1(s + imageBase + SignExtend64<16>(read16le(off))));
+    break;
+  case IMAGE_REL_ALPHA_REFLONGNB:
+    add32(off, s);
+    break;
+  case IMAGE_REL_ALPHA_SECTION:
+    applySecIdx(off, os, ctx.outputSections.size());
+    break;
+  case IMAGE_REL_ALPHA_SECREL:
+    applySecRel(&sec, off, os, s);
+    break;
+  case IMAGE_REL_ALPHA_SECRELLO:
+    if (checkSecRel(&sec, os)) {
+      uint64_t secRel = s - os->getRVA();
+      write16le(off, (secRel + SignExtend64<16>(read16le(off))) & 0xffff);
+    }
+    break;
+  case IMAGE_REL_ALPHA_SECRELHI:
+    if (checkSecRel(&sec, os)) {
+      uint64_t v = (s - os->getRVA()) +
+                   (uint64_t(SignExtend64<16>(read16le(off))) << 16) +
+                   target.getPairAddend(sec, rel);
+      write16le(off, ((v + 0x8000) >> 16) & 0xffff);
+    }
+    break;
+  case IMAGE_REL_ALPHA_GPRELLO: {
+    if (!ctx.alphaGlobalPointerRVA) {
+      error("Alpha GP-relative relocation without global pointer in " +
+            toString(sec.file));
+      break;
+    }
+    int64_t v = int64_t(s) - int64_t(*ctx.alphaGlobalPointerRVA) +
+                SignExtend64<16>(read16le(off));
+    write16le(off, uint64_t(v) & 0xffff);
+    break;
+  }
+  case IMAGE_REL_ALPHA_GPRELHI: {
+    if (!ctx.alphaGlobalPointerRVA) {
+      error("Alpha GP-relative relocation without global pointer in " +
+            toString(sec.file));
+      break;
+    }
+    int64_t v = int64_t(s) - int64_t(*ctx.alphaGlobalPointerRVA) +
+                (SignExtend64<16>(read16le(off)) << 16) +
+                target.getPairAddend(sec, rel);
+    write16le(off, ((uint64_t(v) + 0x8000) >> 16) & 0xffff);
+    break;
+  }
+  default:
+    error("unsupported relocation type 0x" + Twine::utohexstr(rel.Type) +
+          " in " + toString(sec.file));
+  }
+}
+
+static BaserelInfo makeBaserel(const coff_relocation &rel, uint8_t type,
+                               uint16_t extra = 0, uint16_t extra2 = 0) {
+  return {rel.VirtualAddress, type, extra, extra2};
+}
+
+static std::optional<BaserelInfo>
+getBaserelAlpha(COFFLinkerContext &ctx, const TargetInfo &target,
+                const SectionChunk &sec, const coff_relocation &rel,
+                uint64_t targetRVA, std::optional<uint16_t> relocationValue,
+                bool is64) {
+  switch (rel.Type) {
+  case IMAGE_REL_ALPHA_REFLONG:
+    return makeBaserel(rel, IMAGE_REL_BASED_HIGHLOW);
+  case IMAGE_REL_ALPHA_REFQUAD:
+    return makeBaserel(rel, is64 ? IMAGE_REL_BASED_DIR64
+                                 : IMAGE_REL_BASED_HIGHLOW);
+  case IMAGE_REL_ALPHA_REFHI: {
+    if (!relocationValue)
+      return std::nullopt;
+    uint64_t v = targetRVA + ctx.config.imageBase +
+                 (uint64_t(SignExtend64<16>(*relocationValue)) << 16) +
+                 target.getPairAddend(sec, rel);
+    return makeBaserel(rel, IMAGE_REL_BASED_HIGHADJ, v & 0xffff);
+  }
+  case IMAGE_REL_ALPHA_REFLO:
+    return makeBaserel(rel, IMAGE_REL_BASED_LOW);
+  case IMAGE_REL_ALPHA_REFQ3: {
+    if (!relocationValue)
+      return std::nullopt;
+    uint64_t v = targetRVA + ctx.config.imageBase +
+                 (uint64_t(SignExtend64<16>(*relocationValue)) << 32) +
+                 target.getPairAddend(sec, rel);
+    return makeBaserel(rel, IMAGE_REL_BASED_HIGH3ADJ, v & 0xffff,
+                       (v >> 16) & 0xffff);
+  }
+  case IMAGE_REL_ALPHA_REFQ2: {
+    if (!relocationValue)
+      return std::nullopt;
+    uint64_t v = targetRVA + ctx.config.imageBase +
+                 (uint64_t(SignExtend64<16>(*relocationValue)) << 16) +
+                 target.getPairAddend(sec, rel);
+    return makeBaserel(rel, IMAGE_REL_BASED_HIGHADJ, v & 0xffff);
+  }
+  case IMAGE_REL_ALPHA_REFQ1:
+    return makeBaserel(rel, IMAGE_REL_BASED_LOW);
+  default:
+    return std::nullopt;
+  }
+}
+
+class AlphaTargetInfo final : public TargetInfo {
+  bool is64;
+
+public:
+  AlphaTargetInfo(COFFLinkerContext &ctx, bool is64)
+      : TargetInfo(ctx), is64(is64) {}
+
+  bool isMetadataRelocation(const coff_relocation &rel) const override {
+    return rel.Type == IMAGE_REL_ALPHA_ABSOLUTE ||
+           rel.Type == IMAGE_REL_ALPHA_PAIR ||
+           rel.Type == IMAGE_REL_ALPHA_LITUSE ||
+           rel.Type == IMAGE_REL_ALPHA_MATCH;
+  }
+
+  bool isAddendRelocation(const coff_relocation &rel) const override {
+    return isMetadataRelocation(rel) || rel.Type == IMAGE_REL_ALPHA_GPDISP;
+  }
+
+  int64_t getPairAddend(const SectionChunk &sec,
+                        const coff_relocation &rel) const override {
+    bool isRefQ3 = rel.Type == IMAGE_REL_ALPHA_REFQ3;
+    assert(rel.Type == IMAGE_REL_ALPHA_REFHI ||
+           rel.Type == IMAGE_REL_ALPHA_REFQ2 || isRefQ3 ||
+           rel.Type == IMAGE_REL_ALPHA_SECRELHI ||
+           rel.Type == IMAGE_REL_ALPHA_GPRELHI);
+    ArrayRef<coff_relocation> relocs = sec.getRelocs();
+    if (&rel >= relocs.data() && &rel < relocs.end()) {
+      for (const coff_relocation *p = &rel + 1;
+           p < relocs.end() && p->VirtualAddress == rel.VirtualAddress; ++p)
+        if (p->Type == IMAGE_REL_ALPHA_PAIR)
+          return isRefQ3 ? SignExtend64<32>(p->SymbolTableIndex)
+                         : SignExtend64<16>(p->SymbolTableIndex & 0xffff);
+      for (const coff_relocation *p = &rel;
+           p > relocs.data() && (p - 1)->VirtualAddress == rel.VirtualAddress;
+           --p)
+        if ((p - 1)->Type == IMAGE_REL_ALPHA_PAIR)
+          return isRefQ3 ? SignExtend64<32>((p - 1)->SymbolTableIndex)
+                         : SignExtend64<16>((p - 1)->SymbolTableIndex & 0xffff);
+    }
+    // Older Alpha SDK objects may omit PAIR on REFQ3/REFQ2 when addend is 0.
+    if (rel.Type == IMAGE_REL_ALPHA_REFQ3 || rel.Type == IMAGE_REL_ALPHA_REFQ2)
+      return 0;
+
+    const char *name = "REFHI";
+    if (rel.Type == IMAGE_REL_ALPHA_SECRELHI)
+      name = "SECRELHI";
+    else if (rel.Type == IMAGE_REL_ALPHA_GPRELHI)
+      name = "GPRELHI";
+    error(Twine("Alpha ") + name +
+          " relocation without matching PAIR relocation in " +
+          toString(sec.file));
+    return 0;
+  }
+
+  void applyRelocation(const SectionChunk &sec, uint8_t *off,
+                       const coff_relocation &rel, OutputSection *os,
+                       uint64_t s, uint64_t p) const override {
+    applyRelAlpha(ctx, *this, sec, off, rel, os, s, p, ctx.config.imageBase,
+                  is64);
+  }
+
+  std::optional<BaserelInfo>
+  getBaserel(const SectionChunk &sec, const coff_relocation &rel,
+             uint64_t targetRVA,
+             std::optional<uint16_t> relocationValue) const override {
+    return getBaserelAlpha(ctx, *this, sec, rel, targetRVA, relocationValue,
+                           is64);
+  }
+
+  void appendBaserels(const SectionChunk &sec, const coff_relocation &rel,
+                      uint64_t targetRVA,
+                      std::optional<uint16_t> relocationValue,
+                      SmallVectorImpl<BaserelInfo> &out) const override {
+    if (rel.Type == IMAGE_REL_ALPHA_INLINE_REFLONG) {
+      if (!relocationValue)
+        return;
+      std::optional<int32_t> matchDisp =
+          getAlphaMatchOffset(sec, rel, is64, /*reportError=*/false);
+      if (!matchDisp)
+        return;
+      uint32_t lowAddr = static_cast<uint32_t>(rel.VirtualAddress + *matchDisp);
+      ArrayRef<uint8_t> data = sec.getContents();
+      if (lowAddr + sizeof(uint16_t) > data.size())
+        return;
+      uint16_t lowVal = read16le(data.data() + lowAddr);
+      uint64_t v = targetRVA + ctx.config.imageBase +
+                   (uint64_t(SignExtend64<16>(*relocationValue)) << 16) +
+                   SignExtend64<16>(lowVal);
+      out.push_back(makeBaserel(rel, IMAGE_REL_BASED_HIGHADJ, v & 0xffff));
+      out.push_back({lowAddr, IMAGE_REL_BASED_LOW});
+      return;
+    }
+    TargetInfo::appendBaserels(sec, rel, targetRVA, relocationValue, out);
+  }
+};
+
 } // namespace
 
 std::unique_ptr<TargetInfo> createTargetInfo(COFFLinkerContext &ctx,
@@ -1332,6 +1725,10 @@ std::unique_ptr<TargetInfo> createTargetInfo(COFFLinkerContext &ctx,
   case ARM64EC:
   case ARM64X:
     return std::make_unique<ARM64TargetInfo>(ctx);
+  case IMAGE_FILE_MACHINE_ALPHA:
+    return std::make_unique<AlphaTargetInfo>(ctx, /*is64=*/false);
+  case IMAGE_FILE_MACHINE_ALPHA64:
+    return std::make_unique<AlphaTargetInfo>(ctx, /*is64=*/true);
   case IMAGE_FILE_MACHINE_R4000:
     return std::make_unique<MIPSTargetInfo>(ctx);
   case IMAGE_FILE_MACHINE_POWERPC:

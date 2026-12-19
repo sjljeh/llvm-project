@@ -660,7 +660,14 @@ void ObjFile::initializeSymbols() {
   for (uint32_t i = 0; i < numSymbols; ++i) {
     COFFSymbolRef coffSym = check(coffObj->getSymbol(i));
     bool prevailingComdat;
-    if (coffSym.isUndefined()) {
+    if (isAnyAlpha(getMachineType()) &&
+        !coffSym.isExternal() &&
+        coffSym.getSectionNumber() == COFF::IMAGE_SYM_UNDEFINED &&
+        coffSym.getValue() == 0 && coffSym.getNumberOfAuxSymbols() == 0 &&
+        !coffSym.isSection()) {
+      // Legacy Alpha64 objects can contain stale static undefined records.
+      symbols[i] = nullptr;
+    } else if (coffSym.isUndefined()) {
       symbols[i] = createUndefined(coffSym, false);
     } else if (coffSym.isWeakExternal()) {
       auto aux = coffSym.getAux<coff_aux_weak_external>();
@@ -929,7 +936,7 @@ std::optional<Symbol *> ObjFile::createDefined(
   auto getName = [&]() { return check(coffObj->getSymbolName(sym)); };
 
   if (sym.isCommon()) {
-    auto *c = make<CommonChunk>(sym);
+    auto *c = make<CommonChunk>(symtab.ctx, sym);
     chunks.push_back(c);
     return symtab.addCommon(this, getName(), sym.getValue(), sym.getGeneric(),
                             c);
@@ -1018,15 +1025,19 @@ std::optional<Symbol *> ObjFile::createDefined(
       prevailing = true;
     }
 
-    if (def->Selection < (int)IMAGE_COMDAT_SELECT_NODUPLICATES ||
+    COMDATType selection =
+        (isAnyAlpha(getMachineType()) && !sym.isExternal() &&
+         def->Selection == 0)
+            ? IMAGE_COMDAT_SELECT_NODUPLICATES
+            : (COMDATType)def->Selection;
+    if (selection < IMAGE_COMDAT_SELECT_NODUPLICATES ||
         // Intentionally ends at IMAGE_COMDAT_SELECT_LARGEST: link.exe
         // doesn't understand IMAGE_COMDAT_SELECT_NEWEST either.
-        def->Selection > (int)IMAGE_COMDAT_SELECT_LARGEST) {
+        selection > IMAGE_COMDAT_SELECT_LARGEST) {
       Fatal(ctx) << "unknown comdat type "
                  << std::to_string((int)def->Selection) << " for " << getName()
                  << " in " << toString(this);
     }
-    COMDATType selection = (COMDATType)def->Selection;
 
     if (leader->isCOMDAT)
       handleComdatSelection(sym, selection, prevailing, leader, def);
@@ -1067,7 +1078,8 @@ ArrayRef<uint8_t> ObjFile::getDebugSection(StringRef secName) {
     ArrayRef<uint8_t> contents = sec->getContents();
     // Legacy PowerPC COFF libraries may carry CodeView C7 streams (signature 1)
     // which LLD does not consume; skip them quietly during linking.
-    if (getMachineType() == IMAGE_FILE_MACHINE_POWERPC &&
+    if ((getMachineType() == IMAGE_FILE_MACHINE_POWERPC ||
+         isAnyAlpha(getMachineType())) &&
         contents.size() >= sizeof(uint32_t) &&
         support::endian::read32le(contents.data()) == 1)
       return {};
@@ -1379,6 +1391,10 @@ ImportThunkChunk *ImportFile::makeImportThunk() {
     return make<ImportThunkChunkARM64>(symtab.ctx, impSym, ARM64);
   case ARMNT:
     return make<ImportThunkChunkARM>(symtab.ctx, impSym);
+  case IMAGE_FILE_MACHINE_ALPHA:
+    return make<ImportThunkChunkAlpha>(symtab.ctx, impSym);
+  case IMAGE_FILE_MACHINE_ALPHA64:
+    return make<ImportThunkChunkAlpha64>(symtab.ctx, impSym);
   case IMAGE_FILE_MACHINE_R4000:
     return make<ImportThunkChunkMIPS>(symtab.ctx, impSym);
   case IMAGE_FILE_MACHINE_POWERPC:
@@ -1631,6 +1647,10 @@ MachineTypes BitcodeFile::getMachineType(const llvm::lto::InputFile *obj) {
   case Triple::arm:
   case Triple::thumb:
     return ARMNT;
+  case Triple::alpha32:
+    return IMAGE_FILE_MACHINE_ALPHA;
+  case Triple::alpha:
+    return IMAGE_FILE_MACHINE_ALPHA64;
   case Triple::mipsel:
     return IMAGE_FILE_MACHINE_R4000;
   case Triple::ppcle:
