@@ -11,6 +11,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "WinException.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/Dwarf.h"
@@ -20,9 +22,12 @@
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/CodeGen/TargetLowering.h"
+#include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/CodeGen/WinEHFuncInfo.h"
+#include "llvm/IR/AsyncEH.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCContext.h"
@@ -31,6 +36,14 @@
 #include "llvm/Target/TargetLoweringObjectFile.h"
 #include "llvm/Target/TargetMachine.h"
 using namespace llvm;
+
+static bool isLegacyMSVCCXXPersonality(const Function &F) {
+  if (!F.hasPersonalityFn())
+    return false;
+  const auto *PerFn =
+      dyn_cast<Function>(F.getPersonalityFn()->stripPointerCasts());
+  return PerFn && isLegacyMSVCCXXPersonalityName(PerFn->getName());
+}
 
 WinException::WinException(AsmPrinter *A) : EHStreamer(A) {
   // MSVC's EH tables are always composed of 32-bit words. All known
@@ -60,9 +73,134 @@ void WinException::endModule() {
   }
 }
 
+/// Return target-supplied /GS unwind handler metadata when the function's
+/// unwind handler can validate the stack protector cookie (__GSHandlerCheck*).
+std::optional<TargetFrameLowering::WinGSHandlerInfo>
+WinException::getWin64GSHandlerInfo(const MachineFunction &MF) {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  const Triple &TT = Asm->TM.getTargetTriple();
+  // Only MSVC and Windows-Itanium CRTs use __security_cookie and provide
+  // __GSHandlerCheck*; MinGW uses __stack_chk_guard / __stack_chk_fail.
+  if ((!TT.isWindowsMSVCEnvironment() && !TT.isWindowsItaniumEnvironment()) ||
+      !MF.usesWindowsUnwindInfo() ||
+      (!MF.hasWinCFI() || !MF.needsWinCFI()) ||
+      !MFI.hasStackProtectorIndex())
+    return std::nullopt;
+  const Function &F = MF.getFunction();
+  bool IsFH4 = false;
+  if (F.hasPersonalityFn()) {
+    EHPersonality Per =
+        classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
+    if (Per != EHPersonality::MSVC_TableSEH && Per != EHPersonality::MSVC_CXX)
+      return std::nullopt;
+    IsFH4 = Per == EHPersonality::MSVC_CXX &&
+            isMSVCXXFrameHandler4(F.getPersonalityFn());
+  }
+  const TargetFrameLowering *TFI = MF.getSubtarget().getFrameLowering();
+  auto Info = TFI->getWinGSHandlerInfo(MF);
+  if (!Info || (IsFH4 && !Info->SupportsFH4GS))
+    return std::nullopt;
+  return Info;
+}
+
+const MCSymbol *WinException::getWin64GSHandlerSymbol(StringRef Name) {
+  if (Asm->TM.getTargetTriple().isWindowsArm64EC()) {
+    SmallString<32> ECName("#");
+    ECName += Name;
+    return Asm->OutContext.getOrCreateSymbol(ECName);
+  }
+  return Asm->OutContext.getOrCreateSymbol(Name);
+}
+
+/// Return true if \p F carries the MSVC C++ EH noexcept metadata attribute.
+static bool hasMSVCXXNoexceptAttr(const Function &F) {
+  return F.hasFnAttribute(MSVCXXNoexceptAttr);
+}
+
+/// Return the /GS-checking variant of the function's language handler:
+/// __GSHandlerCheck, __GSHandlerCheck_SEH (__C_specific_handler),
+/// __GSHandlerCheck_SEH_noexcept (__C_specific_handler_noexcept),
+/// __GSHandlerCheck_EH (__CxxFrameHandler3), or
+/// __GSHandlerCheck_EH4 (__CxxFrameHandler4).
+const MCSymbol *WinException::getWin64GSHandler(const Function &F) {
+  StringRef Name = "__GSHandlerCheck";
+  if (F.hasPersonalityFn()) {
+    EHPersonality Per =
+        classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
+    if (Per == EHPersonality::MSVC_TableSEH)
+      Name = isNoexceptSEHPersonality(F.getPersonalityFn())
+                 ? "__GSHandlerCheck_SEH_noexcept"
+                 : "__GSHandlerCheck_SEH";
+    else if (Per == EHPersonality::MSVC_CXX &&
+             isMSVCXXFrameHandler4(F.getPersonalityFn()))
+      Name = "__GSHandlerCheck_EH4";
+    else
+      Name = "__GSHandlerCheck_EH";
+  }
+  return getWin64GSHandlerSymbol(Name);
+}
+
+/// Emit Win64 GSHandlerData after the wrapped handler's own data.
+void WinException::emitWin64GSHandlerData() {
+  auto &OS = *Asm->OutStreamer;
+  const MachineFunction &MF = *Asm->MF;
+  if (!GSHandlerInfo->EmitHandlerFlags) {
+    if (OS.isVerboseAsm())
+      OS.AddComment("GS handler data (cookie offset)");
+    OS.emitInt32(static_cast<uint32_t>(GSHandlerInfo->CookieOffset));
+    return;
+  }
+
+  uint32_t GSFlags = 0;
+  bool HasActivePersonality =
+      CurrentFuncletUsesPersonality ||
+      (CurrentFuncletEntry == nullptr && shouldEmitPersonality);
+  if (HasActivePersonality) {
+    const Function &F = MF.getFunction();
+    EHPersonality Per =
+        classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
+    if (Per == EHPersonality::MSVC_CXX) {
+      const WinEHFuncInfo &FuncInfo = *MF.getWinEHFuncInfo();
+      bool IsExceptionHandler =
+          hasMSVCXXNoexceptAttr(F) ||
+          llvm::any_of(FuncInfo.TryBlockMap,
+                       [](const WinEHTryBlockMapEntry &Entry) {
+                         return Entry.Owner == nullptr;
+                       });
+      GSFlags = (IsExceptionHandler ? 0x1u : 0u) | 0x2u;
+    } else if (Per == EHPersonality::MSVC_TableSEH) {
+      if (isNoexceptSEHPersonality(F.getPersonalityFn()))
+        GSFlags |= 0x1u;
+      if (const WinEHFuncInfo *FuncInfo = MF.getWinEHFuncInfo()) {
+        for (const SEHUnwindMapEntry &UME : FuncInfo->SEHUnwindMap)
+          GSFlags |= UME.IsFinally ? 0x2u : 0x1u;
+      }
+    } else {
+      GSFlags = 0x3u;
+    }
+  }
+  if (GSHandlerInfo->AlignInfo)
+    GSFlags |= 0x4u; // GS_HAS_ALIGN
+
+  if (OS.isVerboseAsm())
+    OS.AddComment("GS handler data (cookie offset | flags)");
+  OS.emitInt32(static_cast<uint32_t>(GSHandlerInfo->CookieOffset) | GSFlags);
+  if (GSHandlerInfo->AlignInfo) {
+    auto [AlignedBaseOff, StackAlignVal] = *GSHandlerInfo->AlignInfo;
+    if (OS.isVerboseAsm())
+      OS.AddComment("GS aligned base offset");
+    OS.emitInt32(AlignedBaseOff);
+    if (OS.isVerboseAsm())
+      OS.AddComment("GS stack alignment");
+    OS.emitInt32(StackAlignVal);
+  }
+}
+
 void WinException::beginFunction(const MachineFunction *MF) {
   shouldEmitMoves = shouldEmitPersonality = shouldEmitLSDA = false;
+  EmittedInlineLSDA = false;
   HasExplicitWinCFIRanges = false;
+  GSHandlerInfo.reset();
 
   // If any landing pads survive, we need an EH table.
   bool hasLandingPads = !MF->getLandingPads().empty();
@@ -82,9 +220,26 @@ void WinException::beginFunction(const MachineFunction *MF) {
     Per = classifyEHPersonality(PerFn);
   }
 
-  bool forceEmitPersonality = F.hasPersonalityFn() &&
-                              !isNoOpWithoutInvoke(Per) &&
-                              F.needsUnwindTableEntry();
+  // A noexcept function using MSVC C++ EH metadata enforces termination even
+  // when it has no invokes or funclets, so force the personality whenever a
+  // potentially throwing call survives (even without uwtable). Call sites
+  // inside a noexcept (nounwind) function may carry a call-site nounwind
+  // attribute even when the callee can throw, so inspect the callee.
+  bool IsCXXNoexcept =
+      F.hasPersonalityFn() && hasMSVCXXNoexceptAttr(F) &&
+      ((Per == EHPersonality::MSVC_CXX && !isLegacyMSVCCXXPersonality(F)) ||
+       (Per == EHPersonality::MSVC_TableSEH &&
+        isNoexceptSEHPersonality(PerFn))) &&
+      llvm::any_of(F, [](const BasicBlock &BB) {
+        return llvm::any_of(BB, [](const Instruction &I) {
+          const auto *CB = dyn_cast<CallBase>(&I);
+          return CB && mayThrowInMSVCXXNoexcept(*CB);
+        });
+      });
+  bool forceEmitPersonality =
+      F.hasPersonalityFn() &&
+      (IsCXXNoexcept ||
+       (F.needsUnwindTableEntry() && !isNoOpWithoutInvoke(Per)));
 
   // A personality that is not a function, such as a null pointer, leaves PerFn
   // empty. Nothing downstream can emit a symbol for it, so gate both cases on
@@ -101,20 +256,28 @@ void WinException::beginFunction(const MachineFunction *MF) {
   // If we're not using CFI, we don't want the CFI or the personality, but we
   // might want EH tables if we had EH pads.
   if (!MF->usesWindowsUnwindInfo()) {
-    if (Per == EHPersonality::MSVC_X86SEH && !hasEHFunclets) {
-      // If this is 32-bit SEH and we don't have any funclets (really invokes),
-      // make sure we emit the parent offset label. Some unreferenced filter
-      // functions may still refer to it.
+    shouldEmitLSDA =
+        hasEHFunclets ||
+        (((Per == EHPersonality::MSVC_CXX &&
+           !isLegacyMSVCCXXPersonality(F)) ||
+          (Per == EHPersonality::MSVC_X86SEH &&
+           isNoexceptSEHPersonality(PerFn))) &&
+         hasMSVCXXNoexceptAttr(F));
+    if (Per == EHPersonality::MSVC_X86SEH && !hasEHFunclets &&
+        !shouldEmitLSDA) {
+      // If this is 32-bit SEH and we won't emit the LSDA (which emits the
+      // parent offset label), make sure we still emit the parent offset label
+      // because unreferenced filter functions may refer to it.
       const WinEHFuncInfo &FuncInfo = *MF->getWinEHFuncInfo();
       StringRef FLinkageName =
           GlobalValue::dropLLVMManglingEscape(MF->getFunction().getName());
       emitEHRegistrationOffsetLabel(FuncInfo, FLinkageName);
     }
-    shouldEmitLSDA = hasEHFunclets;
     shouldEmitPersonality = false;
     return;
   }
 
+  GSHandlerInfo = getWin64GSHandlerInfo(*MF);
   beginFunclet(MF->front(), Asm->CurrentFnSym);
 }
 
@@ -138,8 +301,14 @@ void WinException::endFunction(const MachineFunction *MF) {
 
   endFuncletImpl();
 
-  // endFunclet will emit the necessary .xdata tables for table-based SEH.
-  if (Per == EHPersonality::MSVC_TableSEH && MF->hasEHFunclets())
+  if (!MF->getEHContTargets().empty()) {
+    // Copy the function's EH continuation targets to a module-level list.
+    llvm::append_range(EHContTargets, MF->getEHContTargets());
+  }
+
+  // endFuncletImpl already emitted inline handler data inside .seh_handlerdata
+  // for table-based SEH and Itanium-style SEH.
+  if (EmittedInlineLSDA)
     return;
 
   if (shouldEmitPersonality || shouldEmitLSDA) {
@@ -152,29 +321,29 @@ void WinException::endFunction(const MachineFunction *MF) {
 
     // Emit the tables appropriate to the personality function in use. If we
     // don't recognize the personality, assume it uses an Itanium-style LSDA.
-    if (Per == EHPersonality::MSVC_TableSEH)
+    if (Per == EHPersonality::MSVC_TableSEH) {
       emitCSpecificHandlerTable(MF);
-    else if (Per == EHPersonality::MSVC_X86SEH)
+      if (GSHandlerInfo)
+        emitWin64GSHandlerData();
+    } else if (Per == EHPersonality::MSVC_X86SEH)
       emitExceptHandlerTable(MF);
-    else if (Per == EHPersonality::MSVC_CXX)
-      emitCXXFrameHandler3Table(MF);
-    else if (Per == EHPersonality::CoreCLR)
+    else if (Per == EHPersonality::MSVC_CXX) {
+      if (isMSVCXXFrameHandler4(F.getPersonalityFn()))
+        emitCXXFrameHandler4Table(MF);
+      else
+        emitCXXFrameHandler3Table(MF);
+    } else if (Per == EHPersonality::CoreCLR)
       emitCLRExceptionTable(MF);
     else
       emitExceptionTable();
 
     Asm->OutStreamer->popSection();
   }
-
-  if (!MF->getEHContTargets().empty()) {
-    // Copy the function's EH Continuation targets to a module-level list.
-    llvm::append_range(EHContTargets, MF->getEHContTargets());
-  }
 }
 
 /// Retrieve the MCSymbol for a GlobalValue or MachineBasicBlock.
-static MCSymbol *getMCSymbolForMBB(AsmPrinter *Asm,
-                                   const MachineBasicBlock *MBB) {
+MCSymbol *WinException::getMCSymbolForMBB(AsmPrinter *Asm,
+                                          const MachineBasicBlock *MBB) {
   if (!MBB)
     return nullptr;
 
@@ -190,6 +359,28 @@ static MCSymbol *getMCSymbolForMBB(AsmPrinter *Asm,
   return Ctx.getOrCreateSymbol("?" + HandlerPrefix + "$" +
                                Twine(MBB->getNumber()) + "@?0?" +
                                FuncLinkageName + "@4HA");
+}
+
+const FuncletPadInst *
+WinException::getFuncletPad(const MachineBasicBlock &MBB) {
+  if (!MBB.isEHFuncletEntry() || !MBB.getBasicBlock())
+    return nullptr;
+  return dyn_cast<FuncletPadInst>(MBB.getBasicBlock()->getFirstNonPHIIt());
+}
+
+MCSymbol *
+WinException::getCXXFuncInfoSymbol(const MachineBasicBlock &MBB) const {
+  const Function &F = Asm->MF->getFunction();
+  if (!MBB.isEHFuncletEntry()) {
+    StringRef FuncLinkageName =
+        GlobalValue::dropLLVMManglingEscape(F.getName());
+    return Asm->OutContext.getOrCreateSymbol(
+        Twine("$cppxdata$", FuncLinkageName));
+  }
+
+  MCSymbol *FuncletSym = getMCSymbolForMBB(Asm, &MBB);
+  return Asm->OutContext.getOrCreateSymbol(
+      Twine("$cppxdata$", FuncletSym->getName()));
 }
 
 void WinException::beginFunclet(const MachineBasicBlock &MBB,
@@ -225,7 +416,25 @@ void WinException::beginFunclet(const MachineBasicBlock &MBB,
       Asm->OutStreamer->emitWinCFIStartProc(Sym);
   }
 
-  if (shouldEmitPersonality) {
+  CurrentFuncletUsesPersonality = shouldEmitPersonality;
+  bool IsExceptionHandler = true;
+  if (CurrentFuncletUsesPersonality &&
+      isMSVCXXFrameHandler4(F.getPersonalityFn())) {
+    CurrentFuncletUsesPersonality =
+        funcletNeedsCXXFrameHandler4Personality(MBB);
+    if (CurrentFuncletUsesPersonality) {
+      const WinEHFuncInfo &FuncInfo = *Asm->MF->getWinEHFuncInfo();
+      const FuncletPadInst *Owner = getFuncletPad(MBB);
+      IsExceptionHandler =
+          (!Owner && hasMSVCXXNoexceptAttr(F)) ||
+          llvm::any_of(FuncInfo.TryBlockMap,
+                       [Owner](const WinEHTryBlockMapEntry &Entry) {
+                         return Entry.Owner == Owner;
+                       });
+    }
+  }
+
+  if (CurrentFuncletUsesPersonality) {
     const TargetLoweringObjectFile &TLOF = Asm->getObjFileLowering();
     const Function *PerFn = nullptr;
 
@@ -234,14 +443,25 @@ void WinException::beginFunclet(const MachineBasicBlock &MBB,
       PerFn = dyn_cast<Function>(F.getPersonalityFn()->stripPointerCasts());
     const MCSymbol *PersHandlerSym =
         TLOF.getCFIPersonalitySymbol(PerFn, Asm->TM, MMI);
+    if (GSHandlerInfo && !MBB.isEHFuncletEntry())
+      PersHandlerSym = getWin64GSHandler(F);
 
     // Do not emit a .seh_handler directives for cleanup funclets.
     // FIXME: This means cleanup funclets cannot handle exceptions. Given that
     // Clang doesn't produce EH constructs inside cleanup funclets and LLVM's
     // inliner doesn't allow inlining them, this isn't a major problem in
     // practice.
+    bool HandlerUnwind = true;
+    bool HandlerExcept =
+        IsExceptionHandler || (GSHandlerInfo && !MBB.isEHFuncletEntry());
     if (!CurrentFuncletEntry->isCleanupFuncletEntry())
-      Asm->OutStreamer->emitWinEHHandler(PersHandlerSym, true, true);
+      Asm->OutStreamer->emitWinEHHandler(PersHandlerSym, HandlerUnwind,
+                                         HandlerExcept);
+  } else if (GSHandlerInfo && !MBB.isEHFuncletEntry()) {
+    // A function with no active EH handler (including one whose EH pads were
+    // optimized away) checks its cookie with __GSHandlerCheck while unwound.
+    Asm->OutStreamer->emitWinEHHandler(
+        getWin64GSHandlerSymbol("__GSHandlerCheck"), true, true);
   }
 }
 
@@ -266,40 +486,63 @@ void WinException::endFuncletImpl() {
     if (F.hasPersonalityFn())
       Per = classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
 
-    if (Per == EHPersonality::MSVC_CXX && shouldEmitPersonality &&
+    if (Per == EHPersonality::MSVC_CXX &&
+        CurrentFuncletUsesPersonality &&
         !CurrentFuncletEntry->isCleanupFuncletEntry()) {
       // Emit an UNWIND_INFO struct describing the prologue.
       Asm->OutStreamer->emitWinEHHandlerData();
 
       // If this is a C++ catch funclet (or the parent function),
-      // emit a reference to the LSDA for the parent function.
-      StringRef FuncLinkageName = GlobalValue::dropLLVMManglingEscape(F.getName());
-      MCSymbol *FuncInfoXData = Asm->OutContext.getOrCreateSymbol(
-          Twine("$cppxdata$", FuncLinkageName));
+      // emit a reference to the LSDA for the parent function (or funclet in
+      // FH4).
+      MCSymbol *FuncInfoXData;
+      if (isMSVCXXFrameHandler4(F.getPersonalityFn())) {
+        FuncInfoXData = getCXXFuncInfoSymbol(*CurrentFuncletEntry);
+      } else {
+        StringRef FuncLinkageName =
+            GlobalValue::dropLLVMManglingEscape(F.getName());
+        FuncInfoXData = Asm->OutContext.getOrCreateSymbol(
+            Twine("$cppxdata$", FuncLinkageName));
+      }
       Asm->OutStreamer->emitValue(create32bitRef(FuncInfoXData), 4);
-    } else if (Per == EHPersonality::MSVC_TableSEH && MF->hasEHFunclets() &&
+      if (GSHandlerInfo && !CurrentFuncletEntry->isEHFuncletEntry())
+        emitWin64GSHandlerData();
+    } else if (Per == EHPersonality::MSVC_TableSEH &&
+               CurrentFuncletUsesPersonality &&
                !CurrentFuncletEntry->isEHFuncletEntry()) {
       // Emit an UNWIND_INFO struct describing the prologue.
       Asm->OutStreamer->emitWinEHHandlerData();
 
-      // If this is the parent function in Win64 SEH, emit the LSDA immediately
-      // following .seh_handlerdata.
+      // If this is the parent function in Win64 SEH, emit the LSDA
+      // immediately following .seh_handlerdata before .seh_endproc so
+      // multi-segment .xdata can capture and replay it.
       emitCSpecificHandlerTable(MF);
+      EmittedInlineLSDA = true;
+      if (GSHandlerInfo)
+        emitWin64GSHandlerData();
+    } else if (GSHandlerInfo && !CurrentFuncletUsesPersonality &&
+               !CurrentFuncletEntry->isEHFuncletEntry()) {
+      Asm->OutStreamer->emitWinEHHandlerData();
+      emitWin64GSHandlerData();
     } else if (shouldEmitPersonality || shouldEmitLSDA) {
       // Emit an UNWIND_INFO struct describing the prologue.
       Asm->OutStreamer->emitWinEHHandlerData();
-      // In these cases, no further info is written to the .xdata section
-      // right here, but is written by e.g. emitExceptionTable in endFunction()
-      // above.
+      // For Itanium-style personalities (e.g. __gxx_personality_seh0) there are
+      // no WinEH funclets; emit the inline LSDA inside .seh_handlerdata before
+      // .seh_endproc so multi-segment .xdata (ARM64/ARM32/X64 V3) captures and
+      // replays the LSDA instead of emitting continuation .xdata ahead of it.
+      if (Per != EHPersonality::MSVC_CXX &&
+          Per != EHPersonality::MSVC_TableSEH &&
+          Per != EHPersonality::MSVC_X86SEH &&
+          Per != EHPersonality::CoreCLR &&
+          !CurrentFuncletEntry->isEHFuncletEntry()) {
+        emitExceptionTable();
+        EmittedInlineLSDA = true;
+      }
     } else {
       // No need to emit the EH handler data right here if nothing needs
       // writing to the .xdata section; it will be emitted for all
       // functions that need it in the end anyway.
-    }
-
-    if (!MF->getEHContTargets().empty()) {
-      // Copy the function's EH Continuation targets to a module-level list.
-      llvm::append_range(EHContTargets, MF->getEHContTargets());
     }
 
     // Switch back to the funclet start .text section now that we are done
@@ -312,6 +555,7 @@ void WinException::endFuncletImpl() {
 
   // Let's make sure we don't try to end the same funclet twice.
   CurrentFuncletEntry = nullptr;
+  CurrentFuncletUsesPersonality = false;
 }
 
 const MCExpr *WinException::create32bitRef(const MCSymbol *Value) {
@@ -349,6 +593,11 @@ const MCExpr *WinException::getOffsetPlusOne(const MCSymbol *OffsetOf,
 int WinException::getFrameIndexOffset(int FrameIndex,
                                       const WinEHFuncInfo &FuncInfo) {
   const TargetFrameLowering &TFI = *Asm->MF->getSubtarget().getFrameLowering();
+  const Triple &TT = Asm->TM.getTargetTriple();
+  if (TT.isARM() || TT.isThumb())
+    // Windows ARM32 establishes frames at incoming SP, so CatchObjOffset and
+    // UnwindHelp displacements are signed offsets from incoming SP.
+    return Asm->MF->getFrameInfo().getObjectOffset(FrameIndex);
   Register UnusedReg;
   if (Asm->MF->usesWindowsUnwindInfo()) {
     StackOffset Offset =
@@ -371,166 +620,168 @@ int WinException::getFrameIndexOffset(int FrameIndex,
   return Offset.getFixed();
 }
 
-namespace {
-
-/// Top-level state used to represent unwind to caller
-const int NullState = -1;
-
-struct InvokeStateChange {
-  /// EH Label immediately after the last invoke in the previous state, or
-  /// nullptr if the previous state was the null state.
-  const MCSymbol *PreviousEndLabel;
-
-  /// EH label immediately before the first invoke in the new state, or nullptr
-  /// if the new state is the null state.
-  const MCSymbol *NewStartLabel;
-
-  /// State of the invoke following NewStartLabel, or NullState to indicate
-  /// the presence of calls which may unwind to caller.
-  int NewState;
-};
-
-/// Iterator that reports all the invoke state changes in a range of machine
-/// basic blocks.  Changes to the null state are reported whenever a call that
-/// may unwind to caller is encountered.  The MBB range is expected to be an
-/// entire function or funclet, and the start and end of the range are treated
-/// as being in the NullState even if there's not an unwind-to-caller call
-/// before the first invoke or after the last one (i.e., the first state change
-/// reported is the first change to something other than NullState, and a
-/// change back to NullState is always reported at the end of iteration).
-class InvokeStateChangeIterator {
-  InvokeStateChangeIterator(const WinEHFuncInfo &EHInfo,
-                            MachineFunction::const_iterator MFI,
-                            MachineFunction::const_iterator MFE,
-                            MachineBasicBlock::const_iterator MBBI,
-                            int BaseState)
-      : EHInfo(EHInfo), MFI(MFI), MFE(MFE), MBBI(MBBI), BaseState(BaseState) {
-    LastStateChange.PreviousEndLabel = nullptr;
-    LastStateChange.NewStartLabel = nullptr;
-    LastStateChange.NewState = BaseState;
-    scan();
+/// Return true if no real instruction appears between \p MBBI and a subsequent
+/// EH label in the same block that opens a new range (or, when \p CheckEnd is
+/// non-null, closes \p CheckEnd). Used to avoid emitting zero-byte transitions
+/// when nested EH labels sit at the exact same PC.
+static bool isFollowedImmediatelyByEHLabel(
+    MachineBasicBlock::const_iterator MBBI,
+    MachineBasicBlock::const_iterator MBBE, const WinEHFuncInfo &EHInfo,
+    const MCSymbol *CheckEnd = nullptr) {
+  for (auto It = std::next(MBBI); It != MBBE; ++It) {
+    if (It->isEHLabel()) {
+      const MCSymbol *NextLbl = It->getOperand(0).getMCSymbol();
+      if (EHInfo.LabelToStateMap.contains(NextLbl) ||
+          (CheckEnd && NextLbl == CheckEnd))
+        return true;
+      continue;
+    }
+    if (It->isMetaInstruction())
+      continue;
+    return false;
   }
+  return false;
+}
 
-public:
-  static iterator_range<InvokeStateChangeIterator>
-  range(const WinEHFuncInfo &EHInfo, MachineFunction::const_iterator Begin,
-        MachineFunction::const_iterator End, int BaseState = NullState) {
-    // Reject empty ranges to simplify bookkeeping by ensuring that we can get
-    // the end of the last block.
-    assert(Begin != End);
-    auto BlockBegin = Begin->begin();
-    auto BlockEnd = std::prev(End)->end();
-    return make_range(
-        InvokeStateChangeIterator(EHInfo, Begin, End, BlockBegin, BaseState),
-        InvokeStateChangeIterator(EHInfo, End, End, BlockEnd, BaseState));
+SmallVector<WinException::WinEHFuncletSlice, 4>
+WinException::collectWinEHFuncletSlices(const MachineFunction &MF) {
+  SmallVector<WinEHFuncletSlice, 4> Slices;
+  for (auto It = MF.begin(), End = MF.end(); It != End;) {
+    auto Next = std::next(It);
+    while (Next != End && !Next->isEHFuncletEntry())
+      ++Next;
+    Slices.push_back({It, Next, getFuncletPad(*It)});
+    It = Next;
   }
+  return Slices;
+}
 
-  // Iterator methods.
-  bool operator==(const InvokeStateChangeIterator &O) const {
-    assert(BaseState == O.BaseState);
-    // Must be visiting same block.
-    if (MFI != O.MFI)
-      return false;
-    // Must be visiting same isntr.
-    if (MBBI != O.MBBI)
-      return false;
-    // At end of block/instr iteration, we can still have two distinct states:
-    // one to report the final EndLabel, and another indicating the end of the
-    // state change iteration.  Check for CurrentEndLabel equality to
-    // distinguish these.
-    return CurrentEndLabel == O.CurrentEndLabel;
-  }
+/// Build the sequence of EH state transitions across `[Begin, End)`, supporting
+/// nested async-EH block ranges enclosing synchronous invoke ranges.
+SmallVector<WinException::WinEHStateChange, 8>
+WinException::buildWinEHStateChanges(const WinEHFuncInfo &EHInfo,
+                                     MachineFunction::const_iterator Begin,
+                                     MachineFunction::const_iterator End,
+                                     int BaseState) {
+  SmallVector<WinEHStateChange, 8> Changes;
+  if (Begin == End)
+    return Changes;
 
-  bool operator!=(const InvokeStateChangeIterator &O) const {
-    return !operator==(O);
-  }
-  InvokeStateChange &operator*() { return LastStateChange; }
-  InvokeStateChange *operator->() { return &LastStateChange; }
-  InvokeStateChangeIterator &operator++() { return scan(); }
-
-private:
-  InvokeStateChangeIterator &scan();
-
-  const WinEHFuncInfo &EHInfo;
+  const bool IsAsyncEH = Begin->getParent()->usesAsynchronousEH();
+  int LastState = BaseState;
   const MCSymbol *CurrentEndLabel = nullptr;
-  MachineFunction::const_iterator MFI;
-  MachineFunction::const_iterator MFE;
-  MachineBasicBlock::const_iterator MBBI;
-  InvokeStateChange LastStateChange;
-  bool VisitingInvoke = false;
-  int BaseState;
-};
+  // Stack of currently open (State, EndLabel) EH ranges, outermost to
+  // innermost.
+  SmallVector<std::pair<int, const MCSymbol *>, 4> ActiveRanges;
+  // True while LastState corresponds to an unclosed active range.
+  bool InOpenRange = false;
 
-} // end anonymous namespace
+  for (auto MFI = Begin; MFI != End; ++MFI) {
+    if (ActiveRanges.empty() && LastState != BaseState &&
+        MFI->hasAsyncEHState() && MFI->getAsyncEHState() == BaseState) {
+      // This block belongs to BaseState and carries no EH_LABELs of its own.
+      // Close out the preceding non-BaseState range at CurrentEndLabel so
+      // hardware faults in this block are not erroneously covered by it.
+      Changes.push_back({CurrentEndLabel, nullptr, BaseState});
+      LastState = BaseState;
+      CurrentEndLabel = nullptr;
+      InOpenRange = false;
+    }
 
-InvokeStateChangeIterator &InvokeStateChangeIterator::scan() {
-  bool IsNewBlock = false;
-  for (; MFI != MFE; ++MFI, IsNewBlock = true) {
-    if (IsNewBlock)
-      MBBI = MFI->begin();
-    for (auto MBBE = MFI->end(); MBBI != MBBE; ++MBBI) {
+    for (auto MBBI = MFI->begin(), MBBE = MFI->end(); MBBI != MBBE; ++MBBI) {
       const MachineInstr &MI = *MBBI;
-      if (!VisitingInvoke && LastStateChange.NewState != BaseState &&
-          MI.isCall() && !EHStreamer::callToNoUnwindFunction(&MI)) {
-        // Indicate a change of state to the null state.  We don't have
-        // start/end EH labels handy but the caller won't expect them for
-        // null state regions.
-        LastStateChange.PreviousEndLabel = CurrentEndLabel;
-        LastStateChange.NewStartLabel = nullptr;
-        LastStateChange.NewState = BaseState;
+      if (ActiveRanges.empty() && LastState != BaseState &&
+          ((MI.isCall() && !EHStreamer::callToNoUnwindFunction(&MI)) ||
+           (IsAsyncEH && (MI.getFlag(MachineInstr::FrameDestroy) ||
+                          MI.getFlag(MachineInstr::FrameSetup) ||
+                          MI.isReturn())))) {
+        // An unwind-to-caller call or an excluded async-EH prologue/epilogue
+        // outside any active EH range closes out the previous state at
+        // CurrentEndLabel so two ranges of the same state do not merge across
+        // it.
+        Changes.push_back({CurrentEndLabel, nullptr, BaseState});
+        LastState = BaseState;
         CurrentEndLabel = nullptr;
-        // Don't re-visit this instr on the next scan
-        ++MBBI;
-        return *this;
+        InOpenRange = false;
+        continue;
       }
 
-      // All other state changes are at EH labels before/after invokes.
       if (!MI.isEHLabel())
         continue;
-      MCSymbol *Label = MI.getOperand(0).getMCSymbol();
-      if (Label == CurrentEndLabel) {
-        VisitingInvoke = false;
-        continue;
+      const MCSymbol *Label = MI.getOperand(0).getMCSymbol();
+
+      // Check whether this label closes an active EH range (innermost first).
+      if (!ActiveRanges.empty()) {
+        auto RevIt = llvm::find_if(
+            llvm::reverse(ActiveRanges),
+            [&](const std::pair<int, const MCSymbol *> &R) {
+              return R.second == Label;
+            });
+        if (RevIt != ActiveRanges.rend()) {
+          bool WasTop = (RevIt == ActiveRanges.rbegin());
+          ActiveRanges.erase(std::next(RevIt).base());
+          if (!WasTop) {
+            if (CurrentEndLabel == Label && !ActiveRanges.empty())
+              CurrentEndLabel = ActiveRanges.back().second;
+            continue;
+          }
+          if (ActiveRanges.empty()) {
+            InOpenRange = false;
+            continue;
+          }
+          int OuterState = ActiveRanges.back().first;
+          const MCSymbol *OuterEnd = ActiveRanges.back().second;
+          if (OuterState == LastState) {
+            CurrentEndLabel = OuterEnd;
+            InOpenRange = true;
+            continue;
+          }
+          const MCSymbol *PrevEnd = InOpenRange ? Label : CurrentEndLabel;
+          InOpenRange = false;
+          CurrentEndLabel = PrevEnd;
+          if (isFollowedImmediatelyByEHLabel(MBBI, MBBE, EHInfo, OuterEnd))
+            continue;
+          Changes.push_back({PrevEnd, Label, OuterState});
+          LastState = OuterState;
+          CurrentEndLabel = OuterEnd;
+          InOpenRange = true;
+          continue;
+        }
       }
+
       auto InvokeMapIter = EHInfo.LabelToStateMap.find(Label);
-      // Ignore EH labels that aren't the ones inserted before an invoke
       if (InvokeMapIter == EHInfo.LabelToStateMap.end())
         continue;
-      auto &StateAndEnd = InvokeMapIter->second;
-      int NewState = StateAndEnd.first;
-      // Keep track of the fact that we're between EH start/end labels so
-      // we know not to treat the inoke we'll see as unwinding to caller.
-      VisitingInvoke = true;
-      if (NewState == LastStateChange.NewState) {
-        // The state isn't actually changing here.  Record the new end and
-        // keep going.
-        CurrentEndLabel = StateAndEnd.second;
+
+      int NewState = InvokeMapIter->second.first;
+      const MCSymbol *NewEnd = InvokeMapIter->second.second;
+      ActiveRanges.push_back({NewState, NewEnd});
+
+      // Defer zero-byte transitions when another EH label sits at the same PC.
+      if (isFollowedImmediatelyByEHLabel(MBBI, MBBE, EHInfo, NewEnd))
+        continue;
+
+      if (NewState == LastState) {
+        if (!InOpenRange) {
+          CurrentEndLabel = NewEnd;
+          InOpenRange = true;
+        }
         continue;
       }
-      // Found a state change to report
-      LastStateChange.PreviousEndLabel = CurrentEndLabel;
-      LastStateChange.NewStartLabel = Label;
-      LastStateChange.NewState = NewState;
-      // Start keeping track of the new current end
-      CurrentEndLabel = StateAndEnd.second;
-      // Don't re-visit this instr on the next scan
-      ++MBBI;
-      return *this;
+
+      const MCSymbol *PrevEnd = InOpenRange ? Label : CurrentEndLabel;
+      Changes.push_back({PrevEnd, Label, NewState});
+      LastState = NewState;
+      CurrentEndLabel = NewEnd;
+      InOpenRange = true;
     }
   }
-  // Iteration hit the end of the block range.
-  if (LastStateChange.NewState != BaseState) {
-    // Report the end of the last new state
-    LastStateChange.PreviousEndLabel = CurrentEndLabel;
-    LastStateChange.NewStartLabel = nullptr;
-    LastStateChange.NewState = BaseState;
-    // Leave CurrentEndLabel non-null to distinguish this state from end.
+
+  if (LastState != BaseState) {
     assert(CurrentEndLabel != nullptr);
-    return *this;
+    Changes.push_back({CurrentEndLabel, nullptr, BaseState});
   }
-  // We've reported all state changes and hit the end state.
-  CurrentEndLabel = nullptr;
-  return *this;
+  return Changes;
 }
 
 /// Emit the language-specific data that __C_specific_handler expects.  This
@@ -564,7 +815,7 @@ InvokeStateChangeIterator &InvokeStateChangeIterator::scan() {
 void WinException::emitCSpecificHandlerTable(const MachineFunction *MF) {
   auto &OS = *Asm->OutStreamer;
   MCContext &Ctx = Asm->OutContext;
-  const WinEHFuncInfo &FuncInfo = *MF->getWinEHFuncInfo();
+  const WinEHFuncInfo *FuncInfo = MF->getWinEHFuncInfo();
 
   bool VerboseAsm = OS.isVerboseAsm();
   auto AddComment = [&](const Twine &Comment) {
@@ -572,15 +823,15 @@ void WinException::emitCSpecificHandlerTable(const MachineFunction *MF) {
       OS.AddComment(Comment);
   };
 
-  if (!isAArch64) {
-    // Emit a label assignment with the SEH frame offset so we can use it for
-    // llvm.eh.recoverfp.
-    StringRef FLinkageName =
-        GlobalValue::dropLLVMManglingEscape(MF->getFunction().getName());
+  // Emit a label assignment with the SEH frame offset so we can use it for
+  // llvm.eh.recoverfp.
+  StringRef FLinkageName =
+      GlobalValue::dropLLVMManglingEscape(MF->getFunction().getName());
+  {
     MCSymbol *ParentFrameOffset =
         Ctx.getOrCreateParentFrameOffsetSymbol(FLinkageName);
     const MCExpr *MCOffset =
-        MCConstantExpr::create(FuncInfo.SEHSetFrameOffset, Ctx);
+        MCConstantExpr::create(FuncInfo ? FuncInfo->SEHSetFrameOffset : 0, Ctx);
     Asm->OutStreamer->emitAssignment(ParentFrameOffset, MCOffset);
   }
 
@@ -598,33 +849,33 @@ void WinException::emitCSpecificHandlerTable(const MachineFunction *MF) {
 
   OS.emitLabel(TableBegin);
 
-  // Iterate over all the invoke try ranges. Unlike MSVC, LLVM currently only
-  // models exceptions from invokes. LLVM also allows arbitrary reordering of
-  // the code, so our tables end up looking a bit different. Rather than
-  // trying to match MSVC's tables exactly, we emit a denormalized table.  For
-  // each range of invokes in the same state, we emit table entries for all
-  // the actions that would be taken in that state. This means our tables are
-  // slightly bigger, which is OK.
-  const MCSymbol *LastStartLabel = nullptr;
-  int LastEHState = -1;
-  // Break out before we enter into a finally funclet.
-  // FIXME: We need to emit separate EH tables for cleanups.
-  MachineFunction::const_iterator End = MF->end();
-  MachineFunction::const_iterator Stop = std::next(MF->begin());
-  while (Stop != End && !Stop->isEHFuncletEntry())
-    ++Stop;
-  for (const auto &StateChange :
-       InvokeStateChangeIterator::range(FuncInfo, MF->begin(), Stop)) {
-    // Emit all the actions for the state we just transitioned out of
-    // if it was not the null state
-    if (LastEHState != -1)
-      emitSEHActionsForRange(FuncInfo, LastStartLabel,
-                             StateChange.PreviousEndLabel, LastEHState);
-    LastStartLabel = StateChange.NewStartLabel;
-    LastEHState = StateChange.NewState;
+  // Iterate over all the invoke try ranges in the parent function. Unlike MSVC,
+  // LLVM allows arbitrary reordering of blocks, so we emit a denormalized table
+  // with entries for all actions active in each state range.
+  if (FuncInfo && !MF->empty()) {
+    const MCSymbol *LastStartLabel = nullptr;
+    int LastEHState = NullState;
+    auto Slices = collectWinEHFuncletSlices(*MF);
+    for (const WinEHStateChange &StateChange : buildWinEHStateChanges(
+             *FuncInfo, Slices.front().Begin, Slices.front().End)) {
+      if (LastEHState != NullState)
+        emitSEHActionsForRange(*FuncInfo, LastStartLabel,
+                               StateChange.PreviousEndLabel, LastEHState);
+      LastStartLabel = StateChange.NewStartLabel;
+      LastEHState = StateChange.NewState;
+    }
   }
 
   OS.emitLabel(TableEnd);
+
+  if (Asm->TM.getTargetTriple().isX86_64() || isAArch64) {
+    MCSymbol *ParentFrameAlignMask =
+        Ctx.getOrCreateParentFrameAlignMaskSymbol(FLinkageName);
+    Asm->OutStreamer->emitAssignment(
+        ParentFrameAlignMask,
+        MCConstantExpr::create(FuncInfo ? FuncInfo->SEHFrameAlignMask : -1,
+                               Ctx));
+  }
 }
 
 void WinException::emitSEHActionsForRange(const WinEHFuncInfo &FuncInfo,
@@ -736,8 +987,10 @@ void WinException::emitCXXFrameHandler3Table(const MachineFunction *MF) {
   OS.emitValueToAlignment(Align(4));
   OS.emitLabel(FuncInfoXData);
 
+  const bool IsLegacyCXX = isLegacyMSVCCXXPersonality(F);
+
   AddComment("MagicNumber");
-  OS.emitInt32(0x19930522);
+  OS.emitInt32(IsLegacyCXX ? 0x19930520 : 0x19930522);
 
   AddComment("MaxState");
   OS.emitInt32(FuncInfo.CxxUnwindMap.size());
@@ -763,14 +1016,15 @@ void WinException::emitCXXFrameHandler3Table(const MachineFunction *MF) {
     OS.emitInt32(UnwindHelpOffset);
   }
 
-  AddComment("ESTypeList");
-  OS.emitInt32(0);
-
-  AddComment("EHFlags");
-  if (MMI->getModule()->getModuleFlag("eh-asynch")) {
+  if (!IsLegacyCXX) {
+    AddComment("ESTypeList");
     OS.emitInt32(0);
-  } else {
-    OS.emitInt32(1);
+
+    AddComment("EHFlags");
+    int EHFlags = usesAsynchronousEH(F) ? 0 : 1;
+    if (hasMSVCXXNoexceptAttr(F))
+      EHFlags |= 4;
+    OS.emitInt32(EHFlags);
   }
 
   // UnwindMapEntry {
@@ -835,9 +1089,11 @@ void WinException::emitCXXFrameHandler3Table(const MachineFunction *MF) {
       OS.emitValue(create32bitRef(HandlerMapXData), 4);
     }
 
+    const bool IsARM32EH = Asm->TM.getTargetTriple().isARM() ||
+                           Asm->TM.getTargetTriple().isThumb();
     // All funclets use the same parent frame offset currently.
     unsigned ParentFrameOffset = 0;
-    if (shouldEmitPersonality) {
+    if (shouldEmitPersonality && !IsARM32EH) {
       const TargetFrameLowering *TFI = MF->getSubtarget().getFrameLowering();
       ParentFrameOffset = TFI->getWinEHParentFrameOffset(*MF);
     }
@@ -883,7 +1139,7 @@ void WinException::emitCXXFrameHandler3Table(const MachineFunction *MF) {
         AddComment("Handler");
         OS.emitValue(create32bitRef(HandlerSym), 4);
 
-        if (shouldEmitPersonality) {
+        if (shouldEmitPersonality && !IsARM32EH) {
           AddComment("ParentFrameOffset");
           OS.emitInt32(ParentFrameOffset);
         }
@@ -909,49 +1165,36 @@ void WinException::emitCXXFrameHandler3Table(const MachineFunction *MF) {
 void WinException::computeIP2StateTable(
     const MachineFunction *MF, const WinEHFuncInfo &FuncInfo,
     SmallVectorImpl<std::pair<const MCExpr *, int>> &IPToStateTable) {
-
-  for (MachineFunction::const_iterator FuncletStart = MF->begin(),
-                                       FuncletEnd = MF->begin(),
-                                       End = MF->end();
-       FuncletStart != End; FuncletStart = FuncletEnd) {
-    // Find the end of the funclet
-    while (++FuncletEnd != End) {
-      if (FuncletEnd->isEHFuncletEntry()) {
-        break;
-      }
-    }
-
+  for (const WinEHFuncletSlice &Slice : collectWinEHFuncletSlices(*MF)) {
     // Don't emit ip2state entries for cleanup funclets. Any interesting
     // exceptional actions in cleanups must be handled in a separate IR
     // function.
-    if (FuncletStart->isCleanupFuncletEntry())
+    if (Slice.Begin->isCleanupFuncletEntry())
       continue;
 
     MCSymbol *StartLabel;
     int BaseState;
-    if (FuncletStart == MF->begin()) {
+    if (Slice.Begin == MF->begin()) {
       BaseState = NullState;
       StartLabel = Asm->getFunctionBegin();
     } else {
-      auto *FuncletPad = cast<FuncletPadInst>(
-          FuncletStart->getBasicBlock()->getFirstNonPHIIt());
-      assert(FuncInfo.FuncletBaseStateMap.count(FuncletPad) != 0);
-      BaseState = FuncInfo.FuncletBaseStateMap.find(FuncletPad)->second;
-      StartLabel = getMCSymbolForMBB(Asm, &*FuncletStart);
+      assert(Slice.Owner && FuncInfo.FuncletBaseStateMap.count(Slice.Owner));
+      BaseState = FuncInfo.FuncletBaseStateMap.find(Slice.Owner)->second;
+      StartLabel = getMCSymbolForMBB(Asm, &*Slice.Begin);
     }
     assert(StartLabel && "need local function start label");
     IPToStateTable.push_back(
         std::make_pair(create32bitRef(StartLabel), BaseState));
 
-    for (const auto &StateChange : InvokeStateChangeIterator::range(
-             FuncInfo, FuncletStart, FuncletEnd, BaseState)) {
+    for (const WinEHStateChange &StateChange : buildWinEHStateChanges(
+             FuncInfo, Slice.Begin, Slice.End, BaseState)) {
       // Compute the label to report as the start of this entry; use the EH
       // start label for the invoke if we have one, otherwise (this is a call
       // which may unwind to our caller and does not have an EH start label, so)
       // use the previous end label.
-      const MCSymbol *ChangeLabel = StateChange.NewStartLabel;
-      if (!ChangeLabel)
-        ChangeLabel = StateChange.PreviousEndLabel;
+      const MCSymbol *ChangeLabel = StateChange.NewStartLabel
+                                        ? StateChange.NewStartLabel
+                                        : StateChange.PreviousEndLabel;
       // Emit an entry indicating that PCs after 'Label' have this EH state.
       const MCExpr *LabelExpression = getLabel(ChangeLabel);
       IPToStateTable.push_back(
@@ -1011,7 +1254,7 @@ void WinException::emitExceptHandlerTable(const MachineFunction *MF) {
   const auto *Per = cast<Function>(F.getPersonalityFn()->stripPointerCasts());
   StringRef PerName = Per->getName();
   int BaseState = -1;
-  if (PerName == "_except_handler4") {
+  if (PerName == "_except_handler4" || PerName == "_except_handler4_noexcept") {
     // The LSDA for _except_handler4 starts with this struct, followed by the
     // scope table:
     //
@@ -1023,42 +1266,60 @@ void WinException::emitExceptHandlerTable(const MachineFunction *MF) {
     //   ScopeTableEntry ScopeRecord[];
     // };
     //
-    // Offsets are %ebp relative.
-    //
-    // The GS cookie is present only if the function needs stack protection.
-    // GSCookieOffset = -2 means that GS cookie is not used.
-    //
-    // The EH cookie is always present.
-    //
-    // Check is done the following way:
-    //    (ebp+CookieXOROffset) ^ [ebp+CookieOffset] == _security_cookie
-
-    // Retrieve the Guard Stack slot.
-    int GSCookieOffset = -2;
-    const MachineFrameInfo &MFI = MF->getFrameInfo();
-    if (MFI.hasStackProtectorIndex()) {
-      Register UnusedReg;
-      const TargetFrameLowering *TFI = MF->getSubtarget().getFrameLowering();
-      int SSPIdx = MFI.getStackProtectorIndex();
-      GSCookieOffset =
-          TFI->getFrameIndexReference(*MF, SSPIdx, UnusedReg).getFixed();
+    // _except_handler4 computes:
+    //   FramePointer = EstablisherFrame + 0x10 = &RegNode + 24
+    // and validates:
+    //   *(FramePointer + CookieOffset) ^ (FramePointer + CookieXOROffset)
+    //     == __security_cookie
+    const TargetFrameLowering *TFI = MF->getSubtarget().getFrameLowering();
+    Register RegNodeBaseReg;
+    int FramePtrOffset = 0;
+    if (FuncInfo.EHRegNodeFrameIndex != INT_MAX) {
+      FramePtrOffset =
+          TFI->getFrameIndexReference(*MF, FuncInfo.EHRegNodeFrameIndex,
+                                      RegNodeBaseReg)
+              .getFixed() +
+          24;
     }
 
-    // Retrieve the EH Guard slot.
-    // TODO(etienneb): Get rid of this value and change it for and assertion.
+    // Retrieve the Guard Stack slot (which holds FrameReg ^ __security_cookie,
+    // where FrameReg is EBP when hasFP() and ESP otherwise).
+    int GSCookieOffset = -2;
+    int GSCookieXOROffset = 0;
+    const MachineFrameInfo &MFI = MF->getFrameInfo();
+    if (MFI.hasStackProtectorIndex() &&
+        FuncInfo.EHRegNodeFrameIndex != INT_MAX) {
+      Register FrameReg =
+          MF->getSubtarget().getRegisterInfo()->getFrameRegister(*MF);
+      Register SSPBaseReg;
+      int SSPIdx = MFI.getStackProtectorIndex();
+      int SSPOffset =
+          TFI->getFrameIndexReference(*MF, SSPIdx, SSPBaseReg).getFixed();
+      if (SSPBaseReg == FrameReg && RegNodeBaseReg == FrameReg &&
+          !MF->getSubtarget().getRegisterInfo()->hasStackRealignment(*MF)) {
+        GSCookieOffset = SSPOffset - FramePtrOffset;
+        GSCookieXOROffset = -FramePtrOffset;
+      }
+    }
+
+    // Retrieve the EH Guard slot (which holds FramePointer ^ __security_cookie).
     int EHCookieOffset = 9999;
     if (FuncInfo.EHGuardFrameIndex != INT_MAX) {
-      Register UnusedReg;
-      const TargetFrameLowering *TFI = MF->getSubtarget().getFrameLowering();
+      Register EHGuardBaseReg;
       int EHGuardIdx = FuncInfo.EHGuardFrameIndex;
-      EHCookieOffset =
-          TFI->getFrameIndexReference(*MF, EHGuardIdx, UnusedReg).getFixed();
+      int EHGuardOffset =
+          TFI->getFrameIndexReference(*MF, EHGuardIdx, EHGuardBaseReg)
+              .getFixed();
+      assert((FuncInfo.EHRegNodeFrameIndex == INT_MAX ||
+              EHGuardBaseReg == RegNodeBaseReg) &&
+             "EHGuard and EHRegNode must share base register");
+      EHCookieOffset = EHGuardOffset - FramePtrOffset;
     }
 
     AddComment("GSCookieOffset");
     OS.emitInt32(GSCookieOffset);
     AddComment("GSCookieXOROffset");
-    OS.emitInt32(0);
+    OS.emitInt32(GSCookieXOROffset);
     AddComment("EHCookieOffset");
     OS.emitInt32(EHCookieOffset);
     AddComment("EHCookieXOROffset");
@@ -1066,7 +1327,8 @@ void WinException::emitExceptHandlerTable(const MachineFunction *MF) {
     BaseState = -2;
   }
 
-  assert(!FuncInfo.SEHUnwindMap.empty());
+  assert((!FuncInfo.SEHUnwindMap.empty() || isNoexceptSEHPersonality(Per)) &&
+         "expected SEH unwind map");
   for (const SEHUnwindMapEntry &UME : FuncInfo.SEHUnwindMap) {
     auto *Handler = cast<MachineBasicBlock *>(UME.Handler);
     const MCSymbol *ExceptOrFinally =
@@ -1177,19 +1439,10 @@ void WinException::emitCLRExceptionTable(const MachineFunction *MF) {
   SmallVector<int, 4> MinClauseMap((size_t)NumStates, NumStates);
 
   // Visit the root function and each funclet.
-  for (MachineFunction::const_iterator FuncletStart = MF->begin(),
-                                       FuncletEnd = MF->begin(),
-                                       End = MF->end();
-       FuncletStart != End; FuncletStart = FuncletEnd) {
-    int FuncletState = HandlerStates[&*FuncletStart];
-    // Find the end of the funclet
-    MCSymbol *EndSymbol = FuncEndSym;
-    while (++FuncletEnd != End) {
-      if (FuncletEnd->isEHFuncletEntry()) {
-        EndSymbol = getMCSymbolForMBB(Asm, &*FuncletEnd);
-        break;
-      }
-    }
+  for (const WinEHFuncletSlice &Slice : collectWinEHFuncletSlices(*MF)) {
+    int FuncletState = HandlerStates[&*Slice.Begin];
+    MCSymbol *EndSymbol =
+        Slice.End == MF->end() ? FuncEndSym : getMCSymbolForMBB(Asm, &*Slice.End);
     // Emit the function/funclet end and, if this is a funclet (and not the
     // root function), record it in the EndSymbolMap.
     OS.emitValue(getOffset(EndSymbol, FuncBeginSym), 4);
@@ -1203,8 +1456,8 @@ void WinException::emitCLRExceptionTable(const MachineFunction *MF) {
     const MCSymbol *CurrentStartLabel = nullptr;
     int CurrentState = NullState;
     assert(HandlerStack.empty());
-    for (const auto &StateChange :
-         InvokeStateChangeIterator::range(FuncInfo, FuncletStart, FuncletEnd)) {
+    for (const WinEHStateChange &StateChange :
+         buildWinEHStateChanges(FuncInfo, Slice.Begin, Slice.End)) {
       // Close any try regions we're not still under
       int StillPendingState =
           getTryAncestor(FuncInfo, CurrentState, StateChange.NewState);

@@ -37,11 +37,10 @@ endtryfinally:
 ; WINEH: .seh_handler _d_eh_personality, @unwind, @except
 ; WINEH: ret
 ; WINEH:      .seh_handlerdata
-; WINEH-NEXT: .text
-; WINEH-NEXT: .seh_endproc
-; WINEH: .section .xdata,"dr"
 ; WINEH-NEXT: .p2align 2
 ; WINEH-NEXT: GCC_except_table0:
+; WINEH:      .text
+; WINEH-NEXT: .seh_endproc
 
 ; WINEH-SECTIONS: Name: .xdata
 ; WINEH-SECTIONS-NOT: Name: .gcc_except_table

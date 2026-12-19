@@ -372,6 +372,14 @@ public:
     return nullptr;
   }
 
+  /// Return a target-specific register preservation mask for non-funclet WinEH
+  /// pads (e.g., 32-bit x86 MSVC C++ EH pads where _JumpToContinuation does not
+  /// restore callee-saved GPRs), or nullptr to use the generic WinEH rules.
+  virtual const uint32_t *
+  getWinEHPadPreservedMask(const MachineFunction &MF) const {
+    return nullptr;
+  }
+
   /// Return a register mask that clobbers everything.
   virtual const uint32_t *getNoPreservedMask() const {
     llvm_unreachable("target does not provide no preserved mask");

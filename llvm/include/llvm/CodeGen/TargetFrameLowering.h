@@ -324,6 +324,16 @@ public:
     return !hasFP(MF);
   }
 
+  /// Block-aware variant of hasReservedCallFrame(). Defaults to
+  /// hasReservedCallFrame(MF), but targets with outlined WinEH funclets
+  /// (which never execute dynamic allocas and pre-allocate MaxCallFrameSize
+  /// in their prologue) can reserve call frames inside funclets even when
+  /// the parent function does not.
+  virtual bool hasReservedCallFrame(const MachineFunction &MF,
+                                    const MachineBasicBlock &MBB) const {
+    return hasReservedCallFrame(MF);
+  }
+
   /// canSimplifyCallFramePseudos - When possible, it's best to simplify the
   /// call frame pseudo ops before doing frame index elimination. This is
   /// possible only when frame index references between the pseudos won't
@@ -377,6 +387,50 @@ public:
   /// the stack-pointer at function entry) that can be used for analysis.
   virtual StackOffset getFrameIndexReferenceFromSP(const MachineFunction &MF,
                                                    int FI) const;
+
+  /// Target-described Windows /GS unwind handler metadata for
+  /// __GSHandlerCheck*.
+  struct WinGSHandlerInfo {
+    int32_t CookieOffset = 0;
+    /// True if bits 0..1 of GSUnwindInfo encode UNW_FLAG_EHANDLER /
+    /// UNW_FLAG_UHANDLER (false on ARM32 where bit 0 is the SP-mixed flag).
+    bool EmitHandlerFlags = true;
+    /// True if the target CRT provides __GSHandlerCheck_EH4 (false on native
+    /// ARM64, true on x64 / ARM64EC / RV64).
+    bool SupportsFH4GS = true;
+    /// For dynamically realigned frames supporting GS_HAS_ALIGN (x64 / RV64):
+    /// {AlignedBaseOffset, Alignment}.
+    std::optional<std::pair<int32_t, uint32_t>> AlignInfo;
+  };
+
+  /// Return Windows /GS unwind handler metadata if the target supports
+  /// __GSHandlerCheck* validation for \p MF's stack protector cookie.
+  virtual std::optional<WinGSHandlerInfo>
+  getWinGSHandlerInfo(const MachineFunction &MF) const {
+    return std::nullopt;
+  }
+
+  /// Return true if \p MF uses __CxxFrameHandler3 and needs a fixed UnwindHelp
+  /// stack slot (either because it has EH funclets or carries the MSVC C++ EH
+  /// noexcept attribute).
+  static bool needsMSVCXXUnwindHelp(const MachineFunction &MF);
+
+  /// Compute the downward-growing fixed stack layout of WinEH catch objects
+  /// starting at positive magnitude \p CurrentOffset (updating \p CurrentOffset
+  /// to the end of the last catch object), clamping each catch object's
+  /// alignment to \p MaxCatchAlign. Does not mutate MachineFrameInfo.
+  /// Returns true if any catch object exists in WinEHFuncInfo::TryBlockMap.
+  bool measureWinEHFixedObjects(const MachineFunction &MF,
+                                int64_t &CurrentOffset,
+                                Align MaxCatchAlign) const;
+
+  /// Assign downward-growing negative fixed stack offsets to unassigned WinEH
+  /// catch objects starting at positive magnitude \p CurrentOffset, clamping
+  /// each catch object's alignment to \p MaxCatchAlign so base addresses are
+  /// properly aligned (fixing downward alignment when Size % Align != 0).
+  /// Returns true if any catch object exists in WinEHFuncInfo::TryBlockMap.
+  bool layoutWinEHFixedObjects(MachineFunction &MF, int64_t &CurrentOffset,
+                               Align MaxCatchAlign) const;
 
   /// Return the list of registers which must be preserved by the function: the
   /// value on exit must be the same as the value on entry. A register from this

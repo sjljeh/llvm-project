@@ -11,13 +11,16 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/IR/Attributes.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/Support/Compiler.h"
@@ -237,4 +240,65 @@ void TargetFrameLowering::restoreCalleeSavedRegister(
     TII->loadRegFromStackSlot(MBB, MI, Reg, CS.getFrameIdx(), RC, Register());
     assert(MI != MBB.begin() && "loadRegFromStackSlot didn't insert any code!");
   }
+}
+
+bool TargetFrameLowering::needsMSVCXXUnwindHelp(const MachineFunction &MF) {
+  const Function &F = MF.getFunction();
+  if (!F.hasPersonalityFn())
+    return false;
+  if (classifyEHPersonality(F.getPersonalityFn()) != EHPersonality::MSVC_CXX ||
+      isMSVCXXFrameHandler4(F.getPersonalityFn()))
+    return false;
+  return MF.hasEHFunclets() || F.hasFnAttribute(MSVCXXNoexceptAttr);
+}
+
+bool TargetFrameLowering::measureWinEHFixedObjects(const MachineFunction &MF,
+                                                   int64_t &CurrentOffset,
+                                                   Align MaxCatchAlign) const {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  const WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo();
+  if (!EHInfo)
+    return false;
+  bool HasCatchObj = false;
+  SmallSetVector<int, 8> Seen;
+  for (const WinEHTryBlockMapEntry &TBME : EHInfo->TryBlockMap) {
+    for (const WinEHHandlerType &H : TBME.HandlerArray) {
+      int FI = H.CatchObj.FrameIndex;
+      if (FI == INT_MAX)
+        continue;
+      HasCatchObj = true;
+      if (!MFI.isFixedObjectIndex(FI) || !Seen.insert(FI))
+        continue;
+      Align ObjAlign = std::min(MFI.getObjectAlign(FI), MaxCatchAlign);
+      CurrentOffset = alignTo(CurrentOffset + MFI.getObjectSize(FI), ObjAlign);
+    }
+  }
+  return HasCatchObj;
+}
+
+bool TargetFrameLowering::layoutWinEHFixedObjects(MachineFunction &MF,
+                                                  int64_t &CurrentOffset,
+                                                  Align MaxCatchAlign) const {
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  const WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo();
+  if (!EHInfo)
+    return false;
+  bool HasCatchObj = false;
+  SmallSetVector<int, 8> Seen;
+  for (const WinEHTryBlockMapEntry &TBME : EHInfo->TryBlockMap) {
+    for (const WinEHHandlerType &H : TBME.HandlerArray) {
+      int FI = H.CatchObj.FrameIndex;
+      if (FI == INT_MAX)
+        continue;
+      HasCatchObj = true;
+      if (!MFI.isFixedObjectIndex(FI) || MFI.getObjectOffset(FI) != 0 ||
+          !Seen.insert(FI))
+        continue;
+      Align ObjAlign = std::min(MFI.getObjectAlign(FI), MaxCatchAlign);
+      MFI.setObjectAlignment(FI, ObjAlign);
+      CurrentOffset = alignTo(CurrentOffset + MFI.getObjectSize(FI), ObjAlign);
+      MFI.setObjectOffset(FI, -CurrentOffset);
+    }
+  }
+  return HasCatchObj;
 }

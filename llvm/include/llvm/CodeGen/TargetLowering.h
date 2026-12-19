@@ -6253,6 +6253,36 @@ public:
     llvm_unreachable("not implemented for this target");
   }
 
+  /// Mix (or unmix) the stack guard value \p Val with the frame/slot address
+  /// \p SlotPtr. By default delegates to emitStackGuardMixFP for targets that
+  /// mix directly with the frame pointer.
+  virtual SDValue emitStackGuardMix(SelectionDAG &DAG, SDValue Val,
+                                    SDValue SlotPtr, const SDLoc &DL) const {
+    return emitStackGuardMixFP(DAG, Val, DL);
+  }
+
+  /// Compute `(IncomingFP + $parent_frame_offset) & $parent_frame_align_mask`
+  /// for llvm.eh.recoverfp on table-based WinEH targets (X86-64, AArch64).
+  LLVM_ABI SDValue lowerWinEHRecoverFP(SelectionDAG &DAG, const SDLoc &DL,
+                                       const Function *Fn,
+                                       SDValue IncomingFP) const;
+
+  /// Target-specific inline lowering for llvm.seh.localunwind (e.g. x86-32
+  /// unlinking fs:[0] and setting EBP before branching directly to HandlerMBB).
+  /// Returns true if handled inline; otherwise SelectionDAGBuilder emits a
+  /// noreturn call using getWinSEHLocalUnwindCallInfo().
+  virtual bool lowerWinSEHLocalUnwind(SelectionDAG &DAG, const SDLoc &DL,
+                                      SDValue &Chain,
+                                      MachineBasicBlock *HandlerMBB) const {
+    return false;
+  }
+
+  /// Return `{CalleeName, ParentEstablisherFrame}` for lowering
+  /// llvm.seh.localunwind into a CRT local-unwind helper call
+  /// (`_local_unwind` or `#_local_unwind`).
+  LLVM_ABI virtual std::pair<const char *, SDValue>
+  getWinSEHLocalUnwindCallInfo(SelectionDAG &DAG, const SDLoc &DL) const;
+
   /// Lower TLS global address SDNode for target independent emulated TLS model.
   virtual SDValue LowerToTLSEmulatedModel(const GlobalAddressSDNode *GA,
                                           SelectionDAG &DAG) const;

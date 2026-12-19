@@ -38,8 +38,24 @@ class MCSymbol;
 using MBBOrBasicBlock = PointerUnion<const BasicBlock *, MachineBasicBlock *>;
 
 struct CxxUnwindMapEntry {
+  enum class ActionType : uint8_t {
+    NoUW,
+    DtorWithObj,
+    DtorWithPtrToObj,
+    Cleanup,
+  } Type = ActionType::NoUW;
+
   int ToState;
   MBBOrBasicBlock Cleanup;
+  const FuncletPadInst *Owner = nullptr;
+
+  /// Direct FH4 destructor action and its parent-frame object slot. Cleanup is
+  /// retained until machine lowering so FrameHandler3 can keep using funclets.
+  const Function *Action = nullptr;
+  union {
+    const AllocaInst *Alloca;
+    int FrameIndex;
+  } Object = {};
 };
 
 /// Similar to CxxUnwindMapEntry, but supports SEH filters.
@@ -67,12 +83,16 @@ struct WinEHHandlerType {
   } CatchObj = {};
   GlobalVariable *TypeDescriptor;
   MBBOrBasicBlock Handler;
+  /// FH4 continuation targets. Records with at most two targets use their
+  /// indices; larger records retain the address-return convention.
+  SmallVector<MBBOrBasicBlock, 2> Continuations;
 };
 
 struct WinEHTryBlockMapEntry {
   int TryLow = -1;
   int TryHigh = -1;
   int CatchHigh = -1;
+  const FuncletPadInst *Owner = nullptr;
   SmallVector<WinEHHandlerType, 1> HandlerArray;
 };
 
@@ -92,7 +112,13 @@ struct WinEHFuncInfo {
   DenseMap<const FuncletPadInst *, int> FuncletBaseStateMap;
   DenseMap<const InvokeInst *, int> InvokeStateMap;
   DenseMap<MCSymbol *, std::pair<int, MCSymbol *>> LabelToStateMap;
+  /// Maps a MachineBasicBlock that ends with a chained Win64 unwind split
+  /// (.seh_splitchained) to the symbol emitted at the start of the new
+  /// chained fragment. Used by FH4 to emit SeparatedIPToStateMap entries.
+  DenseMap<const MachineBasicBlock *, const MCSymbol *> ChainedSplitSymbols;
   DenseMap<const BasicBlock *, int> BlockToStateMap; // for AsynchEH
+  mutable DenseMap<const MachineBasicBlock *, int> EHScopeMembership;
+  int64_t SEHFrameAlignMask = -1;
   SmallVector<CxxUnwindMapEntry, 4> CxxUnwindMap;
   SmallVector<WinEHTryBlockMapEntry, 4> TryBlockMap;
   SmallVector<SEHUnwindMapEntry, 4> SEHUnwindMap;

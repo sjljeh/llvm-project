@@ -15173,3 +15173,33 @@ void TargetLowering::setTypeIdForCallsiteInfo(
        MF.getTarget().Options.EmitCallSiteInfo))
     CSInfo = MachineFunction::CallSiteInfo(*CB);
 }
+
+SDValue TargetLowering::lowerWinEHRecoverFP(SelectionDAG &DAG, const SDLoc &DL,
+                                            const Function *Fn,
+                                            SDValue IncomingFP) const {
+  MachineFunction &MF = DAG.getMachineFunction();
+  MCContext &Ctx = MF.getContext();
+  StringRef FLinkageName = GlobalValue::dropLLVMManglingEscape(Fn->getName());
+  EVT PtrVT = IncomingFP.getValueType();
+
+  MCSymbol *OffsetSym = Ctx.getOrCreateParentFrameOffsetSymbol(FLinkageName);
+  SDValue ParentFrameOffset = DAG.getNode(
+      ISD::LOCAL_RECOVER, DL, PtrVT, DAG.getMCSymbol(OffsetSym, PtrVT));
+  SDValue Recovered =
+      DAG.getNode(ISD::ADD, DL, PtrVT, IncomingFP, ParentFrameOffset);
+
+  MCSymbol *AlignMaskSym =
+      Ctx.getOrCreateParentFrameAlignMaskSymbol(FLinkageName);
+  SDValue AlignMask = DAG.getNode(
+      ISD::LOCAL_RECOVER, DL, PtrVT, DAG.getMCSymbol(AlignMaskSym, PtrVT));
+  return DAG.getNode(ISD::AND, DL, PtrVT, Recovered, AlignMask);
+}
+
+std::pair<const char *, SDValue>
+TargetLowering::getWinSEHLocalUnwindCallInfo(SelectionDAG &DAG,
+                                             const SDLoc &DL) const {
+  EVT PtrVT = getPointerTy(DAG.getDataLayout());
+  SDValue Frame =
+      DAG.getNode(ISD::FRAMEADDR, DL, PtrVT, DAG.getIntPtrConstant(0, DL));
+  return {"_local_unwind", Frame};
+}

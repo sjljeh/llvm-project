@@ -29,6 +29,7 @@
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/IRPrintingPasses.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/ModuleSlotTracker.h"
@@ -1803,10 +1804,61 @@ MachineBasicBlock::computeRegisterLiveness(const TargetRegisterInfo *TRI,
   return LQR_Unknown;
 }
 
+static const uint32_t *
+clobberRARegInMask(const MachineFunction &MF, const TargetRegisterInfo *TRI,
+                   const uint32_t *Mask) {
+  if (!Mask)
+    return nullptr;
+  MCRegister RAReg = TRI->getRARegister();
+  // Calling-convention CSR masks on targets such as ARM and AArch64 include
+  // the link register because call instructions separately implicit-def it.
+  // Without a call in the __try block, clear RA and its aliases so register
+  // allocation cannot keep values live in RA across SEH unwinding.
+  if (!RAReg || MachineOperand::clobbersPhysReg(Mask, RAReg))
+    return Mask;
+  unsigned RegMaskSize = MachineOperand::getRegMaskSize(TRI->getNumRegs());
+  uint32_t *ClobberedMask = const_cast<MachineFunction &>(MF).allocateRegMask();
+  std::copy_n(Mask, RegMaskSize, ClobberedMask);
+  for (MCRegAliasIterator AI(RAReg, TRI, /*IncludeSelf=*/true); AI.isValid();
+       ++AI)
+    ClobberedMask[(*AI).id() / 32] &= ~(1u << ((*AI).id() % 32));
+  return ClobberedMask;
+}
+
 const uint32_t *
 MachineBasicBlock::getBeginClobberMask(const TargetRegisterInfo *TRI) const {
   // EH funclet entry does not preserve any registers.
-  return isEHFuncletEntry() ? TRI->getNoPreservedMask() : nullptr;
+  if (isEHFuncletEntry())
+    return TRI->getNoPreservedMask();
+  if (!isEHPad())
+    return nullptr;
+
+  const MachineFunction &MF = *getParent();
+  if (const uint32_t *Mask = TRI->getCustomEHPadPreservedMask(MF))
+    return Mask;
+  if (const uint32_t *Mask = TRI->getWinEHPadPreservedMask(MF))
+    return Mask;
+
+  const Function &F = MF.getFunction();
+  if (F.hasPersonalityFn()) {
+    switch (classifyEHPersonality(F.getPersonalityFn())) {
+    case EHPersonality::MSVC_TableSEH:
+      // Table-based SEH (__C_specific_handler / RtlUnwindEx) restores only the
+      // platform's standard C ABI callee-saved registers before resuming at an
+      // __except handler, clobbering all volatile registers (and RA) even when
+      // the __try region contains no calls (e.g. under -fasync-exceptions).
+      return clobberRARegInMask(MF, TRI,
+                                TRI->getCallPreservedMask(MF, CallingConv::C));
+    case EHPersonality::MSVC_X86SEH:
+      // 32-bit x86 SEH (_except_handler3 / _except_handler4) does not restore
+      // callee-saved GPRs on unwind; only frame/stack pointers are restored
+      // explicitly at handler entry.
+      return TRI->getNoPreservedMask();
+    default:
+      break;
+    }
+  }
+  return nullptr;
 }
 
 const uint32_t *

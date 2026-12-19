@@ -188,6 +188,12 @@ LLVM_ABI bool funcReturnsFirstArgOfCall(const CallInst &CI);
 LLVM_ABI DenseMap<const MachineBasicBlock *, int>
 getEHScopeMembership(const MachineFunction &MF);
 
+/// Returns true if \p MBB belongs to a Windows EH funclet rather than the
+/// parent function, lazily populating (and refreshing after block splits)
+/// WinEHFuncInfo::EHScopeMembership.
+LLVM_ABI bool isInWinEHFunclet(const MachineFunction &MF,
+                               const MachineBasicBlock &MBB);
+
 } // End llvm namespace
 
 #endif

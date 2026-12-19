@@ -501,6 +501,9 @@ public:
 
   LLVM_ABI MCSymbol *getOrCreateParentFrameOffsetSymbol(const Twine &FuncName);
 
+  LLVM_ABI MCSymbol *
+  getOrCreateParentFrameAlignMaskSymbol(const Twine &FuncName);
+
   LLVM_ABI MCSymbol *getOrCreateLSDASymbol(const Twine &FuncName);
 
   /// Get the symbol for \p Name, or null.

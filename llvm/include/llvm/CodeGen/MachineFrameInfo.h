@@ -162,6 +162,12 @@ private:
     /// bytes is not mistaken for a dead one.
     bool isDead = false;
 
+    /// If true, this fixed stack object represents the entry SP / establisher
+    /// frame of a WinEH funclet (e.g. llvm.sponentry / llvm.frameaddress(0))
+    /// and resolves to the funclet's own entry SP when referenced inside an
+    /// outlined WinEH funclet.
+    bool isFuncletEntrySP = false;
+
     /// Identifier for stack memory type analagous to address space. If this is
     /// non-0, the meaning is target defined. Offsets cannot be directly
     /// compared between objects with different stack IDs. The object may not
@@ -611,6 +617,18 @@ public:
     assert(!isDeadObjectIndex(ObjectIdx) &&
            "Setting SSP layout for a dead object?");
     Objects[ObjectIdx+NumFixedObjects].SSPLayout = Kind;
+  }
+
+  bool isFuncletEntrySPObjectIndex(int ObjectIdx) const {
+    assert(unsigned(ObjectIdx + NumFixedObjects) < Objects.size() &&
+           "Invalid Object Idx!");
+    return Objects[ObjectIdx + NumFixedObjects].isFuncletEntrySP;
+  }
+
+  void setIsFuncletEntrySPObjectIndex(int ObjectIdx, bool V = true) {
+    assert(unsigned(ObjectIdx + NumFixedObjects) < Objects.size() &&
+           "Invalid Object Idx!");
+    Objects[ObjectIdx + NumFixedObjects].isFuncletEntrySP = V;
   }
 
   /// Return the number of bytes that must be allocated to hold

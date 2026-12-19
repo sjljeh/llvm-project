@@ -28,6 +28,7 @@
 #include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/InitializePasses.h"
@@ -43,6 +44,20 @@
 using namespace llvm;
 
 #define DEBUG_TYPE "win-eh-prepare"
+
+/// Return true if \p CatchSwitch is the unwind target of an
+/// llvm.seh.localunwind() invoke.
+static bool isLocalUnwindCatchSwitch(const CatchSwitchInst *CatchSwitch) {
+  for (const BasicBlock *Pred : predecessors(CatchSwitch->getParent())) {
+    if (const auto *II = dyn_cast<InvokeInst>(Pred->getTerminator())) {
+      if (const Function *Callee = II->getCalledFunction()) {
+        if (Callee->getIntrinsicID() == Intrinsic::seh_localunwind)
+          return true;
+      }
+    }
+  }
+  return false;
+}
 
 static bool isMalformedCatchpad(const CatchPadInst *CPI,
                                 EHPersonality Personality) {
@@ -186,21 +201,113 @@ bool WinEHPrepareImpl::runOnFunction(Function &Fn) {
 }
 
 static int addUnwindMapEntry(WinEHFuncInfo &FuncInfo, int ToState,
-                             const BasicBlock *BB) {
+                             const BasicBlock *BB,
+                             const FuncletPadInst *Owner) {
   CxxUnwindMapEntry UME;
   UME.ToState = ToState;
   UME.Cleanup = BB;
+  UME.Owner = Owner;
+  UME.Type = BB ? CxxUnwindMapEntry::ActionType::Cleanup
+                : CxxUnwindMapEntry::ActionType::NoUW;
   FuncInfo.CxxUnwindMap.push_back(UME);
   return FuncInfo.getLastStateNumber();
 }
 
+static void recognizeFH4DirectCleanup(const CleanupPadInst *CleanupPad,
+                                      CxxUnwindMapEntry &UME) {
+  const BasicBlock *BB = CleanupPad->getParent();
+  Triple::ArchType Arch =
+      BB->getParent()->getParent()->getTargetTriple().getArch();
+  if (Arch != Triple::x86_64)
+    return;
+  const auto *CleanupRet = dyn_cast<CleanupReturnInst>(BB->getTerminator());
+  if (!CleanupRet || CleanupRet->getCleanupPad() != CleanupPad)
+    return;
+
+  auto HasABIChangingParamAttr = [](const AttributeSet &Attrs) {
+    return Attrs.hasAttribute(Attribute::ByVal) ||
+           Attrs.hasAttribute(Attribute::InAlloca) ||
+           Attrs.hasAttribute(Attribute::Preallocated) ||
+           Attrs.hasAttribute(Attribute::StructRet) ||
+           Attrs.hasAttribute(Attribute::InReg) ||
+           Attrs.hasAttribute(Attribute::Nest) ||
+           Attrs.hasAttribute(Attribute::SwiftSelf) ||
+           Attrs.hasAttribute(Attribute::SwiftError) ||
+           Attrs.hasAttribute(Attribute::ByRef);
+  };
+
+  const CallBase *ActionCall = nullptr;
+  SmallVector<const LoadInst *, 1> Loads;
+  for (const Instruction &I : *BB) {
+    if (&I == CleanupPad || &I == CleanupRet || isa<DbgInfoIntrinsic>(I))
+      continue;
+    if (const auto *II = dyn_cast<IntrinsicInst>(&I)) {
+      if (II->getIntrinsicID() == Intrinsic::lifetime_end)
+        continue;
+      return;
+    }
+    if (const auto *LI = dyn_cast<LoadInst>(&I)) {
+      if (!LI->isSimple())
+        return;
+      Loads.push_back(LI);
+      continue;
+    }
+    const auto *CB = dyn_cast<CallBase>(&I);
+    if (!CB || ActionCall || CB->arg_size() != 1 || !CB->doesNotThrow() ||
+        CB->hasOperandBundlesOtherThan(LLVMContext::OB_funclet))
+      return;
+    const Function *Callee = CB->getCalledFunction();
+    if (!Callee || Callee->isVarArg() || Callee->arg_size() != 1 ||
+        !Callee->getReturnType()->isVoidTy() ||
+        !Callee->getArg(0)->getType()->isPointerTy() ||
+        Callee->getArg(0)->getType()->getPointerAddressSpace() != 0 ||
+        CB->getCallingConv() != CallingConv::C ||
+        Callee->getCallingConv() != CallingConv::C)
+      return;
+    if (HasABIChangingParamAttr(CB->getAttributes().getParamAttrs(0)) ||
+        HasABIChangingParamAttr(Callee->getAttributes().getParamAttrs(0)))
+      return;
+    ActionCall = CB;
+  }
+  if (!ActionCall)
+    return;
+
+  const AllocaInst *Object = nullptr;
+  CxxUnwindMapEntry::ActionType Type;
+  Value *This = ActionCall->getArgOperand(0)->stripPointerCasts();
+  if (const auto *AI = dyn_cast<AllocaInst>(This)) {
+    if (!AI->isStaticAlloca() || !Loads.empty())
+      return;
+    Object = AI;
+    Type = CxxUnwindMapEntry::ActionType::DtorWithObj;
+  } else if (const auto *LI = dyn_cast<LoadInst>(This)) {
+    if (Loads.size() != 1 || Loads.front() != LI ||
+        !LI->getType()->isPointerTy())
+      return;
+    Object = dyn_cast<AllocaInst>(LI->getPointerOperand()->stripPointerCasts());
+    if (!Object || !Object->isStaticAlloca())
+      return;
+    Type = CxxUnwindMapEntry::ActionType::DtorWithPtrToObj;
+  } else {
+    return;
+  }
+  if (Object->getAddressSpace() != 0)
+    return;
+
+  UME.Type = Type;
+  UME.Action = ActionCall->getCalledFunction();
+  UME.Object.Alloca = Object;
+}
+
 static void addTryBlockMapEntry(WinEHFuncInfo &FuncInfo, int TryLow,
                                 int TryHigh, int CatchHigh,
-                                ArrayRef<const CatchPadInst *> Handlers) {
+                                ArrayRef<const CatchPadInst *> Handlers,
+                                const FuncletPadInst *Owner) {
   WinEHTryBlockMapEntry TBME;
   TBME.TryLow = TryLow;
   TBME.TryHigh = TryHigh;
   TBME.CatchHigh = CatchHigh;
+  TBME.Owner = Owner;
   assert(TBME.TryLow <= TBME.TryHigh);
   for (const CatchPadInst *CPI : Handlers) {
     WinEHHandlerType HT;
@@ -218,6 +325,16 @@ static void addTryBlockMapEntry(WinEHFuncInfo &FuncInfo, int TryLow,
       HT.CatchObj.Alloca = AI;
     else
       HT.CatchObj.Alloca = nullptr;
+    if (isMSVCXXFrameHandler4(CPI->getFunction()->getPersonalityFn())) {
+      for (const User *U : CPI->users()) {
+        const auto *CatchRet = dyn_cast<CatchReturnInst>(U);
+        if (!CatchRet)
+          continue;
+        const BasicBlock *Continuation = CatchRet->getSuccessor();
+        if (!llvm::is_contained(HT.Continuations, Continuation))
+          HT.Continuations.push_back(Continuation);
+      }
+    }
     TBME.HandlerArray.push_back(HT);
   }
   FuncInfo.TryBlockMap.push_back(TBME);
@@ -227,6 +344,31 @@ static BasicBlock *getCleanupRetUnwindDest(const CleanupPadInst *CleanupPad) {
   for (const User *U : CleanupPad->users())
     if (const auto *CRI = dyn_cast<CleanupReturnInst>(U))
       return CRI->getUnwindDest();
+  return nullptr;
+}
+
+static BasicBlock *getCleanupPadUnwindDest(const CleanupPadInst *CleanupPad) {
+  if (BasicBlock *UnwindDest = getCleanupRetUnwindDest(CleanupPad))
+    return UnwindDest;
+  // A noreturn cleanup pad has no cleanupret, so check funclet-bundled invokes
+  // unwinding out of this cleanup pad to an enclosing EH pad.
+  for (const User *U : CleanupPad->users()) {
+    const auto *II = dyn_cast<InvokeInst>(U);
+    if (!II)
+      continue;
+    auto Bundle = II->getOperandBundle(LLVMContext::OB_funclet);
+    if (!Bundle || Bundle->Inputs.front() != CleanupPad)
+      continue;
+    BasicBlock *UnwindDest = II->getUnwindDest();
+    const Instruction *DestPad = &*UnwindDest->getFirstNonPHIIt();
+    Value *DestParent = nullptr;
+    if (const auto *CS = dyn_cast<CatchSwitchInst>(DestPad))
+      DestParent = CS->getParentPad();
+    else if (const auto *CP = dyn_cast<CleanupPadInst>(DestPad))
+      DestParent = CP->getParentPad();
+    if (DestParent && DestParent != CleanupPad)
+      return UnwindDest;
+  }
   return nullptr;
 }
 
@@ -276,137 +418,99 @@ static void calculateStateNumbersForInvokes(const Function *Fn,
 
 // See comments below for calculateSEHStateForAsynchEH().
 // State - incoming State of normal paths
-struct WorkItem {
-  const BasicBlock *Block;
-  int State;
-  WorkItem(const BasicBlock *BB, int St) {
-    Block = BB;
-    State = St;
-  }
-};
-void llvm::calculateCXXStateForAsynchEH(const BasicBlock *BB, int State,
-                                        WinEHFuncInfo &EHInfo) {
-  SmallVector<struct WorkItem *, 8> WorkList;
-  struct WorkItem *WI = new WorkItem(BB, State);
-  WorkList.push_back(WI);
+// Propagate asynchronous EH scope states over the CFG starting from EntryBB.
+// A __try/C++ scope is a SEME region entered via seh.{try,scope}.begin and
+// exited via seh.{try,scope}.end (or cleanupret/catchret). Side exits can only
+// reach enclosing scopes with lower state numbers, so the minimum state wins at
+// merge points.
+template <typename GetParentStateFn>
+static void propagateAsyncEHStates(const BasicBlock *EntryBB, int EntryState,
+                                   WinEHFuncInfo &EHInfo, bool PopOnCatchRet,
+                                   GetParentStateFn GetParentState) {
+  SmallVector<std::pair<const BasicBlock *, int>, 16> WorkList;
+  WorkList.emplace_back(EntryBB, EntryState);
 
   while (!WorkList.empty()) {
-    WI = WorkList.pop_back_val();
-    const BasicBlock *BB = WI->Block;
-    int State = WI->State;
-    delete WI;
+    auto [BB, State] = WorkList.pop_back_val();
     auto [StateIt, Inserted] = EHInfo.BlockToStateMap.try_emplace(BB);
     if (!Inserted && StateIt->second <= State)
       continue; // skip blocks already visited by lower State
 
     BasicBlock::const_iterator It = BB->getFirstNonPHIIt();
-    const llvm::Instruction *TI = BB->getTerminator();
+    const Instruction *TI = BB->getTerminator();
     if (It->isEHPad())
       State = EHInfo.EHPadStateMap[&*It];
     StateIt->second = State; // Record state, also flag visiting
 
-    if ((isa<CleanupReturnInst>(TI) || isa<CatchReturnInst>(TI)) && State > 0) {
-      // Retrive the new State
-      State = EHInfo.CxxUnwindMap[State].ToState; // Retrive next State
-    } else if (isa<InvokeInst>(TI)) {
-      auto *Call = cast<CallBase>(TI);
-      const Function *Fn = Call->getCalledFunction();
-      if (Fn && Fn->isIntrinsic() &&
-          (Fn->getIntrinsicID() == Intrinsic::seh_scope_begin ||
-           Fn->getIntrinsicID() == Intrinsic::seh_try_begin))
-        // Retrive the new State from seh_scope_begin
-        State = EHInfo.InvokeStateMap[cast<InvokeInst>(TI)];
-      else if (Fn && Fn->isIntrinsic() &&
-               (Fn->getIntrinsicID() == Intrinsic::seh_scope_end ||
-                Fn->getIntrinsicID() == Intrinsic::seh_try_end)) {
-        // In case of conditional ctor, let's retrieve State from Invoke
-        State = EHInfo.InvokeStateMap[cast<InvokeInst>(TI)];
-        // end of current state, retrive new state from UnwindMap
-        State = EHInfo.CxxUnwindMap[State].ToState;
+    if (const auto *CRI = dyn_cast<CatchReturnInst>(TI)) {
+      if (PopOnCatchRet) {
+        State = GetParentState(State);
+      } else {
+        assert(!isMalformedCatchpad(CRI->getCatchPad(),
+                                    EHPersonality::MSVC_X86SEH) &&
+               "Malformed CatchPadInst not caught by win-eh-prepare");
+        (void)CRI;
+      }
+    } else if (isa<CleanupReturnInst>(TI)) {
+      State = GetParentState(State);
+    } else if (const auto *II = dyn_cast<InvokeInst>(TI)) {
+      const Function *Fn = II->getCalledFunction();
+      if (Fn && Fn->isIntrinsic()) {
+        Intrinsic::ID ID = Fn->getIntrinsicID();
+        if (ID == Intrinsic::seh_scope_begin ||
+            ID == Intrinsic::seh_try_begin) {
+          if (auto InvokeIt = EHInfo.InvokeStateMap.find(II);
+              InvokeIt != EHInfo.InvokeStateMap.end())
+            State = InvokeIt->second;
+        } else if (ID == Intrinsic::seh_scope_end ||
+                   ID == Intrinsic::seh_try_end) {
+          auto InvokeIt = EHInfo.InvokeStateMap.find(II);
+          int EndState =
+              InvokeIt != EHInfo.InvokeStateMap.end() ? InvokeIt->second : State;
+          State = GetParentState(EndState);
+        }
       }
     }
-    // Continue push successors into worklist
-    for (auto *SuccBB : successors(BB)) {
-      WI = new WorkItem(SuccBB, State);
-      WorkList.push_back(WI);
-    }
+    for (const BasicBlock *SuccBB : successors(BB))
+      WorkList.emplace_back(SuccBB, State);
   }
 }
 
-// The central theory of this routine is based on the following:
-//   A _try scope is always a SEME (Single Entry Multiple Exits) region
-//     as jumping into a _try is not allowed
-//   The single entry must start with a seh_try_begin() invoke with a
-//     correct State number that is the initial state of the SEME.
-//   Through control-flow, state number is propagated into all blocks.
-//   Side exits marked by seh_try_end() will unwind to parent state via
-//     existing SEHUnwindMap[].
-//   Side exits can ONLY jump into parent scopes (lower state number).
-//   Thus, when a block succeeds various states from its predecessors,
-//     the lowest State trumphs others.
-//   If some exits flow to unreachable, propagation on those paths terminate,
-//     not affecting remaining blocks.
+void llvm::calculateCXXStateForAsynchEH(const BasicBlock *BB, int State,
+                                        WinEHFuncInfo &EHInfo) {
+  propagateAsyncEHStates(
+      BB, State, EHInfo, /*PopOnCatchRet=*/true, [&](int S) {
+        return (S >= 0 && S < static_cast<int>(EHInfo.CxxUnwindMap.size()))
+                   ? EHInfo.CxxUnwindMap[S].ToState
+                   : S;
+      });
+}
+
 void llvm::calculateSEHStateForAsynchEH(const BasicBlock *BB, int State,
                                         WinEHFuncInfo &EHInfo) {
-  SmallVector<struct WorkItem *, 8> WorkList;
-  struct WorkItem *WI = new WorkItem(BB, State);
-  WorkList.push_back(WI);
-
-  while (!WorkList.empty()) {
-    WI = WorkList.pop_back_val();
-    const BasicBlock *BB = WI->Block;
-    int State = WI->State;
-    delete WI;
-    if (auto It = EHInfo.BlockToStateMap.find(BB);
-        It != EHInfo.BlockToStateMap.end() && It->second <= State)
-      continue; // skip blocks already visited by lower State
-
-    BasicBlock::const_iterator It = BB->getFirstNonPHIIt();
-    const llvm::Instruction *TI = BB->getTerminator();
-    if (It->isEHPad())
-      State = EHInfo.EHPadStateMap[&*It];
-    EHInfo.BlockToStateMap[BB] = State; // Record state
-
-    if (isa<CatchPadInst>(It) && isa<CatchReturnInst>(TI)) {
-      assert(!isMalformedCatchpad(cast<CatchPadInst>(It),
-                                  EHPersonality::MSVC_X86SEH) &&
-             "Malformed CatchPadInst not caught by win-eh-prepare");
-      const Constant *FilterOrNull = cast<Constant>(
-          cast<CatchPadInst>(It)->getArgOperand(0)->stripPointerCasts());
-      const Function *Filter = dyn_cast<Function>(FilterOrNull);
-      if (!Filter || !Filter->getName().starts_with("__IsLocalUnwind"))
-        State = EHInfo.SEHUnwindMap[State].ToState; // Retrive next State
-    } else if ((isa<CleanupReturnInst>(TI) || isa<CatchReturnInst>(TI)) &&
-               State > 0) {
-      // Retrive the new State.
-      State = EHInfo.SEHUnwindMap[State].ToState; // Retrive next State
-    } else if (isa<InvokeInst>(TI)) {
-      auto *Call = cast<CallBase>(TI);
-      const Function *Fn = Call->getCalledFunction();
-      if (Fn && Fn->isIntrinsic() &&
-          Fn->getIntrinsicID() == Intrinsic::seh_try_begin)
-        // Retrive the new State from seh_try_begin
-        State = EHInfo.InvokeStateMap[cast<InvokeInst>(TI)];
-      else if (Fn && Fn->isIntrinsic() &&
-               Fn->getIntrinsicID() == Intrinsic::seh_try_end)
-        // end of current state, retrive new state from UnwindMap
-        State = EHInfo.SEHUnwindMap[State].ToState;
-    }
-    // Continue push successors into worklist
-    for (auto *SuccBB : successors(BB)) {
-      WI = new WorkItem(SuccBB, State);
-      WorkList.push_back(WI);
-    }
-  }
+  propagateAsyncEHStates(
+      BB, State, EHInfo, /*PopOnCatchRet=*/false, [&](int S) {
+        return (S >= 0 && S < static_cast<int>(EHInfo.SEHUnwindMap.size()))
+                   ? EHInfo.SEHUnwindMap[S].ToState
+                   : S;
+      });
 }
 
 // Given BB which ends in an unwind edge, return the EHPad that this BB belongs
-// to. If the unwind edge came from an invoke, return null.
+// to. An invoke inside a cleanup pad may be its only exit when the cleanup
+// body does not return, so it still contributes a nested unwind state.
 static const BasicBlock *getEHPadFromPredecessor(const BasicBlock *BB,
                                                  Value *ParentPad) {
   const Instruction *TI = BB->getTerminator();
-  if (isa<InvokeInst>(TI))
-    return nullptr;
+  if (const auto *II = dyn_cast<InvokeInst>(TI)) {
+    if (auto Bundle = II->getOperandBundle(LLVMContext::OB_funclet)) {
+      if (const auto *Pad =
+              dyn_cast<CleanupPadInst>(Bundle->Inputs.front()))
+        return Pad->getParentPad() == ParentPad ? Pad->getParent() : nullptr;
+    }
+    const auto *Pad = dyn_cast<CleanupPadInst>(&*BB->getFirstNonPHIIt());
+    return Pad && Pad->getParentPad() == ParentPad ? BB : nullptr;
+  }
   if (auto *CatchSwitch = dyn_cast<CatchSwitchInst>(TI)) {
     if (CatchSwitch->getParentPad() != ParentPad)
       return nullptr;
@@ -424,7 +528,8 @@ static const BasicBlock *getEHPadFromPredecessor(const BasicBlock *BB,
 //      FuncInfo.EHPadStateMap[] and FuncInfo.CxxUnwindMap[]
 static void calculateCXXStateNumbers(WinEHFuncInfo &FuncInfo,
                                      const Instruction *FirstNonPHI,
-                                     int ParentState) {
+                                     int ParentState,
+                                     const FuncletPadInst *Owner) {
   const BasicBlock *BB = FirstNonPHI->getParent();
   assert(BB->isEHPad() && "not a funclet!");
 
@@ -437,14 +542,14 @@ static void calculateCXXStateNumbers(WinEHFuncInfo &FuncInfo,
       auto *CatchPad = cast<CatchPadInst>(CatchPadBB->getFirstNonPHIIt());
       Handlers.push_back(CatchPad);
     }
-    int TryLow = addUnwindMapEntry(FuncInfo, ParentState, nullptr);
+    int TryLow = addUnwindMapEntry(FuncInfo, ParentState, nullptr, Owner);
     FuncInfo.EHPadStateMap[CatchSwitch] = TryLow;
     for (const BasicBlock *PredBlock : predecessors(BB))
       if ((PredBlock = getEHPadFromPredecessor(PredBlock,
                                                CatchSwitch->getParentPad())))
         calculateCXXStateNumbers(FuncInfo, &*PredBlock->getFirstNonPHIIt(),
-                                 TryLow);
-    int CatchLow = addUnwindMapEntry(FuncInfo, ParentState, nullptr);
+                                 TryLow, Owner);
+    int CatchLow = addUnwindMapEntry(FuncInfo, ParentState, nullptr, Owner);
 
     // catchpads are separate funclets in C++ EH due to the way rethrow works.
     int TryHigh = CatchLow - 1;
@@ -455,7 +560,7 @@ static void calculateCXXStateNumbers(WinEHFuncInfo &FuncInfo,
     const Module *Mod = BB->getParent()->getParent();
     bool IsPreOrder = Mod->getTargetTriple().isArch64Bit();
     if (IsPreOrder)
-      addTryBlockMapEntry(FuncInfo, TryLow, TryHigh, CatchLow, Handlers);
+      addTryBlockMapEntry(FuncInfo, TryLow, TryHigh, CatchLow, Handlers, Owner);
     unsigned TBMEIdx = FuncInfo.TryBlockMap.size() - 1;
 
     for (const auto *CatchPad : Handlers) {
@@ -465,15 +570,15 @@ static void calculateCXXStateNumbers(WinEHFuncInfo &FuncInfo,
         if (auto *InnerCatchSwitch = dyn_cast<CatchSwitchInst>(UserI)) {
           BasicBlock *UnwindDest = InnerCatchSwitch->getUnwindDest();
           if (!UnwindDest || UnwindDest == CatchSwitch->getUnwindDest())
-            calculateCXXStateNumbers(FuncInfo, UserI, CatchLow);
+            calculateCXXStateNumbers(FuncInfo, UserI, CatchLow, CatchPad);
         }
         if (auto *InnerCleanupPad = dyn_cast<CleanupPadInst>(UserI)) {
-          BasicBlock *UnwindDest = getCleanupRetUnwindDest(InnerCleanupPad);
+          BasicBlock *UnwindDest = getCleanupPadUnwindDest(InnerCleanupPad);
           // If a nested cleanup pad reports a null unwind destination and the
           // enclosing catch pad doesn't it must be post-dominated by an
           // unreachable instruction.
           if (!UnwindDest || UnwindDest == CatchSwitch->getUnwindDest())
-            calculateCXXStateNumbers(FuncInfo, UserI, CatchLow);
+            calculateCXXStateNumbers(FuncInfo, UserI, CatchLow, CatchPad);
         }
       }
     }
@@ -482,7 +587,8 @@ static void calculateCXXStateNumbers(WinEHFuncInfo &FuncInfo,
     if (IsPreOrder)
       FuncInfo.TryBlockMap[TBMEIdx].CatchHigh = CatchHigh;
     else // PostOrder
-      addTryBlockMapEntry(FuncInfo, TryLow, TryHigh, CatchHigh, Handlers);
+      addTryBlockMapEntry(FuncInfo, TryLow, TryHigh, CatchHigh, Handlers,
+                          Owner);
 
     LLVM_DEBUG(dbgs() << "TryLow[" << BB->getName() << "]: " << TryLow << '\n');
     LLVM_DEBUG(dbgs() << "TryHigh[" << BB->getName() << "]: " << TryHigh
@@ -498,7 +604,10 @@ static void calculateCXXStateNumbers(WinEHFuncInfo &FuncInfo,
     if (!Inserted)
       return;
 
-    int CleanupState = addUnwindMapEntry(FuncInfo, ParentState, BB);
+    int CleanupState = addUnwindMapEntry(FuncInfo, ParentState, BB, Owner);
+    if (isMSVCXXFrameHandler4(BB->getParent()->getPersonalityFn()))
+      recognizeFH4DirectCleanup(CleanupPad,
+                                FuncInfo.CxxUnwindMap[CleanupState]);
     It->second = CleanupState;
     LLVM_DEBUG(dbgs() << "Assigning state #" << CleanupState << " to BB "
                       << BB->getName() << '\n');
@@ -506,7 +615,7 @@ static void calculateCXXStateNumbers(WinEHFuncInfo &FuncInfo,
       if ((PredBlock = getEHPadFromPredecessor(PredBlock,
                                                CleanupPad->getParentPad()))) {
         calculateCXXStateNumbers(FuncInfo, &*PredBlock->getFirstNonPHIIt(),
-                                 CleanupState);
+                                 CleanupState, Owner);
       }
     }
     for (const Instruction *UserI : CleanupPad->users()) {
@@ -566,12 +675,33 @@ static void calculateSEHStateNumbers(WinEHFuncInfo &FuncInfo,
     const Function *Filter = dyn_cast<Function>(FilterOrNull);
     assert((Filter || FilterOrNull->isNullValue()) &&
            "unexpected filter value");
+    bool IsLocalUnwind = isLocalUnwindCatchSwitch(CatchSwitch);
+    if (IsLocalUnwind) {
+      // On table-based SEH targets, when nested inside an enclosing SEH scope
+      // (ParentState != -1), keep a barrier ScopeTable entry whose JumpTarget
+      // is CatchPadBB and whose filter returns EXCEPTION_CONTINUE_SEARCH (0) so
+      // _local_unwind stops before executing enclosing __finally handlers twice.
+      const Triple &TT = BB->getParent()->getParent()->getTargetTriple();
+      if (ParentState == -1 || TT.getArch() == Triple::x86) {
+        FuncInfo.EHPadStateMap[CatchSwitch] = ParentState;
+        FuncInfo.EHPadStateMap[CatchPad] = ParentState;
+        for (const BasicBlock *PredBlock : predecessors(BB))
+          if ((PredBlock = getEHPadFromPredecessor(PredBlock,
+                                                   CatchSwitch->getParentPad())))
+            calculateSEHStateNumbers(FuncInfo, &*PredBlock->getFirstNonPHIIt(),
+                                     ParentState);
+        return;
+      }
+    }
     int TryState = addSEHExcept(FuncInfo, ParentState, Filter, CatchPadBB);
 
     // Everything in the __try block uses TryState as its parent state.
+    // The __except handler body itself (CatchPad) executes in ParentState so
+    // faults inside the __except handler unwind to the enclosing scope rather
+    // than re-entering the same __except handler.
     FuncInfo.EHPadStateMap[CatchSwitch] = TryState;
-    FuncInfo.EHPadStateMap[CatchPad] = TryState;
-    LLVM_DEBUG(dbgs() << "Assigning state #" << TryState << " to BB "
+    FuncInfo.EHPadStateMap[CatchPad] = ParentState;
+    LLVM_DEBUG(dbgs() << "Assigning state #" << ParentState << " to BB "
                       << CatchPadBB->getName() << '\n');
     for (const BasicBlock *PredBlock : predecessors(BB))
       if ((PredBlock = getEHPadFromPredecessor(PredBlock,
@@ -588,7 +718,7 @@ static void calculateSEHStateNumbers(WinEHFuncInfo &FuncInfo,
           calculateSEHStateNumbers(FuncInfo, UserI, ParentState);
       }
       if (auto *InnerCleanupPad = dyn_cast<CleanupPadInst>(UserI)) {
-        BasicBlock *UnwindDest = getCleanupRetUnwindDest(InnerCleanupPad);
+        BasicBlock *UnwindDest = getCleanupPadUnwindDest(InnerCleanupPad);
         // If a nested cleanup pad reports a null unwind destination and the
         // enclosing catch pad doesn't it must be post-dominated by an
         // unreachable instruction.
@@ -628,7 +758,7 @@ static bool isTopLevelPadForMSVC(const Instruction *EHPad) {
            CatchSwitch->unwindsToCaller();
   if (auto *CleanupPad = dyn_cast<CleanupPadInst>(EHPad))
     return isa<ConstantTokenNone>(CleanupPad->getParentPad()) &&
-           getCleanupRetUnwindDest(CleanupPad) == nullptr;
+           getCleanupPadUnwindDest(CleanupPad) == nullptr;
   if (isa<CatchPadInst>(EHPad))
     return false;
   llvm_unreachable("unexpected EHPad!");
@@ -651,8 +781,7 @@ void llvm::calculateSEHStateNumbers(const Function *Fn,
 
   calculateStateNumbersForInvokes(Fn, FuncInfo);
 
-  bool IsEHa = Fn->getParent()->getModuleFlag("eh-asynch");
-  if (IsEHa) {
+  if (usesAsynchronousEH(*Fn)) {
     const BasicBlock *EntryBB = &(Fn->getEntryBlock());
     calculateSEHStateForAsynchEH(EntryBB, -1, FuncInfo);
   }
@@ -670,13 +799,12 @@ void llvm::calculateWinCXXEHStateNumbers(const Function *Fn,
     const Instruction *FirstNonPHI = &*BB.getFirstNonPHIIt();
     if (!isTopLevelPadForMSVC(FirstNonPHI))
       continue;
-    calculateCXXStateNumbers(FuncInfo, FirstNonPHI, -1);
+    calculateCXXStateNumbers(FuncInfo, FirstNonPHI, -1, nullptr);
   }
 
   calculateStateNumbersForInvokes(Fn, FuncInfo);
 
-  bool IsEHa = Fn->getParent()->getModuleFlag("eh-asynch");
-  if (IsEHa) {
+  if (usesAsynchronousEH(*Fn)) {
     const BasicBlock *EntryBB = &(Fn->getEntryBlock());
     calculateCXXStateForAsynchEH(EntryBB, -1, FuncInfo);
   }
@@ -1449,8 +1577,25 @@ void WinEHPrepareImpl::insertPHIStore(
     return;
   }
 
-  // Otherwise, insert the store at the end of the basic block.
-  new StoreInst(PredVal, SpillSlot, PredBlock->getTerminator()->getIterator());
+  // Under asynchronous exceptions (/EHa), a potentially faulting instruction in
+  // PredBlock may unwind to an EH handler before reaching the terminator. Place
+  // the spill store as early as possible (immediately after PredVal if defined
+  // in PredBlock, or at the first insertion point of PredBlock) so the handler
+  // observes the updated value even if a later instruction in PredBlock faults.
+  BasicBlock::iterator InsertPt = PredBlock->getTerminator()->getIterator();
+  if (usesAsynchronousEH(*PredBlock->getParent())) {
+    if (auto *DefI = dyn_cast<Instruction>(PredVal);
+        DefI && DefI->getParent() == PredBlock) {
+      if (isa<PHINode>(DefI) || DefI->isEHPad())
+        InsertPt = PredBlock->getFirstInsertionPt();
+      else if (!DefI->isTerminator())
+        InsertPt = std::next(DefI->getIterator());
+    } else {
+      InsertPt = PredBlock->getFirstInsertionPt();
+    }
+  }
+
+  new StoreInst(PredVal, SpillSlot, InsertPt);
 }
 
 void WinEHPrepareImpl::replaceUseWithLoad(

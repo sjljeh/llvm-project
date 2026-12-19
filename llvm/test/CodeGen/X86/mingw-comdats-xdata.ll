@@ -56,9 +56,10 @@ return:                                           ; preds = %lpad, %invoke.cont
 
 ; GNU: .section        .text$_Z3fooi,"xr",discard,_Z3fooi
 ; GNU: _Z3fooi:
-; GNU: .section        .xdata$_Z3fooi,"dr"
-; GNU: .linkonce       discard
+; GNU: .seh_handlerdata
 ; GNU: GCC_except_table1:
+; GNU: .section        .text$_Z3fooi,"xr",discard,_Z3fooi
+; GNU: .seh_endproc
 ; GNU: .section        .data$gv,"dw",discard,gv
 ; GNU: gv:
 ; GNU: .long 42

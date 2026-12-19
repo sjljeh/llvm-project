@@ -107,6 +107,7 @@ void FunctionLoweringInfo::set(const Function &fn, MachineFunction &mf,
 
   // If this personality uses funclets, we need to do a bit more work.
   DenseMap<const AllocaInst *, TinyPtrVector<int *>> CatchObjects;
+  DenseMap<const AllocaInst *, TinyPtrVector<int *>> FH4UnwindObjects;
   EHPersonality Personality = classifyEHPersonality(
       Fn->hasPersonalityFn() ? Fn->getPersonalityFn() : nullptr);
   if (isFuncletEHPersonality(Personality)) {
@@ -128,6 +129,13 @@ void FunctionLoweringInfo::set(const Function &fn, MachineFunction &mf,
           H.CatchObj.FrameIndex = INT_MAX;
       }
     }
+    for (CxxUnwindMapEntry &UME : EHInfo.CxxUnwindMap)
+      if (UME.Type == CxxUnwindMapEntry::ActionType::DtorWithObj ||
+          UME.Type == CxxUnwindMapEntry::ActionType::DtorWithPtrToObj) {
+        const AllocaInst *AI = UME.Object.Alloca;
+        UME.Object.FrameIndex = INT_MAX;
+        FH4UnwindObjects[AI].push_back(&UME.Object.FrameIndex);
+      }
   }
 
   // Initialize the mapping of values to registers.  This is only set up for
@@ -154,7 +162,12 @@ void FunctionLoweringInfo::set(const Function &fn, MachineFunction &mf,
           if (Iter != CatchObjects.end() && TLI->needsFixedCatchObjects()) {
             FrameIndex = MF->getFrameInfo().CreateFixedObject(
                 TySize, 0, /*IsImmutable=*/false, /*isAliased=*/true);
-            MF->getFrameInfo().setObjectAlignment(FrameIndex, Alignment);
+            // Fixed WinEH catch slots are addressed relative to the unrealigned
+            // EstablisherFrame, so cap their alignment to the ABI stack align
+            // to avoid impossible alignment assumptions and pointless stack
+            // realignment.
+            MF->getFrameInfo().setObjectAlignment(
+                FrameIndex, std::min(Alignment, StackAlign));
           } else {
             FrameIndex = MF->getFrameInfo().CreateStackObject(TySize, Alignment,
                                                               false, AI);
@@ -173,6 +186,10 @@ void FunctionLoweringInfo::set(const Function &fn, MachineFunction &mf,
             for (int *CatchObjPtr : Iter->second)
               *CatchObjPtr = FrameIndex;
           }
+          if (auto UnwindIter = FH4UnwindObjects.find(AI);
+              UnwindIter != FH4UnwindObjects.end())
+            for (int *UnwindObjPtr : UnwindIter->second)
+              *UnwindObjPtr = FrameIndex;
         } else {
           // FIXME: Overaligned static allocas should be grouped into
           // a single dynamic allocation instead of using a separate
@@ -327,6 +344,12 @@ void FunctionLoweringInfo::set(const Function &fn, MachineFunction &mf,
       for (WinEHHandlerType &H : TBME.HandlerArray) {
         if (H.Handler)
           H.Handler = getMBB(cast<const BasicBlock *>(H.Handler));
+        for (MBBOrBasicBlock &Continuation : H.Continuations) {
+          MachineBasicBlock *ContMBB =
+              getMBB(cast<const BasicBlock *>(Continuation));
+          ContMBB->setMachineBlockAddressTaken();
+          Continuation = ContMBB;
+        }
       }
     }
     for (CxxUnwindMapEntry &UME : EHInfo.CxxUnwindMap)

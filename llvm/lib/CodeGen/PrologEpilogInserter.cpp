@@ -24,6 +24,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
@@ -216,6 +217,13 @@ bool PEIImpl::run(MachineFunction &MF) {
 
   RS = TRI->requiresRegisterScavenging(MF) ? new RegScavenger() : nullptr;
   FrameIndexVirtualScavenging = TRI->requiresFrameIndexScavenging(MF);
+
+  // Populate EHScopeMembership once for the entire PEI pass so target hooks
+  // (hasReservedCallFrame, emitCatchRetReturnValue, eliminateFrameIndex) can
+  // query funclet membership in O(1) without recomputing it.
+  if (MF.hasEHFunclets())
+    if (WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo())
+      EHInfo->EHScopeMembership = getEHScopeMembership(MF);
 
   // Spill frame pointer and/or base pointer registers if they are clobbered.
   // It is placed before call frame instruction elimination so it will not mess
@@ -1083,8 +1091,10 @@ void PEIImpl::calculateFrameObjectOffsets(MachineFunction &MF) {
     ObjectsToAllocate.push_back(i);
   }
 
-  // Allocate the EH registration node first if one is present.
-  if (EHRegNodeFrameIndex != std::numeric_limits<int>::max())
+  // Allocate the EH registration node first if one is present (unless the
+  // target already pinned it to a fixed frame slot).
+  if (EHRegNodeFrameIndex != std::numeric_limits<int>::max() &&
+      !MFI.isFixedObjectIndex(EHRegNodeFrameIndex))
     AdjustStackOffset(MFI, EHRegNodeFrameIndex, StackGrowsDown, Offset,
                       MaxAlign);
 
@@ -1358,7 +1368,7 @@ void PEIImpl::replaceFrameIndicesBackward(MachineFunction &MF) {
 
   for (auto &MBB : MF) {
     int SPAdj = 0;
-    if (!MBB.succ_empty()) {
+    if (!MBB.succ_empty() && !TFI.hasReservedCallFrame(MF, MBB)) {
       // Get the SP adjustment for the end of MBB from the start of any of its
       // successors. They should all be the same.
       assert(all_of(MBB.successors(), [&MBB](const MachineBasicBlock *Succ) {
@@ -1385,7 +1395,9 @@ void PEIImpl::replaceFrameIndices(MachineFunction &MF) {
   const TargetFrameLowering &TFI = *MF.getSubtarget().getFrameLowering();
 
   for (auto &MBB : MF) {
-    int SPAdj = TFI.alignSPAdjust(MBB.getCallFrameSize());
+    int SPAdj = TFI.hasReservedCallFrame(MF, MBB)
+                    ? 0
+                    : TFI.alignSPAdjust(MBB.getCallFrameSize());
     if (TFI.getStackGrowthDirection() == TargetFrameLowering::StackGrowsUp)
       SPAdj = -SPAdj;
 
@@ -1506,7 +1518,8 @@ void PEIImpl::replaceFrameIndicesBackward(MachineBasicBlock *BB,
     MachineInstr &MI = *std::prev(I);
 
     if (TII.isFrameInstr(MI)) {
-      SPAdj -= TII.getSPAdjust(MI);
+      if (!TFI.hasReservedCallFrame(MF, *BB))
+        SPAdj -= TII.getSPAdjust(MI);
       TFI.eliminateCallFramePseudoInstr(MF, *BB, &MI);
       continue;
     }
@@ -1543,11 +1556,13 @@ void PEIImpl::replaceFrameIndices(MachineBasicBlock *BB, MachineFunction &MF,
   const TargetFrameLowering *TFI = MF.getSubtarget().getFrameLowering();
 
   bool InsideCallSequence = false;
+  bool ReserveCallFrame = TFI->hasReservedCallFrame(MF, *BB);
 
   for (MachineBasicBlock::iterator I = BB->begin(); I != BB->end(); ) {
     if (TII.isFrameInstr(*I)) {
       InsideCallSequence = TII.isFrameSetup(*I);
-      SPAdj += TII.getSPAdjust(*I);
+      if (!ReserveCallFrame)
+        SPAdj += TII.getSPAdjust(*I);
       I = TFI->eliminateCallFramePseudoInstr(MF, *BB, I);
       continue;
     }
@@ -1594,7 +1609,7 @@ void PEIImpl::replaceFrameIndices(MachineBasicBlock *BB, MachineFunction &MF,
     // Note that this must come after eliminateFrameIndex, because
     // if I itself referred to a frame index, we shouldn't count its own
     // adjustment.
-    if (DidFinishLoop && InsideCallSequence)
+    if (DidFinishLoop && InsideCallSequence && !ReserveCallFrame)
       SPAdj += TII.getSPAdjust(MI);
 
     if (DoIncr && I != BB->end())

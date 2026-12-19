@@ -1447,6 +1447,17 @@ bool SelectionDAGISel::PrepareEHLandingPad() {
                 TII->get(TargetOpcode::COPY), VReg)
             .addReg(EHPhysReg, RegState::Kill);
       }
+      const TargetRegisterInfo &TRI = *MF->getSubtarget().getRegisterInfo();
+      if (isAsynchronousEHPersonality(Pers) ||
+          TRI.getWinEHPadPreservedMask(*MF)) {
+        // SEH __except catchpads resume directly in the parent function after
+        // unwinding, and targets such as 32-bit x86 MSVC C++ EH resume via
+        // _JumpToContinuation without restoring callee-saved GPRs (even when no
+        // non-intrinsic invoke survived, e.g. under /EHa). Record any
+        // unwinder-clobbered registers in MRI so PEI saves/restores them.
+        if (const uint32_t *RegMask = MBB->getBeginClobberMask(&TRI))
+          MF->getRegInfo().addPhysRegsUsedFromRegMask(RegMask);
+      }
     }
     return true;
   }
@@ -1484,42 +1495,61 @@ bool SelectionDAGISel::PrepareEHLandingPad() {
   return true;
 }
 
-// Mark and Report IPToState for each Block under IsEHa
+// Mark AsyncEHState for each MachineBasicBlock under asynchronous EH.
+// Block-level EH_LABEL ranges are emitted later in FuncletLayout once all
+// Machine passes (FinalizeISel, MachineLICM, MachineSink, BranchFolding,
+// MachineBlockPlacement) have finalized block layout.
 void SelectionDAGISel::reportIPToStateForBlocks(MachineFunction *MF) {
   llvm::WinEHFuncInfo *EHInfo = MF->getWinEHFuncInfo();
   if (!EHInfo)
     return;
+
+  const Function &F = MF->getFunction();
+  EHPersonality Personality =
+      classifyEHPersonality(F.hasPersonalityFn() ? F.getPersonalityFn()
+                                                 : nullptr);
+  bool IsCXX = isFuncletEHPersonality(Personality) &&
+               !isAsynchronousEHPersonality(Personality);
+
+  DenseMap<const BasicBlock *, int> BBBaseState;
+  DenseSet<const BasicBlock *> CleanupFuncletBBs;
+  if (IsCXX) {
+    DenseMap<BasicBlock *, ColorVector> BlockColors =
+        colorEHFunclets(const_cast<Function &>(F));
+    for (const auto &[BB, Colors] : BlockColors) {
+      if (Colors.empty())
+        continue;
+      const BasicBlock *EntryBB = Colors.front();
+      if (EntryBB == &F.getEntryBlock()) {
+        BBBaseState[BB] = -1;
+      } else if (isa<CleanupPadInst>(EntryBB->getFirstNonPHIIt())) {
+        CleanupFuncletBBs.insert(BB);
+      } else if (const auto *CatchPad =
+                     dyn_cast<CatchPadInst>(EntryBB->getFirstNonPHIIt())) {
+        auto It = EHInfo->FuncletBaseStateMap.find(CatchPad);
+        BBBaseState[BB] =
+            It != EHInfo->FuncletBaseStateMap.end() ? It->second : -1;
+      }
+    }
+  }
+
   for (MachineBasicBlock &MBB : *MF) {
     const BasicBlock *BB = MBB.getBasicBlock();
-    int State = EHInfo->BlockToStateMap[BB];
-    if (BB->getFirstMayFaultInst()) {
-      // Report IP range only for blocks with Faulty inst
-      auto MBBb = MBB.getFirstNonPHI();
+    if (!BB)
+      continue;
+    if (IsCXX && CleanupFuncletBBs.contains(BB))
+      continue;
 
-      if (MBBb == MBB.end())
-        continue;
+    int BaseState = -1;
+    if (auto BaseIt = BBBaseState.find(BB); BaseIt != BBBaseState.end())
+      BaseState = BaseIt->second;
 
-      MachineInstr *MIb = &*MBBb;
-      if (MIb->isTerminator())
-        continue;
+    int State = BaseState;
+    if (auto StateIt = EHInfo->BlockToStateMap.find(BB);
+        StateIt != EHInfo->BlockToStateMap.end())
+      State = StateIt->second;
 
-      // Insert EH Labels
-      MCSymbol *BeginLabel = MF->getContext().createTempSymbol();
-      MCSymbol *EndLabel = MF->getContext().createTempSymbol();
-      EHInfo->addIPToStateRange(State, BeginLabel, EndLabel);
-      BuildMI(MBB, MBBb, SDB->getCurDebugLoc(),
-              TII->get(TargetOpcode::EH_LABEL))
-          .addSym(BeginLabel);
-      auto MBBe = MBB.instr_end();
-      MachineInstr *MIe = &*(--MBBe);
-      // insert before (possible multiple) terminators
-      while (MIe->isTerminator())
-        MIe = &*(--MBBe);
-      ++MBBe;
-      BuildMI(MBB, MBBe, SDB->getCurDebugLoc(),
-              TII->get(TargetOpcode::EH_LABEL))
-          .addSym(EndLabel);
-    }
+    MBB.setAsyncEHState(State);
   }
 }
 
@@ -1944,8 +1974,8 @@ void SelectionDAGISel::SelectAllBasicBlocks(const Function &Fn) {
     ElidedArgCopyInstrs.clear();
   }
 
-  // AsynchEH: Report Block State under -AsynchEH
-  if (Fn.getParent()->getModuleFlag("eh-asynch"))
+  // AsynchEH: report the state of potentially faulting blocks.
+  if (MF->getWinEHFuncInfo() && MF->usesAsynchronousEH())
     reportIPToStateForBlocks(MF);
 
   SP->copyToMachineFrameInfo(MF->getFrameInfo());

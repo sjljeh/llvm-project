@@ -14,30 +14,67 @@
 #define LLVM_LIB_CODEGEN_ASMPRINTER_WIN64EXCEPTION_H
 
 #include "EHStreamer.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/TargetFrameLowering.h"
+#include <optional>
 #include <vector>
 
 namespace llvm {
+class FuncletPadInst;
 class GlobalValue;
-class MachineFunction;
 class MCExpr;
 class MCSection;
 struct WinEHFuncInfo;
 
 class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
+  /// Top-level state used to represent unwind to caller.
+  static constexpr int NullState = -1;
+
+  struct WinEHStateChange {
+    /// EH label immediately after the last range in the previous state, or
+    /// nullptr if the previous state was BaseState.
+    const MCSymbol *PreviousEndLabel;
+
+    /// EH label immediately before the first range in the new state, or nullptr
+    /// if the new state is BaseState.
+    const MCSymbol *NewStartLabel;
+
+    /// New EH state starting at NewStartLabel (or BaseState when closing out).
+    int NewState;
+  };
+
+  struct WinEHFuncletSlice {
+    MachineFunction::const_iterator Begin;
+    MachineFunction::const_iterator End;
+    const FuncletPadInst *Owner = nullptr;
+  };
+
   /// Per-function flag to indicate if personality info should be emitted.
   bool shouldEmitPersonality = false;
 
   /// Per-function flag to indicate if the LSDA should be emitted.
   bool shouldEmitLSDA = false;
 
+  /// True once endFuncletImpl() has already emitted the inline LSDA inside
+  /// .seh_handlerdata before .seh_endproc.
+  bool EmittedInlineLSDA = false;
+
   /// Per-function flag to indicate if frame moves info should be emitted.
   bool shouldEmitMoves = false;
+
+  /// Whether the current function or funclet has its own personality data.
+  bool CurrentFuncletUsesPersonality = false;
 
   /// True if this is a 64-bit target and we should use image relative offsets.
   bool useImageRel32 = false;
 
   /// True if we are generating exception handling on Windows for ARM64.
   bool isAArch64 = false;
+
+  /// Target-supplied /GS unwind handler metadata when the function's unwind
+  /// handler validates the stack protector cookie (__GSHandlerCheck*).
+  std::optional<TargetFrameLowering::WinGSHandlerInfo> GSHandlerInfo;
 
   /// True when explicit pseudos control this function's SEH range boundaries.
   bool HasExplicitWinCFIRanges = false;
@@ -53,6 +90,25 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
 
   void emitCSpecificHandlerTable(const MachineFunction *MF);
 
+  /// Win64 /GS unwind handler support (target-agnostic; offsets come from
+  /// TargetFrameLowering::getWinGSHandlerInfo).
+  std::optional<TargetFrameLowering::WinGSHandlerInfo>
+  getWin64GSHandlerInfo(const MachineFunction &MF);
+  const MCSymbol *getWin64GSHandlerSymbol(StringRef Name);
+  const MCSymbol *getWin64GSHandler(const Function &F);
+  void emitWin64GSHandlerData();
+
+  static const FuncletPadInst *getFuncletPad(const MachineBasicBlock &MBB);
+  static MCSymbol *getMCSymbolForMBB(AsmPrinter *Asm,
+                                     const MachineBasicBlock *MBB);
+  static SmallVector<WinEHFuncletSlice, 4>
+  collectWinEHFuncletSlices(const MachineFunction &MF);
+  static SmallVector<WinEHStateChange, 8>
+  buildWinEHStateChanges(const WinEHFuncInfo &EHInfo,
+                         MachineFunction::const_iterator Begin,
+                         MachineFunction::const_iterator End,
+                         int BaseState = NullState);
+
   void emitSEHActionsForRange(const WinEHFuncInfo &FuncInfo,
                               const MCSymbol *BeginLabel,
                               const MCSymbol *EndLabel, int State);
@@ -60,6 +116,13 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
   /// Emit the EH table data for 32-bit and 64-bit functions using
   /// the __CxxFrameHandler3 personality.
   void emitCXXFrameHandler3Table(const MachineFunction *MF);
+
+  /// Emit compact C++ EH data for __CxxFrameHandler4.
+  void emitCXXFrameHandler4Table(const MachineFunction *MF);
+  bool
+  funcletNeedsCXXFrameHandler4Personality(const MachineBasicBlock &MBB) const;
+
+  MCSymbol *getCXXFuncInfoSymbol(const MachineBasicBlock &MBB) const;
 
   /// Emit the EH table data for _except_handler3 and _except_handler4
   /// personality functions. These are only used on 32-bit and do not use CFI

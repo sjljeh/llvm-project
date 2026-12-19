@@ -17,8 +17,10 @@
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetLowering.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -749,6 +751,12 @@ bool llvm::isInTailCallPosition(const CallBase &Call, const TargetMachine &TM,
   }
 
   const Function *F = ExitBB->getParent();
+  // An MSVC C++ noexcept function relies on its frame remaining on the stack
+  // so __CxxFrameHandler{3,4} can intercept escaping exceptions and call
+  // std::terminate(). Do not tail-call potentially throwing callees.
+  if (!Call.isMustTailCall() && F->hasFnAttribute(MSVCXXNoexceptAttr) &&
+      mayThrowInMSVCXXNoexcept(Call))
+    return false;
   return returnTypeIsEligibleForTailCall(
       F, &Call, Ret, *TM.getSubtargetImpl(*F)->getTargetLowering(),
       ReturnsFirstArg);
@@ -914,8 +922,11 @@ static void collectEHScopeMembers(
     }
 
     // Returns are boundaries where scope transfer can occur, don't follow
-    // successors.
-    if (Visiting->isEHScopeReturnBlock())
+    // successors. Check all terminators because Windows ARM32 places trailing
+    // SEH epilogue metadata pseudos after CATCHRET/CLEANUPRET.
+    if (Visiting->isEHScopeReturnBlock() ||
+        any_of(Visiting->terminators(),
+               [](const MachineInstr &MI) { return MI.isEHScopeReturn(); }))
       continue;
 
     append_range(Worklist, Visiting->successors());
@@ -992,4 +1003,20 @@ llvm::getEHScopeMembership(const MachineFunction &MF) {
       collectEHScopeMembers(EHScopeMembership, EntryBBNumber, &MBB);
 
   return EHScopeMembership;
+}
+
+bool llvm::isInWinEHFunclet(const MachineFunction &MF,
+                            const MachineBasicBlock &MBB) {
+  if (!MF.usesWindowsUnwindInfo() || !MF.hasEHFunclets())
+    return false;
+  if (const WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo()) {
+    auto &Scopes = EHInfo->EHScopeMembership;
+    // Populate on demand and refresh if a late pass (e.g. inline stack probes)
+    // split a block after membership was cached.
+    if (!Scopes.contains(&MBB))
+      Scopes = getEHScopeMembership(MF);
+    auto It = Scopes.find(&MBB);
+    return It != Scopes.end() && It->second != MF.front().getNumber();
+  }
+  return MBB.isEHFuncletEntry();
 }
