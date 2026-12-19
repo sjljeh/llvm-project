@@ -58,6 +58,7 @@
 #include "llvm/CodeGen/TargetLowering.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
+#include "llvm/IR/AsyncEH.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/CodeGenTypes/LowLevelType.h"
 #include "llvm/IR/BasicBlock.h"
@@ -3924,8 +3925,18 @@ void MachineVerifier::verifyLiveRangeSegment(const LiveRange &LR,
     // Check that VNI is live-out of all predecessors.
     for (const MachineBasicBlock *Pred : MFI->predecessors()) {
       SlotIndex PEnd = LiveInts->getMBBEndIdx(Pred);
-      // Predecessor of landing pad live-out on last call.
-      if (MFI->isEHPad()) {
+      // Predecessor of landing pad live-out on last call. Under asynchronous
+      // EH / Windows SEH, an EH edge may exit after the last call instruction
+      // in Pred (e.g. from a later faulting instruction or an empty SEH scope
+      // boundary invoke such as llvm.seh.try.begin/end), so keep MBBEndIdx.
+      // Likewise, a catchret block exiting via an EH-scope-return terminator
+      // (e.g. 32-bit x86 CATCHRET -> RestoreMBB, which is marked isEHPad so
+      // PEI restores stack pointers) executes past earlier calls in Pred.
+      bool IsEHScopeReturnPred = llvm::any_of(
+          Pred->terminators(),
+          [](const MachineInstr &MI) { return MI.isEHScopeReturn(); });
+      if (MFI->isEHPad() && !usesAsynchronousEH(MF->getFunction()) &&
+          !IsEHScopeReturnPred) {
         for (const MachineInstr &MI : llvm::reverse(*Pred)) {
           if (MI.isCall()) {
             PEnd = Indexes->getInstructionIndex(MI).getBoundaryIndex();

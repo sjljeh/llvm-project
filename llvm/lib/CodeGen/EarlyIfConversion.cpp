@@ -456,6 +456,12 @@ bool SSAIfConv::canConvertIf(MachineBasicBlock *MBB, bool Predicate) {
 
   Tail = Succ0->succ_begin()[0];
 
+  // Never merge blocks with differing asynchronous EH states into Head.
+  if (!Succ0->isAsyncEHCompatibleWith(*Head))
+    return false;
+  if (Tail != Succ1 && !Succ1->isAsyncEHCompatibleWith(*Head))
+    return false;
+
   // This is not a triangle.
   if (Tail != Succ1) {
     // Check for a diamond. We won't deal with any critical edges.
@@ -738,7 +744,8 @@ void SSAIfConv::convertIf(SmallVectorImpl<MachineBasicBlock *> &RemoveBlocks,
   }
 
   assert(Head->succ_empty() && "Additional head successors?");
-  if (!ExtraPreds && Head->isLayoutSuccessor(Tail)) {
+  if (!ExtraPreds && Head->isLayoutSuccessor(Tail) &&
+      Head->isAsyncEHCompatibleWith(*Tail)) {
     // Splice Tail onto the end of Head.
     LLVM_DEBUG(dbgs() << "Joining tail " << printMBBReference(*Tail)
                       << " into head " << printMBBReference(*Head) << '\n');

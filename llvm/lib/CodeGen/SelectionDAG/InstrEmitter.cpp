@@ -1062,7 +1062,7 @@ EmitMachineNode(SDNode *Node, bool IsClone, bool IsCloned,
     if (Flags.hasExact())
       MI->setFlag(MachineInstr::MIFlag::IsExact);
 
-    if (Flags.hasNoFPExcept())
+    if (Flags.hasNoFPExcept() && !MF->usesAsynchronousEH())
       MI->setFlag(MachineInstr::MIFlag::NoFPExcept);
 
     if (Flags.hasDisjoint())

@@ -505,6 +505,7 @@ MachineBasicBlock *BranchFolder::SplitMBBAt(MachineBasicBlock &CurMBB,
     computeAndAddLiveIns(LiveRegs, *NewMBB);
 
   // Add the new block to the EH scope.
+  NewMBB->setAsyncEHState(CurMBB.getAsyncEHState());
   const auto &EHScopeI = EHScopeMembership.find(&CurMBB);
   if (EHScopeI != EHScopeMembership.end()) {
     auto n = EHScopeI->second;
@@ -628,7 +629,10 @@ ProfitableToMerge(MachineBasicBlock *MBB1, MachineBasicBlock *MBB2,
                   bool AfterPlacement,
                   MBFIWrapper &MBBFreqInfo,
                   ProfileSummaryInfo *PSI) {
-  // It is never profitable to tail-merge blocks from two different EH scopes.
+  // It is never profitable to tail-merge blocks from two different EH scopes
+  // or different asynchronous-EH states.
+  if (!MBB1->isAsyncEHCompatibleWith(*MBB2))
+    return false;
   if (!EHScopeMembership.empty()) {
     auto EHScope1 = EHScopeMembership.find(MBB1);
     assert(EHScope1 != EHScopeMembership.end());
@@ -1424,7 +1428,7 @@ static bool canFallThroughFromBranch(MachineBasicBlock &MBB, bool UnAnalyzable,
   ++Fallthrough;
   if (Fallthrough == MBB.getParent()->end())
     return false;
-  if (!MBB.isSuccessor(&*Fallthrough))
+  if (!MBB.isSuccessor(&*Fallthrough) || Fallthrough->isEHFuncletEntry())
     return false;
   if (UnAnalyzable)
     return MBB.empty() || !MBB.back().isBarrier() ||
@@ -1536,7 +1540,10 @@ ReoptimizeBlock:
     // analyzeBranch.
     if (PriorCond.empty() && !PriorTBB && MBB->pred_size() == 1 &&
         PrevBB.succ_size() == 1 && PrevBB.isSuccessor(MBB) &&
-        !MBB->hasAddressTaken() && !MBB->isEHPad()) {
+        !MBB->hasAddressTaken() && !MBB->isEHPad() &&
+        (PrevBB.isAsyncEHCompatibleWith(*MBB) || IsEmptyBlock(&PrevBB))) {
+      if (IsEmptyBlock(&PrevBB))
+        PrevBB.setAsyncEHState(MBB->getAsyncEHState());
       LLVM_DEBUG(dbgs() << "\nMerging into block: " << PrevBB
                         << "From MBB: " << *MBB);
       // Remove redundant DBG_VALUEs first.
@@ -2079,8 +2086,10 @@ bool BranchFolder::HoistCommonCodeInSuccs(MachineBasicBlock *MBB) {
     return false;
 
   // Restrict the optimization to cases where MBB is the only predecessor,
-  // it is an obvious win.
-  if (TBB->pred_size() > 1 || FBB->pred_size() > 1)
+  // it is an obvious win. Also never hoist across async-EH state boundaries.
+  if (TBB->pred_size() > 1 || FBB->pred_size() > 1 ||
+      !MBB->isAsyncEHCompatibleWith(*TBB) ||
+      !MBB->isAsyncEHCompatibleWith(*FBB))
     return false;
 
   // Find a suitable position to hoist the common instructions to. Also figure

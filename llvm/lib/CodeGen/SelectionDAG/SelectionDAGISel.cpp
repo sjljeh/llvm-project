@@ -4438,7 +4438,10 @@ void SelectionDAGISel::SelectCodeCommon(SDNode *NodeToMatch,
 
       // Set the NoFPExcept flag when no original matched node could
       // raise an FP exception, but the new node potentially might.
-      if (!MayRaiseFPException && mayRaiseFPException(Res))
+      // Under asynchronous EH, unconstrained FP instructions can still trap if
+      // FP exceptions are unmasked at runtime, so keep NoFPExcept clear.
+      if (!MayRaiseFPException && !MF->usesAsynchronousEH() &&
+          mayRaiseFPException(Res))
         Res->setFlags(Res->getFlags() | SDNodeFlags::NoFPExcept);
 
       // If the node had chain/glue results, update our notion of the current

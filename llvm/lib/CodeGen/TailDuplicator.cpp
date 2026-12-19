@@ -737,6 +737,9 @@ bool TailDuplicator::duplicateSimpleBB(
     if (bothUsedInPHI(*PredBB, Succs))
       continue;
 
+    if (!TailBB->isAsyncEHCompatibleWith(*PredBB))
+      continue;
+
     MachineBasicBlock *PredTBB = nullptr, *PredFBB = nullptr;
     SmallVector<MachineOperand, 4> PredCond;
     if (TII->analyzeBranch(*PredBB, PredTBB, PredFBB, PredCond))
@@ -797,6 +800,10 @@ bool TailDuplicator::duplicateSimpleBB(
 
 bool TailDuplicator::canTailDuplicate(MachineBasicBlock *TailBB,
                                       MachineBasicBlock *PredBB) {
+  // Never duplicate across asynchronous-EH state boundaries.
+  if (!TailBB->isAsyncEHCompatibleWith(*PredBB))
+    return false;
+
   // EH edges are ignored by analyzeBranch.
   if (PredBB->succ_size() > 1)
     return false;

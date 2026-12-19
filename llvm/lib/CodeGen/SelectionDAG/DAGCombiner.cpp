@@ -5306,29 +5306,33 @@ static SDValue simplifyDivRem(SDNode *N, SelectionDAG &DAG) {
   unsigned Opc = N->getOpcode();
   bool IsDiv = (ISD::SDIV == Opc) || (ISD::UDIV == Opc);
 
-  // X / undef -> undef
-  // X % undef -> undef
-  // X / 0 -> undef
-  // X % 0 -> undef
-  // NOTE: This includes vectors where any divisor element is zero/undef.
-  if (DAG.isUndef(Opc, {N0, N1}))
-    return DAG.getUNDEF(VT);
+  const bool AsyncEH = DAG.getMachineFunction().usesAsynchronousEH();
 
-  // undef / X -> 0
-  // undef % X -> 0
-  if (N0.isUndef())
-    return DAG.getConstant(0, DL, VT);
+  if (!AsyncEH) {
+    // X / undef -> undef
+    // X % undef -> undef
+    // X / 0 -> undef
+    // X % 0 -> undef
+    // NOTE: This includes vectors where any divisor element is zero/undef.
+    if (DAG.isUndef(Opc, {N0, N1}))
+      return DAG.getUNDEF(VT);
 
-  // 0 / X -> 0
-  // 0 % X -> 0
-  ConstantSDNode *N0C = isConstOrConstSplat(N0);
-  if (N0C && N0C->isZero())
-    return N0;
+    // undef / X -> 0
+    // undef % X -> 0
+    if (N0.isUndef())
+      return DAG.getConstant(0, DL, VT);
 
-  // X / X -> 1
-  // X % X -> 0
-  if (N0 == N1)
-    return DAG.getConstant(IsDiv ? 1 : 0, DL, VT);
+    // 0 / X -> 0
+    // 0 % X -> 0
+    ConstantSDNode *N0C = isConstOrConstSplat(N0);
+    if (N0C && N0C->isZero())
+      return N0;
+
+    // X / X -> 1
+    // X % X -> 0
+    if (N0 == N1)
+      return DAG.getConstant(IsDiv ? 1 : 0, DL, VT);
+  }
 
   // X / 1 -> X
   // X % 1 -> 0
@@ -5359,9 +5363,10 @@ SDValue DAGCombiner::visitSDIV(SDNode *N) {
     if (SDValue FoldedVOp = SimplifyVBinOp(N, DL))
       return FoldedVOp;
 
-  // fold (sdiv X, -1) -> 0-X
+  // fold (sdiv X, -1) -> 0-X (not valid under async EH where INT_MIN / -1 traps)
   ConstantSDNode *N1C = isConstOrConstSplat(N1);
-  if (N1C && N1C->isAllOnes())
+  if (N1C && N1C->isAllOnes() &&
+      !DAG.getMachineFunction().usesAsynchronousEH())
     return DAG.getNegative(N0, DL, VT);
 
   // fold (sdiv X, MIN_SIGNED) -> select(X == MIN_SIGNED, 1, 0)
@@ -5560,8 +5565,10 @@ SDValue DAGCombiner::visitUDIV(SDNode *N) {
 
   // Simplify the operands using demanded-bits information.
   // We don't have demanded bits support for UDIV so this just enables constant
-  // folding based on known bits.
-  if (SimplifyDemandedBits(SDValue(N, 0)))
+  // folding based on known bits (which must not drop trapping 0 / %b under
+  // async EH).
+  if (!DAG.getMachineFunction().usesAsynchronousEH() &&
+      SimplifyDemandedBits(SDValue(N, 0)))
     return SDValue(N, 0);
 
   return SDValue();
@@ -5585,7 +5592,9 @@ SDValue DAGCombiner::visitUDIVLike(SDValue N0, SDValue N1, SDNode *N) {
   }
 
   // fold (udiv x, (shl c, y)) -> x >>u (log2(c)+y) iff c is power of 2
-  if (N1.getOpcode() == ISD::SHL) {
+  // Under async EH, (shl c, y) can shift out to 0 and trap.
+  if (N1.getOpcode() == ISD::SHL &&
+      !DAG.getMachineFunction().usesAsynchronousEH()) {
     SDValue N10 = N1.getOperand(0);
     if (isConstantOrConstantVector(N10, /*NoOpaques=*/true,
                                    /*AllowTruncation=*/true)) {
@@ -5660,7 +5669,8 @@ SDValue DAGCombiner::visitREM(SDNode *N) {
     if (DAG.SignBitIsZero(N1) && DAG.SignBitIsZero(N0))
       return DAG.getNode(ISD::UREM, DL, VT, N0, N1);
   } else {
-    if (DAG.isKnownToBeAPowerOfTwo(N1, /*OrZero=*/true)) {
+    if (DAG.isKnownToBeAPowerOfTwo(
+            N1, /*OrZero=*/!DAG.getMachineFunction().usesAsynchronousEH())) {
       // fold (urem x, pow2) -> (and x, pow2-1)
       SDValue NegOne = DAG.getAllOnesConstant(DL, VT);
       SDValue Add = DAG.getNode(ISD::ADD, DL, VT, N1, NegOne);
@@ -7537,8 +7547,9 @@ bool DAGCombiner::isAndLoadExtLoad(ConstantSDNode *AndC, LoadSDNode *LoadN,
     return true;
   }
 
-  // Do not change the width of a volatile or atomic loads.
-  if (!LoadN->isSimple())
+  // Do not change the width of a volatile or atomic loads, or under async EH
+  // where narrowing can drop upper-byte access violation faults.
+  if (!LoadN->isSimple() || DAG.getMachineFunction().usesAsynchronousEH())
     return false;
 
   // Do not generate loads of non-round integer types since these can
@@ -7573,8 +7584,9 @@ bool DAGCombiner::isLegalNarrowLdSt(LSBaseSDNode *LDST,
   if (!MemVT.isRound())
     return false;
 
-  // Don't change the width of a volatile or atomic loads.
-  if (!LDST->isSimple())
+  // Don't change the width of a volatile or atomic loads, or under async EH
+  // where narrowing can drop upper-byte access violation faults.
+  if (!LDST->isSimple() || DAG.getMachineFunction().usesAsynchronousEH())
     return false;
 
   EVT LdStMemVT = LDST->getMemoryVT();
@@ -17419,6 +17431,8 @@ SDValue DAGCombiner::visitIS_FPCLASS(SDNode *N) {
 /// narrower type, try to transform the load to a narrower type and/or
 /// use an extending load.
 SDValue DAGCombiner::reduceLoadWidth(SDNode *N) {
+  if (DAG.getMachineFunction().usesAsynchronousEH())
+    return SDValue();
   unsigned Opc = N->getOpcode();
 
   ISD::LoadExtType ExtType = ISD::NON_EXTLOAD;
@@ -22697,8 +22711,10 @@ SDValue DAGCombiner::visitLOAD(SDNode *N) {
   // If load is not volatile and there are no uses of the loaded value (and
   // the updated indexed value in case of indexed loads), change uses of the
   // chain value into uses of the chain input (i.e. delete the dead load).
+  // Under asynchronous EH, preserve potentially faulting loads even if their
+  // value uses fold away during DAG combining.
   // TODO: Allow this for unordered atomics (see D66309)
-  if (LD->isSimple()) {
+  if (LD->isSimple() && !DAG.getMachineFunction().usesAsynchronousEH()) {
     if (N->getValueType(1) == MVT::Other) {
       // Unindexed loads.
       if (!N->hasAnyUseOfValue(0)) {
@@ -25383,8 +25399,10 @@ SDValue DAGCombiner::visitSTORE(SDNode *N) {
     }
   }
 
-  // Turn 'store undef, Ptr' -> nothing.
-  if (Value.isUndef() && ST->isUnindexed() && !ST->isVolatile())
+  // Turn 'store undef, Ptr' -> nothing (unless async EH, where the store
+  // itself may fault on an invalid or read-only address).
+  if (Value.isUndef() && ST->isUnindexed() && !ST->isVolatile() &&
+      !DAG.getMachineFunction().usesAsynchronousEH())
     return Chain;
 
   // Try to infer better alignment information than the store already has.
@@ -25495,20 +25513,23 @@ SDValue DAGCombiner::visitSTORE(SDNode *N) {
 
   // If this is a load followed by a store to the same location, then the store
   // is dead/noop. Peek through any truncates if canCombineTruncStore failed.
+  // Under asynchronous EH, `*p = *p` can still fault on read-only memory.
   // TODO: Add big-endian truncate support with test coverage.
   // TODO: Can relax for unordered atomics (see D66309)
-  SDValue TruncVal = DAG.getDataLayout().isLittleEndian()
-                         ? peekThroughTruncates(Value)
-                         : Value;
-  if (auto *Ld = dyn_cast<LoadSDNode>(TruncVal)) {
-    if (Ld->getBasePtr() == Ptr && ST->getMemoryVT() == Ld->getMemoryVT() &&
-        ST->isUnindexed() && ST->isSimple() &&
-        Ld->getAddressSpace() == ST->getAddressSpace() &&
-        // There can't be any side effects between the load and store, such as
-        // a call or store.
-        Chain.reachesChainWithoutSideEffects(SDValue(Ld, 1))) {
-      // The store is dead, remove it.
-      return Chain;
+  if (!DAG.getMachineFunction().usesAsynchronousEH()) {
+    SDValue TruncVal = DAG.getDataLayout().isLittleEndian()
+                           ? peekThroughTruncates(Value)
+                           : Value;
+    if (auto *Ld = dyn_cast<LoadSDNode>(TruncVal)) {
+      if (Ld->getBasePtr() == Ptr && ST->getMemoryVT() == Ld->getMemoryVT() &&
+          ST->isUnindexed() && ST->isSimple() &&
+          Ld->getAddressSpace() == ST->getAddressSpace() &&
+          // There can't be any side effects between the load and store, such as
+          // a call or store.
+          Chain.reachesChainWithoutSideEffects(SDValue(Ld, 1))) {
+        // The store is dead, remove it.
+        return Chain;
+      }
     }
   }
 
@@ -25516,45 +25537,50 @@ SDValue DAGCombiner::visitSTORE(SDNode *N) {
   if (SDValue NewST = replaceStoreOfInsertLoad(ST))
     return NewST;
 
+  // Under asynchronous EH, a chainless trapping operation (e.g. FP arithmetic
+  // or integer division) may sit between ST1 and ST, making ST1 observable on
+  // unwind.
   // TODO: Can relax for unordered atomics (see D66309)
-  if (StoreSDNode *ST1 = dyn_cast<StoreSDNode>(Chain)) {
-    if (ST->isUnindexed() && ST->isSimple() &&
-        ST1->isUnindexed() && ST1->isSimple()) {
-      if (OptLevel != CodeGenOptLevel::None && ST1->getBasePtr() == Ptr &&
-          ST1->getValue() == Value && ST->getMemoryVT() == ST1->getMemoryVT() &&
-          ST->getAddressSpace() == ST1->getAddressSpace()) {
-        // If this is a store followed by a store with the same value to the
-        // same location, then the store is dead/noop.
-        return Chain;
-      }
+  if (!DAG.getMachineFunction().usesAsynchronousEH()) {
+    if (StoreSDNode *ST1 = dyn_cast<StoreSDNode>(Chain)) {
+      if (ST->isUnindexed() && ST->isSimple() &&
+          ST1->isUnindexed() && ST1->isSimple()) {
+        if (OptLevel != CodeGenOptLevel::None && ST1->getBasePtr() == Ptr &&
+            ST1->getValue() == Value && ST->getMemoryVT() == ST1->getMemoryVT() &&
+            ST->getAddressSpace() == ST1->getAddressSpace()) {
+          // If this is a store followed by a store with the same value to the
+          // same location, then the store is dead/noop.
+          return Chain;
+        }
 
-      if (OptLevel != CodeGenOptLevel::None && ST1->hasOneUse() &&
-          !ST1->getBasePtr().isUndef() &&
-          ST->getAddressSpace() == ST1->getAddressSpace()) {
-        // If we consider two stores and one smaller in size is a scalable
-        // vector type and another one a bigger size store with a fixed type,
-        // then we could not allow the scalable store removal because we don't
-        // know its final size in the end.
-        if (ST->getMemoryVT().isScalableVector() ||
-            ST1->getMemoryVT().isScalableVector()) {
-          if (ST1->getBasePtr() == Ptr &&
-              TypeSize::isKnownLE(ST1->getMemoryVT().getStoreSize(),
-                                  ST->getMemoryVT().getStoreSize())) {
-            CombineTo(ST1, ST1->getChain());
-            return SDValue(N, 0);
-          }
-        } else {
-          const BaseIndexOffset STBase = BaseIndexOffset::match(ST, DAG);
-          const BaseIndexOffset ChainBase = BaseIndexOffset::match(ST1, DAG);
-          // If this is a store who's preceding store to a subset of the current
-          // location and no one other node is chained to that store we can
-          // effectively drop the store. Do not remove stores to undef as they
-          // may be used as data sinks.
-          if (STBase.contains(DAG, ST->getMemoryVT().getFixedSizeInBits(),
-                              ChainBase,
-                              ST1->getMemoryVT().getFixedSizeInBits())) {
-            CombineTo(ST1, ST1->getChain());
-            return SDValue(N, 0);
+        if (OptLevel != CodeGenOptLevel::None && ST1->hasOneUse() &&
+            !ST1->getBasePtr().isUndef() &&
+            ST->getAddressSpace() == ST1->getAddressSpace()) {
+          // If we consider two stores and one smaller in size is a scalable
+          // vector type and another one a bigger size store with a fixed type,
+          // then we could not allow the scalable store removal because we don't
+          // know its final size in the end.
+          if (ST->getMemoryVT().isScalableVector() ||
+              ST1->getMemoryVT().isScalableVector()) {
+            if (ST1->getBasePtr() == Ptr &&
+                TypeSize::isKnownLE(ST1->getMemoryVT().getStoreSize(),
+                                    ST->getMemoryVT().getStoreSize())) {
+              CombineTo(ST1, ST1->getChain());
+              return SDValue(N, 0);
+            }
+          } else {
+            const BaseIndexOffset STBase = BaseIndexOffset::match(ST, DAG);
+            const BaseIndexOffset ChainBase = BaseIndexOffset::match(ST1, DAG);
+            // If this is a store who's preceding store to a subset of the current
+            // location and no one other node is chained to that store we can
+            // effectively drop the store. Do not remove stores to undef as they
+            // may be used as data sinks.
+            if (STBase.contains(DAG, ST->getMemoryVT().getFixedSizeInBits(),
+                                ChainBase,
+                                ST1->getMemoryVT().getFixedSizeInBits())) {
+              CombineTo(ST1, ST1->getChain());
+              return SDValue(N, 0);
+            }
           }
         }
       }
@@ -28892,7 +28918,8 @@ static SDValue narrowExtractedVectorLoad(EVT VT, SDValue Src, unsigned Index,
     return SDValue();
 
   auto *Ld = dyn_cast<LoadSDNode>(Src);
-  if (!Ld || !ISD::isNormalLoad(Ld) || !Ld->isSimple())
+  if (!Ld || !ISD::isNormalLoad(Ld) || !Ld->isSimple() ||
+      DAG.getMachineFunction().usesAsynchronousEH())
     return SDValue();
 
   // We can only create byte sized loads.
@@ -33112,7 +33139,8 @@ void DAGCombiner::GatherAllAliases(SDNode *N, SDValue OriginalChain,
 /// Walk up chain skipping non-aliasing memory nodes, looking for a better chain
 /// (aliasing node.)
 SDValue DAGCombiner::FindBetterChain(SDNode *N, SDValue OldChain) {
-  if (OptLevel == CodeGenOptLevel::None)
+  if (OptLevel == CodeGenOptLevel::None ||
+      DAG.getMachineFunction().usesAsynchronousEH())
     return OldChain;
 
   // Ops for replacing token factor.
@@ -33147,6 +33175,8 @@ SDValue DAGCombiner::FindBetterChain(SDNode *N, SDValue OldChain) {
 // fully-merged state.
 
 bool DAGCombiner::parallelizeChainedStores(StoreSDNode *St) {
+  if (DAG.getMachineFunction().usesAsynchronousEH())
+    return false;
   SmallVector<StoreSDNode *, 8> ChainedStores;
   StoreSDNode *STChain = St;
   // Intervals records which offsets from BaseIndex have been covered. In
