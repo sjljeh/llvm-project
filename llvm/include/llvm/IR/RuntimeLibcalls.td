@@ -75,6 +75,7 @@ def IsLongDoubleX87 : LibcallPredicate<[{LongDoubleFormat == LongDoubleFormat::X
 def IsLongDoubleF128 : LibcallPredicate<[{LongDoubleFormat == LongDoubleFormat::IEEEquad}]>;
 def IsLongDoublePPCF128 : LibcallPredicate<[{LongDoubleFormat == LongDoubleFormat::PPCDoubleDouble}]>;
 
+def IsAlpha : LibcallPredicate<[{TT.isAlpha()}]>;
 def IsAMDGPU : LibcallPredicate<[{TT.isAMDGPU()}]>;
 def IsARM : LibcallPredicate<[{TT.isARM()}]>;
 def IsThumb : LibcallPredicate<[{TT.isThumb()}]>;
@@ -4034,6 +4035,43 @@ def WindowsARM64ECSystemLibrary
     : SystemRuntimeLibrary<isWindowsArm64EC,
                            ["compiler-rt", "libatomic", "llvm-client-runtime",
                             "libc", "unwind"]>;
+
+//===----------------------------------------------------------------------===//
+// Alpha Runtime Libcalls
+//===----------------------------------------------------------------------===//
+
+def isAlpha : RuntimeLibcallAvailability<(all_of IsAlpha)>;
+def isAlphaWindowsMSVC
+    : RuntimeLibcallAvailability<(all_of IsAlpha, IsWindowsMSVCEnv)>;
+
+// Windows Alpha CRT integer division/remainder helpers (standard C calling
+// convention: arguments in $16/$17, result in $0).
+defset list<RuntimeLibcallImpl> AlphaWindowsDivRemLibcalls = {
+  def _OtsDivide32 : RuntimeLibcallImpl<SDIV_I32>;
+  def _OtsDivide32Unsigned : RuntimeLibcallImpl<UDIV_I32>;
+  def _OtsDivide64 : RuntimeLibcallImpl<SDIV_I64>;
+  def _OtsDivide64Unsigned : RuntimeLibcallImpl<UDIV_I64>;
+  def _OtsRemainder32 : RuntimeLibcallImpl<SREM_I32>;
+  def _OtsRemainder32Unsigned : RuntimeLibcallImpl<UREM_I32>;
+  def _OtsRemainder64 : RuntimeLibcallImpl<SREM_I64>;
+  def _OtsRemainder64Unsigned : RuntimeLibcallImpl<UREM_I64>;
+}
+
+defvar AlphaWindowsDivRemOverrides = [
+  __divsi3, __udivsi3, __divdi3, __udivdi3,
+  __modsi3, __umodsi3, __moddi3, __umoddi3
+];
+
+def AlphaWindowsCompilerRt : LibcallLibrary<"compiler-rt",
+  (add AlphaWindowsDivRemLibcalls), isAlphaWindowsMSVC>;
+
+def AlphaSystemLibrary
+    : SystemRuntimeLibrary<isAlpha,
+                           ["compiler-rt", "libatomic", "llvm-client-runtime",
+                            "libm", "libc", "unwind"]>;
+
+def : LibraryExclusion<"compiler-rt", isAlphaWindowsMSVC,
+                       AlphaWindowsDivRemOverrides>;
 
 //===----------------------------------------------------------------------===//
 // AMDGPU Runtime Libcalls
