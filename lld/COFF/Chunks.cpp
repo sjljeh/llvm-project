@@ -48,7 +48,13 @@ SectionChunk::SectionChunk(ObjFile *f, const coff_section *h, Kind k)
   sectionNameData = sectionName.data();
   sectionNameSize = sectionName.size();
 
-  setAlignment(header->getAlignment());
+  uint32_t align = header->getAlignment();
+  // .pdata is a packed array of 4-byte-aligned RUNTIME_FUNCTION records;
+  // over-aligned .pdata chunks would insert zero padding between entries and
+  // corrupt sortExceptionTable().
+  if (sectionName == ".pdata" || sectionName.starts_with(".pdata$"))
+    align = 4u;
+  setAlignment(align);
 
   hasData = !(header->Characteristics & IMAGE_SCN_CNT_UNINITIALIZED_DATA);
 
