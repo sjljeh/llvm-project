@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "RISCVRegisterInfo.h"
+#include "MCTargetDesc/RISCVMCTargetDesc.h"
 #include "RISCV.h"
 #include "RISCVSubtarget.h"
 #include "llvm/ADT/SmallSet.h"
@@ -59,6 +60,8 @@ RISCVRegisterInfo::RISCVRegisterInfo(unsigned HwMode,
          AI.isValid(); ++AI)
       UserReservedRegs.set((*AI).id());
   }
+
+  RISCV_MC::initLLVMToCVRegMapping(this);
 }
 
 const MCPhysReg *
@@ -69,6 +72,8 @@ RISCVRegisterInfo::getIPRACSRegs(const MachineFunction *MF) const {
 const MCPhysReg *
 RISCVRegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
   auto &Subtarget = MF->getSubtarget<RISCVSubtarget>();
+  if (MF->getFunction().getCallingConv() == CallingConv::CFGuard_Check)
+    return CSR_Win_CFGuard_Check_SaveList;
   if (MF->getFunction().getCallingConv() == CallingConv::GHC)
     return CSR_NoRegs_SaveList;
   if (MF->getFunction().getCallingConv() == CallingConv::PreserveMost)
@@ -95,8 +100,10 @@ RISCVRegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
                                   : CSR_Interrupt_SaveList;
   }
 
+  CallingConv::ID CC = MF->getFunction().getCallingConv();
   bool HasVectorCSR =
-      MF->getFunction().getCallingConv() == CallingConv::RISCV_VectorCall &&
+      (CC == CallingConv::RISCV_VectorCall ||
+       (Subtarget.isTargetWindows() && CC == CallingConv::X86_VectorCall)) &&
       Subtarget.hasVInstructions();
 
   RISCVABI::ABI ABI = Subtarget.getTargetABI();
@@ -723,7 +730,7 @@ bool RISCVRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
                 Opc == RISCV::PseudoRV32ZdinxSD ||
                 Opc == RISCV::PseudoLD_RV32_OPT ||
                 Opc == RISCV::PseudoSD_RV32_OPT) &&
-               Lo12 >= 2044) {
+               Lo12 >= (Is64Bit ? 2040 : 2044)) {
       // This instruction will/might be split into 2 instructions. The second
       // instruction will add 4 to the immediate. If that would overflow 12
       // bits, we can't fold the offset.
@@ -968,6 +975,10 @@ Register RISCVRegisterInfo::getFrameRegister(const MachineFunction &MF) const {
   return TFI->hasFP(MF) ? RISCV::X8 : RISCV::X2;
 }
 
+Register RISCVRegisterInfo::getBaseRegister() const {
+  return RISCVABI::getBPReg();
+}
+
 bool RISCVRegisterInfo::isArgumentRegister(const MachineFunction &MF,
                                            MCRegister Reg) const {
   auto const &STI = MF.getSubtarget<RISCVSubtarget>();
@@ -996,6 +1007,8 @@ RISCVRegisterInfo::getCallPreservedMask(const MachineFunction & MF,
                                         CallingConv::ID CC) const {
   auto &Subtarget = MF.getSubtarget<RISCVSubtarget>();
 
+  if (CC == CallingConv::CFGuard_Check)
+    return CSR_Win_CFGuard_Check_RegMask;
   if (CC == CallingConv::GHC)
     return CSR_NoRegs_RegMask;
   RISCVABI::ABI ABI = Subtarget.getTargetABI();
@@ -1008,7 +1021,9 @@ RISCVRegisterInfo::getCallPreservedMask(const MachineFunction & MF,
   }
   if (RISCVABI::isRVE(ABI))
     return CSR_ILP32E_LP64E_RegMask;
-  bool IsVectorCall = CC == CallingConv::RISCV_VectorCall;
+  bool IsVectorCall =
+      CC == CallingConv::RISCV_VectorCall ||
+      (Subtarget.isTargetWindows() && CC == CallingConv::X86_VectorCall);
   if (RISCVABI::isSoftFP(ABI))
     return IsVectorCall ? CSR_ILP32_LP64_V_RegMask : CSR_ILP32_LP64_RegMask;
   if (RISCVABI::isSingleFP(ABI))

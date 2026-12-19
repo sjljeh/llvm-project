@@ -103,8 +103,11 @@ RISCVMachineFunctionInfo::getShadowStackKind(const MachineFunction &MF) const {
   //
   // Zicfiss is encoded using a Zimop, so that's the only extension we have to
   // check here. MOPs will be compressed if they have the right structure to.
-  if (MF.getSubtarget<RISCVSubtarget>().hasStdExtZimop() &&
-      MF.getFunction().hasFnAttribute("hw-shadow-stack"))
+  const auto &STI = MF.getSubtarget<RISCVSubtarget>();
+  if (STI.hasStdExtZimop() &&
+      (!STI.isTargetWindows() || STI.hasStdExtZcmop()) &&
+      (MF.getFunction().hasFnAttribute("hw-shadow-stack") ||
+       (STI.isTargetWindows() && STI.hasStdExtZicfiss())))
     return ShadowStackKind::Hardware;
 
   // ShadowCallStack attribute is used for software shadow call stack

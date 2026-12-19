@@ -41,6 +41,9 @@ class RISCVExpandPseudoPreRAImpl final : public RISCVExpandPseudoImplBase {
   bool expandLoadGlobalAddress(MachineBasicBlock &MBB,
                                MachineBasicBlock::iterator MBBI) const;
 
+  bool expandLoadDLLImport(MachineBasicBlock &MBB,
+                           MachineBasicBlock::iterator MBBI) const;
+
   bool expandLoadTLSIEAddress(MachineBasicBlock &MBB,
                               MachineBasicBlock::iterator MBBI) const;
 
@@ -85,6 +88,8 @@ bool RISCVExpandPseudoPreRAImpl::expandMI(
     return expandLoadLocalAddress(MBB, MBBI);
   case RISCV::PseudoLGA:
     return expandLoadGlobalAddress(MBB, MBBI);
+  case RISCV::PseudoLD_DLLIMPORT:
+    return expandLoadDLLImport(MBB, MBBI);
   case RISCV::PseudoLA_TLS_IE:
     return expandLoadTLSIEAddress(MBB, MBBI);
   case RISCV::PseudoLA_TLS_GD:
@@ -136,6 +141,13 @@ bool RISCVExpandPseudoPreRAImpl::expandLoadGlobalAddress(
     MachineBasicBlock &MBB, MachineBasicBlock::iterator MBBI) const {
   unsigned SecondOpcode = STI->is64Bit() ? RISCV::LD : RISCV::LW;
   return expandAuipcInstPair(MBB, MBBI, RISCVII::MO_GOT_HI, SecondOpcode);
+}
+
+bool RISCVExpandPseudoPreRAImpl::expandLoadDLLImport(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator MBBI) const {
+  unsigned SecondOpcode = STI->is64Bit() ? RISCV::LD : RISCV::LW;
+  return expandAuipcInstPair(MBB, MBBI, RISCVII::MO_DLLIMPORT_PCREL_HI,
+                             SecondOpcode);
 }
 
 bool RISCVExpandPseudoPreRAImpl::expandLoadTLSIEAddress(

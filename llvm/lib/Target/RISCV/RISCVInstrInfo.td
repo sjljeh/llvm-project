@@ -66,6 +66,18 @@ def riscv_sw_guarded_tail : RVSDNode<"SW_GUARDED_TAIL", SDT_RISCVCall,
                                      [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue,
                                       SDNPVariadic]>;
 
+// Windows Control Flow Guard indirect calls via t3 (x28)
+def riscv_call_x28 : RVSDNode<"CALL_X28", SDT_RISCVCall,
+                              [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue,
+                               SDNPVariadic]>;
+def riscv_tail_x28 : RVSDNode<"TAIL_X28", SDT_RISCVCall,
+                              [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue,
+                               SDNPVariadic]>;
+
+// Windows __chkstk dynamic stack allocation probe + subtract
+def riscv_win_chkstk : RVSDNode<"WIN_CHKSTK", SDTNone,
+                                [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
+
 // LPAD aligned calls
 def riscv_lpad_call
     : RVSDNode<"LPAD_CALL", SDT_RISCVCall,
@@ -1953,11 +1965,22 @@ def PseudoCALLIndirect : Pseudo<(outs), (ins GPRJALRNonX7:$rs1),
 def PseudoCALLIndirectX7 : Pseudo<(outs), (ins GPRX7:$rs1),
                                   [(riscv_sw_guarded_call GPRX7:$rs1)]>,
                            PseudoInstExpansion<(JALR X1, GPR:$rs1, 0)>;
+def PseudoCALLIndirectX28 : Pseudo<(outs), (ins GPRX28:$rs1),
+                                   [(riscv_call_x28 GPRX28:$rs1)]>,
+                            PseudoInstExpansion<(JALR X1, GPR:$rs1, 0)>;
 }
 
-let isBarrier = 1, isReturn = 1, isTerminator = 1 in
+let isCall = 1, Uses = [X2, X6], Defs = [X2, X5, X7, X28],
+    hasSideEffects = 1, Size = 12 in
+def PseudoWIN_CHKSTK : Pseudo<(outs), (ins), [(riscv_win_chkstk)]>;
+
+let isBarrier = 1, isReturn = 1, isTerminator = 1 in {
 def PseudoRET : Pseudo<(outs), (ins), [(riscv_ret_glue)]>,
                 PseudoInstExpansion<(JALR X0, X1, 0)>;
+let Uses = [X5], hasSideEffects = 0, mayLoad = 0, mayStore = 0 in
+def PseudoRET_T0 : Pseudo<(outs), (ins), []>,
+                   PseudoInstExpansion<(JALR X0, X5, 0)>;
+}
 
 // PseudoTAIL is a pseudo instruction similar to PseudoCALL and will eventually
 // expand to auipc and jalr while encoding.
@@ -1996,6 +2019,9 @@ def PseudoTAILIndirect : Pseudo<(outs), (ins GPRTCNonX7:$rs1),
 def PseudoTAILIndirectX7 : Pseudo<(outs), (ins GPRX7:$rs1),
                                   [(riscv_sw_guarded_tail GPRX7:$rs1)]>,
                            PseudoInstExpansion<(JALR X0, GPR:$rs1, 0)>;
+def PseudoTAILIndirectX28 : Pseudo<(outs), (ins GPRX28:$rs1),
+                                   [(riscv_tail_x28 GPRX28:$rs1)]>,
+                            PseudoInstExpansion<(JALR X0, GPR:$rs1, 0)>;
 }
 
 def : Pat<(riscv_tail (iPTR tglobaladdr:$dst)),
@@ -2042,9 +2068,13 @@ let hasSideEffects = 0, mayLoad = 0, mayStore = 0, Size = 8,
 def PseudoLLAImm : Pseudo<(outs GPR:$dst), (ins ixlenimm_li_restricted:$imm), [],
                           "lla", "$dst, $imm">;
 def : Pat<(riscv_lla tglobaladdr:$in), (PseudoLLA tglobaladdr:$in)>;
+def : Pat<(riscv_lla texternalsym:$in), (PseudoLLA texternalsym:$in)>;
 def : Pat<(riscv_lla tblockaddress:$in), (PseudoLLA tblockaddress:$in)>;
 def : Pat<(riscv_lla tjumptable:$in), (PseudoLLA tjumptable:$in)>;
 def : Pat<(riscv_lla tconstpool:$in), (PseudoLLA tconstpool:$in)>;
+
+let hasSideEffects = 0, mayLoad = 1, mayStore = 0, Size = 8 in
+def PseudoLD_DLLIMPORT : Pseudo<(outs GPR:$dst), (ins bare_symbol:$src), []>;
 
 let hasSideEffects = 0, mayLoad = 1, mayStore = 0, Size = 8,
     isCodeGenOnly = 0 in

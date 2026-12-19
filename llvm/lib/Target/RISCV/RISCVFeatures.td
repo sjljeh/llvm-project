@@ -2052,6 +2052,8 @@ def IsRV32 : Predicate<"!Subtarget->is64Bit()">,
              AssemblerPredicate<(none_of Feature64Bit),
                                 "RV32I Base Instruction Set">;
 
+def IsWindows : Predicate<"Subtarget->isTargetWindows()">;
+
 def FeatureRelax
     : SubtargetFeature<"relax", "EnableLinkerRelax", "true",
                        "Enable Linker relaxation">;

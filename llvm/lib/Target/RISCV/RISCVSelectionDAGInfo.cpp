@@ -88,12 +88,87 @@ void RISCVSelectionDAGInfo::verifyTargetNode(const SelectionDAG &DAG,
 #endif
 }
 
+static bool isWindowsPtr32AS(unsigned AS) { return AS == 270 || AS == 271; }
+
+SDValue RISCVSelectionDAGInfo::EmitTargetCodeForMemcpy(
+    SelectionDAG &DAG, const SDLoc &dl, SDValue Chain, SDValue Dst, SDValue Src,
+    SDValue Size, Align DstAlign, Align SrcAlign, bool isVolatile,
+    bool AlwaysInline, bool &IsTailCall, MachinePointerInfo DstPtrInfo,
+    MachinePointerInfo SrcPtrInfo) const {
+  const auto &Subtarget = DAG.getSubtarget<RISCVSubtarget>();
+  unsigned DstAS = DstPtrInfo.getAddrSpace();
+  unsigned SrcAS = SrcPtrInfo.getAddrSpace();
+  if (Subtarget.is64Bit() && Subtarget.isTargetWindows() &&
+      (isWindowsPtr32AS(DstAS) || isWindowsPtr32AS(SrcAS))) {
+    MVT PtrVT = DAG.getTargetLoweringInfo().getPointerTy(DAG.getDataLayout());
+    if (isWindowsPtr32AS(DstAS)) {
+      if (Dst.getValueType() != PtrVT)
+        Dst = DAG.getAddrSpaceCast(dl, PtrVT, Dst, DstAS, 0);
+      DstPtrInfo = MachinePointerInfo(0u);
+    }
+    if (isWindowsPtr32AS(SrcAS)) {
+      if (Src.getValueType() != PtrVT)
+        Src = DAG.getAddrSpaceCast(dl, PtrVT, Src, SrcAS, 0);
+      SrcPtrInfo = MachinePointerInfo(0u);
+    }
+    Size = DAG.getZExtOrTrunc(Size, dl, PtrVT);
+    return DAG.getMemcpy(Chain, dl, Dst, Src, Size, DstAlign, SrcAlign,
+                         isVolatile, AlwaysInline, /*CI=*/nullptr,
+                         /*OverrideTailCall=*/IsTailCall, DstPtrInfo,
+                         SrcPtrInfo);
+  }
+  IsTailCall = false;
+  return SDValue();
+}
+
+SDValue RISCVSelectionDAGInfo::EmitTargetCodeForMemmove(
+    SelectionDAG &DAG, const SDLoc &dl, SDValue Chain, SDValue Dst, SDValue Src,
+    SDValue Size, Align DstAlign, Align SrcAlign, bool isVolatile,
+    bool &IsTailCall, MachinePointerInfo DstPtrInfo,
+    MachinePointerInfo SrcPtrInfo) const {
+  const auto &Subtarget = DAG.getSubtarget<RISCVSubtarget>();
+  unsigned DstAS = DstPtrInfo.getAddrSpace();
+  unsigned SrcAS = SrcPtrInfo.getAddrSpace();
+  if (Subtarget.is64Bit() && Subtarget.isTargetWindows() &&
+      (isWindowsPtr32AS(DstAS) || isWindowsPtr32AS(SrcAS))) {
+    MVT PtrVT = DAG.getTargetLoweringInfo().getPointerTy(DAG.getDataLayout());
+    if (isWindowsPtr32AS(DstAS)) {
+      if (Dst.getValueType() != PtrVT)
+        Dst = DAG.getAddrSpaceCast(dl, PtrVT, Dst, DstAS, 0);
+      DstPtrInfo = MachinePointerInfo(0u);
+    }
+    if (isWindowsPtr32AS(SrcAS)) {
+      if (Src.getValueType() != PtrVT)
+        Src = DAG.getAddrSpaceCast(dl, PtrVT, Src, SrcAS, 0);
+      SrcPtrInfo = MachinePointerInfo(0u);
+    }
+    Size = DAG.getZExtOrTrunc(Size, dl, PtrVT);
+    return DAG.getMemmove(Chain, dl, Dst, Src, Size, DstAlign, SrcAlign,
+                          isVolatile, /*CI=*/nullptr,
+                          /*OverrideTailCall=*/IsTailCall, DstPtrInfo,
+                          SrcPtrInfo);
+  }
+  IsTailCall = false;
+  return SDValue();
+}
+
 SDValue RISCVSelectionDAGInfo::EmitTargetCodeForMemset(
     SelectionDAG &DAG, const SDLoc &dl, SDValue Chain, SDValue Dst, SDValue Src,
     SDValue Size, Align Alignment, bool isVolatile, bool AlwaysInline,
     bool &IsTailCall, MachinePointerInfo DstPtrInfo) const {
-  IsTailCall = false;
   const auto &Subtarget = DAG.getSubtarget<RISCVSubtarget>();
+  unsigned DstAS = DstPtrInfo.getAddrSpace();
+  if (Subtarget.is64Bit() && Subtarget.isTargetWindows() &&
+      isWindowsPtr32AS(DstAS)) {
+    MVT PtrVT = DAG.getTargetLoweringInfo().getPointerTy(DAG.getDataLayout());
+    if (Dst.getValueType() != PtrVT)
+      Dst = DAG.getAddrSpaceCast(dl, PtrVT, Dst, DstAS, 0);
+    Size = DAG.getZExtOrTrunc(Size, dl, PtrVT);
+    IsTailCall = false;
+    return DAG.getMemset(Chain, dl, Dst, Src, Size, Alignment, isVolatile,
+                         AlwaysInline, /*CI=*/nullptr, MachinePointerInfo(0u));
+  }
+  IsTailCall = false;
   // We currently do this only for Xqcilsm
   if (!Subtarget.hasVendorXqcilsm())
     return SDValue();
