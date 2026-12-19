@@ -11,6 +11,7 @@
 #include "InputFiles.h"
 #include "SymbolTable.h"
 #include "Symbols.h"
+#include "Target.h"
 #include "Writer.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
@@ -32,6 +33,14 @@ using namespace llvm::COFF;
 using llvm::support::ulittle32_t;
 
 namespace lld::coff {
+
+Symbol *SectionChunk::symbol_iterator::operator*() const {
+  if (file->symtab.ctx.target &&
+      (file->symtab.ctx.target->isMetadataRelocation(*I) ||
+       file->symtab.ctx.target->isAddendRelocation(*I)))
+    return nullptr;
+  return file->getSymbol(I->SymbolTableIndex);
+}
 
 SectionChunk::SectionChunk(ObjFile *f, const coff_section *h, Kind k)
     : Chunk(k), file(f), header(h), repl(this) {
@@ -83,714 +92,6 @@ MachineTypes SectionChunk::getMachine() const {
 // below is the size of this class on x64 platforms.
 static_assert(sizeof(SectionChunk) <= 88, "SectionChunk grew unexpectedly");
 
-static void add16(uint8_t *p, int16_t v) { write16le(p, read16le(p) + v); }
-static void add32(uint8_t *p, int32_t v) { write32le(p, read32le(p) + v); }
-static void add64(uint8_t *p, int64_t v) { write64le(p, read64le(p) + v); }
-static void or16(uint8_t *p, uint16_t v) { write16le(p, read16le(p) | v); }
-static void or32(uint8_t *p, uint32_t v) { write32le(p, read32le(p) | v); }
-
-// Verify that given sections are appropriate targets for SECREL
-// relocations. This check is relaxed because unfortunately debug
-// sections have section-relative relocations against absolute symbols.
-static bool checkSecRel(const SectionChunk *sec, OutputSection *os) {
-  if (os)
-    return true;
-  if (sec->isCodeView())
-    return false;
-  error("SECREL relocation cannot be applied to absolute symbols");
-  return false;
-}
-
-static void applySecRel(const SectionChunk *sec, uint8_t *off,
-                        OutputSection *os, uint64_t s) {
-  if (!checkSecRel(sec, os))
-    return;
-  uint64_t secRel = s - os->getRVA();
-  if (secRel > UINT32_MAX) {
-    error("overflow in SECREL relocation in section: " + sec->getSectionName());
-    return;
-  }
-  add32(off, secRel);
-}
-
-static void applySecIdx(uint8_t *off, OutputSection *os,
-                        unsigned numOutputSections) {
-  // numOutputSections is the largest valid section index. Make sure that
-  // it fits in 16 bits.
-  assert(numOutputSections <= 0xffff && "size of outputSections is too big");
-
-  // Absolute symbol doesn't have section index, but section index relocation
-  // against absolute symbol should be resolved to one plus the last output
-  // section index. This is required for compatibility with MSVC.
-  if (os)
-    add16(off, os->sectionIndex);
-  else
-    add16(off, numOutputSections + 1);
-}
-
-void SectionChunk::applyRelX64(uint8_t *off, uint16_t type, OutputSection *os,
-                               uint64_t s, uint64_t p,
-                               uint64_t imageBase) const {
-  switch (type) {
-  case IMAGE_REL_AMD64_ADDR32:
-    add32(off, s + imageBase);
-    break;
-  case IMAGE_REL_AMD64_ADDR64:
-    add64(off, s + imageBase);
-    break;
-  case IMAGE_REL_AMD64_ADDR32NB: add32(off, s); break;
-  case IMAGE_REL_AMD64_REL32:    add32(off, s - p - 4); break;
-  case IMAGE_REL_AMD64_REL32_1:  add32(off, s - p - 5); break;
-  case IMAGE_REL_AMD64_REL32_2:  add32(off, s - p - 6); break;
-  case IMAGE_REL_AMD64_REL32_3:  add32(off, s - p - 7); break;
-  case IMAGE_REL_AMD64_REL32_4:  add32(off, s - p - 8); break;
-  case IMAGE_REL_AMD64_REL32_5:  add32(off, s - p - 9); break;
-  case IMAGE_REL_AMD64_SECTION:
-    applySecIdx(off, os, file->symtab.ctx.outputSections.size());
-    break;
-  case IMAGE_REL_AMD64_SECREL:   applySecRel(this, off, os, s); break;
-  default:
-    error("unsupported relocation type 0x" + Twine::utohexstr(type) + " in " +
-          toString(file));
-  }
-}
-
-void SectionChunk::applyRelX86(uint8_t *off, uint16_t type, OutputSection *os,
-                               uint64_t s, uint64_t p,
-                               uint64_t imageBase) const {
-  switch (type) {
-  case IMAGE_REL_I386_ABSOLUTE: break;
-  case IMAGE_REL_I386_DIR32:
-    add32(off, s + imageBase);
-    break;
-  case IMAGE_REL_I386_DIR32NB:  add32(off, s); break;
-  case IMAGE_REL_I386_REL32:    add32(off, s - p - 4); break;
-  case IMAGE_REL_I386_SECTION:
-    applySecIdx(off, os, file->symtab.ctx.outputSections.size());
-    break;
-  case IMAGE_REL_I386_SECREL:   applySecRel(this, off, os, s); break;
-  default:
-    error("unsupported relocation type 0x" + Twine::utohexstr(type) + " in " +
-          toString(file));
-  }
-}
-
-static void applyMOV(uint8_t *off, uint16_t v) {
-  write16le(off, (read16le(off) & 0xfbf0) | ((v & 0x800) >> 1) | ((v >> 12) & 0xf));
-  write16le(off + 2, (read16le(off + 2) & 0x8f00) | ((v & 0x700) << 4) | (v & 0xff));
-}
-
-static uint16_t readMOV(uint8_t *off, bool movt) {
-  uint16_t op1 = read16le(off);
-  if ((op1 & 0xfbf0) != (movt ? 0xf2c0 : 0xf240))
-    error("unexpected instruction in " + Twine(movt ? "MOVT" : "MOVW") +
-          " instruction in MOV32T relocation");
-  uint16_t op2 = read16le(off + 2);
-  if ((op2 & 0x8000) != 0)
-    error("unexpected instruction in " + Twine(movt ? "MOVT" : "MOVW") +
-          " instruction in MOV32T relocation");
-  return (op2 & 0x00ff) | ((op2 >> 4) & 0x0700) | ((op1 << 1) & 0x0800) |
-         ((op1 & 0x000f) << 12);
-}
-
-void applyMOV32T(uint8_t *off, uint32_t v) {
-  uint16_t immW = readMOV(off, false);    // read MOVW operand
-  uint16_t immT = readMOV(off + 4, true); // read MOVT operand
-  uint32_t imm = immW | (immT << 16);
-  v += imm;                         // add the immediate offset
-  applyMOV(off, v);           // set MOVW operand
-  applyMOV(off + 4, v >> 16); // set MOVT operand
-}
-
-// Thumb-2 conditional branch (T3); the offset is S:J2:J1:imm6:imm11:'0'.
-static void applyBranch20T(uint8_t *off, int64_t v) {
-  if (!isInt<21>(v))
-    error("relocation out of range");
-  uint32_t s = v < 0 ? 1 : 0;
-  uint32_t j1 = (v >> 18) & 1;
-  uint32_t j2 = (v >> 19) & 1;
-  write16le(off, (read16le(off) & 0xfbc0) | (s << 10) | ((v >> 12) & 0x3f));
-  write16le(off + 2, (read16le(off + 2) & 0xd000) | (j1 << 13) | (j2 << 11) |
-                         ((v >> 1) & 0x7ff));
-}
-
-static int32_t readBranch20T(const uint8_t *off) {
-  uint16_t hw1 = read16le(off), hw2 = read16le(off + 2);
-  uint32_t v = (((hw1 >> 10) & 1) << 20) | (((hw2 >> 11) & 1) << 19) |
-               (((hw2 >> 13) & 1) << 18) | ((hw1 & 0x3f) << 12) |
-               ((hw2 & 0x7ff) << 1);
-  return SignExtend32<21>(v);
-}
-
-// Thumb-2 B.W, BL or BLX (T4/T1/T2); the offset is S:I1:I2:imm10:imm11:'0'
-// with J1 = NOT(I1) XOR S and J2 = NOT(I2) XOR S. Any offset the instruction
-// encodes is replaced.
-void applyBranch24T(uint8_t *off, int64_t v) {
-  if (!isInt<25>(v))
-    error("relocation out of range");
-  uint32_t s = v < 0 ? 1 : 0;
-  uint32_t j1 = ((~v >> 23) & 1) ^ s;
-  uint32_t j2 = ((~v >> 22) & 1) ^ s;
-  write16le(off, (read16le(off) & 0xf800) | (s << 10) | ((v >> 12) & 0x3ff));
-  write16le(off + 2, (read16le(off + 2) & 0xd000) | (j1 << 13) | (j2 << 11) |
-                         ((v >> 1) & 0x7ff));
-}
-
-static int32_t readBranch24T(const uint8_t *off) {
-  uint16_t hw1 = read16le(off), hw2 = read16le(off + 2);
-  uint32_t s = (hw1 >> 10) & 1;
-  uint32_t i1 = ~(((hw2 >> 13) & 1) ^ s) & 1;
-  uint32_t i2 = ~(((hw2 >> 11) & 1) ^ s) & 1;
-  uint32_t v = (s << 24) | (i1 << 23) | (i2 << 22) | ((hw1 & 0x3ff) << 12) |
-               ((hw2 & 0x7ff) << 1);
-  return SignExtend32<25>(v);
-}
-
-int32_t getARMBranchAddend(uint16_t type, const uint8_t *loc) {
-  switch (type) {
-  case IMAGE_REL_ARM_BRANCH20T:
-    return readBranch20T(loc);
-  case IMAGE_REL_ARM_BRANCH24T:
-  case IMAGE_REL_ARM_BLX23T:
-    return readBranch24T(loc);
-  default:
-    return 0;
-  }
-}
-
-static bool isARMThumbChunk(const Chunk *c) {
-  if (!c)
-    return false;
-  if (const auto *sc = dyn_cast<SectionChunk>(c)) {
-    if (sc->file->symtab.ctx.config.mingw)
-      return sc->header->Characteristics & IMAGE_SCN_MEM_EXECUTE;
-    return sc->header->Characteristics & IMAGE_SCN_MEM_16BIT;
-  }
-  return c->getOutputCharacteristics() & IMAGE_SCN_MEM_EXECUTE;
-}
-
-bool isARMThumbTarget(Defined *sym) { return isARMThumbChunk(sym->getChunk()); }
-
-uint64_t getARMTargetRVA(Defined *sym) {
-  return sym->getRVA() | (isARMThumbTarget(sym) ? 1 : 0);
-}
-
-// link.exe ignores the offset a Thumb-2 branch already encodes: it ORs the
-// displacement into S and the immediate fields and rewrites J1 and J2. This
-// computes its result, to warn when it differs from adding the offset.
-static void applyBranchLinkExe(uint8_t *off, int32_t v, bool cond) {
-  uint32_t s = v < 0 ? 1 : 0;
-  uint32_t j1 = cond ? (v >> 18) & 1 : ((~v >> 23) & 1) ^ s;
-  uint32_t j2 = cond ? (v >> 19) & 1 : ((~v >> 22) & 1) ^ s;
-  or16(off, (s << 10) | ((v >> 12) & (cond ? 0x3f : 0x3ff)));
-  write16le(off + 2, (read16le(off + 2) & ~0x2800) | (j1 << 13) | (j2 << 11) |
-                         ((v >> 1) & 0x7ff));
-}
-
-// ARM MOVW/MOVT pair (A2 encodings): imm4 in bits 19:16, imm12 in 11:0. The
-// pair's immediate is an addend.
-static void applyMOV32A(uint8_t *off, uint32_t v) {
-  auto get = [](uint32_t w) { return ((w >> 4) & 0xf000) | (w & 0xfff); };
-  auto set = [](uint32_t w, uint32_t imm) {
-    return (w & 0xfff0f000) | ((imm & 0xf000) << 4) | (imm & 0xfff);
-  };
-  uint32_t lo = read32le(off), hi = read32le(off + 4);
-  v += get(lo) | (get(hi) << 16);
-  write32le(off, set(lo, v & 0xffff));
-  write32le(off + 4, set(hi, v >> 16));
-}
-
-static StringRef getARMRelocationName(uint16_t type) {
-  switch (type) {
-  case IMAGE_REL_ARM_ADDR32NB:
-    return "IMAGE_REL_ARM_ADDR32NB";
-  case IMAGE_REL_ARM_REL32:
-    return "IMAGE_REL_ARM_REL32";
-  case IMAGE_REL_ARM_BRANCH20T:
-    return "IMAGE_REL_ARM_BRANCH20T";
-  case IMAGE_REL_ARM_BRANCH24T:
-    return "IMAGE_REL_ARM_BRANCH24T";
-  case IMAGE_REL_ARM_BLX23T:
-    return "IMAGE_REL_ARM_BLX23T";
-  case IMAGE_REL_ARM_BRANCH24:
-    return "IMAGE_REL_ARM_BRANCH24";
-  case IMAGE_REL_ARM_BLX24:
-    return "IMAGE_REL_ARM_BLX24";
-  case IMAGE_REL_ARM_BRANCH11:
-    return "IMAGE_REL_ARM_BRANCH11";
-  case IMAGE_REL_ARM_BLX11:
-    return "IMAGE_REL_ARM_BLX11";
-  default:
-    return "ARM";
-  }
-}
-
-void SectionChunk::applyRelARM(uint8_t *off, uint16_t type, OutputSection *os,
-                               Defined *sym, uint64_t s, uint64_t p,
-                               uint64_t imageBase) const {
-  COFFLinkerContext &ctx = file->symtab.ctx;
-  // Unresolved symbols replaced with dummy DefinedAbsolute(0) under
-  // /force:unresolved cannot be resolved to a valid ARM/Thumb section or
-  // PC-relative target; leave the instruction/slot unchanged, matching
-  // link.exe /force:unresolved.
-  if (auto *abs = dyn_cast_or_null<DefinedAbsolute>(sym);
-      abs && abs->isForceUnresolvedSymbol())
-    return;
-
-  // Addresses of Thumb code carry the Thumb bit; link.exe adds it to every
-  // relocation against a section marked IMAGE_SCN_MEM_16BIT, including SECREL
-  // outside of debug info.
-  bool thumb = sym && isARMThumbTarget(sym);
-  uint64_t sx = thumb ? s | 1 : s;
-  // link.exe adds the bit even to an odd address, which yields neither the
-  // address nor a Thumb pointer; keep the address and warn.
-  if (thumb && (s & 1) && type != IMAGE_REL_ARM_SECTION && !isCodeView())
-    warn(toString(file) + ": relocation against '" + toString(ctx, *sym) +
-         "', at an odd address in a Thumb (IMAGE_SCN_MEM_16BIT) section; "
-         "link.exe would add the Thumb bit to the address");
-
-  // link.exe rejects (LNK2016) absolute targets of relocations that are
-  // relative to the image or to the relocation itself.
-  auto isAbsoluteTarget = [&]() {
-    if (!sym || !isa<DefinedAbsolute>(sym) || isCodeView())
-      return false;
-    error(toString(file) + ": absolute symbol '" + toString(ctx, *sym) +
-          "' cannot be the target of an " + getARMRelocationName(type) +
-          " relocation");
-    return true;
-  };
-  // A branch that cannot switch instruction set targets code in the other
-  // one. Returns whether to encode the branch anyway, as link.exe does with
-  // /OPT:NOREF.
-  auto reportStateMismatch = [&](StringRef what) {
-    std::string msg = toString(file) + ": " +
-                      getARMRelocationName(type).str() +
-                      " relocation targets '" + toString(ctx, *sym) +
-                      "', which is " + what.str() +
-                      " (IMAGE_SCN_MEM_16BIT) section";
-    if (ctx.config.doGC) {
-      error(msg);
-      return false;
-    }
-    warn(msg + "; the branch will not change instruction set");
-    return true;
-  };
-  auto checkThumbBranch = [&]() {
-    if (isAbsoluteTarget())
-      return false;
-    // A B.W or Bcc.W cannot change instruction set. link.exe diagnoses this
-    // (LNK2013) with /OPT:REF but encodes the branch as is with /OPT:NOREF,
-    // which works if the target is Thumb code in a section that lacks the flag.
-    if (thumb || !sym)
-      return true;
-    return reportStateMismatch("not in a Thumb");
-  };
-  auto warnARMState = [&](StringRef from, StringRef to, StringRef state) {
-    warn(toString(file) + ": " + getARMRelocationName(type) +
-         " relocation against '" + (sym ? toString(ctx, *sym) : "") +
-         "': changed " + from + " to " + to + " to stay in " + state +
-         " state; link.exe would keep the " + from);
-  };
-  auto warnAddend = [&](int64_t addend) {
-    warn(toString(file) + ": " + getARMRelocationName(type) +
-         " relocation against '" + (sym ? toString(ctx, *sym) : "") +
-         "' adds the offset " + Twine(addend) +
-         " encoded in the instruction; link.exe would merge it differently "
-         "and branch elsewhere");
-  };
-  // ARM B/BL/BLX (A1/A2). link.exe ORs the displacement into the immediate.
-  auto applyARMBranch = [&](uint64_t target, uint64_t pc, bool toBLX) {
-    uint32_t insn = read32le(off);
-    bool isBLX = (insn >> 28) == 0xf;
-    int64_t addend = SignExtend64<26>((insn & 0xffffff) << 2) +
-                     (isBLX ? ((insn >> 23) & 2) : 0);
-    int64_t v = int64_t(target) - int64_t(pc);
-    int64_t w = v + addend;
-    if (!isInt<26>(w))
-      error(toString(file) + ": " + getARMRelocationName(type) +
-            " relocation out of range");
-    uint32_t res;
-    if (toBLX)
-      res = 0xfa000000 | ((w & 2) << 23) | ((w >> 2) & 0xffffff);
-    else
-      res = (insn & 0xff000000) | ((w >> 2) & 0xffffff);
-    write32le(off, res);
-    if (addend) {
-      uint32_t ms = insn | ((v >> 2) & 0xffffff);
-      if (toBLX)
-        ms = (ms & 0x00ffffff) | 0xfa000000 | ((v & 2) << 23);
-      if (ms != res)
-        warnAddend(addend);
-    }
-  };
-  // Thumb-1 BL/BLX pair: 11110 offset[22:12], 11111/11101 offset[11:1].
-  auto applyThumb1Branch = [&](uint64_t target, uint64_t pc) {
-    uint16_t hi = read16le(off), lo = read16le(off + 2);
-    int64_t addend =
-        SignExtend64<23>(((hi & 0x7ff) << 12) | ((lo & 0x7ff) << 1));
-    int64_t v = int64_t(target) - int64_t(pc);
-    int64_t w = v + addend;
-    if (!isInt<23>(w))
-      error(toString(file) + ": " + getARMRelocationName(type) +
-            " relocation out of range");
-    write16le(off, (hi & 0xf800) | ((w >> 12) & 0x7ff));
-    write16le(off + 2, (lo & 0xf800) | ((w >> 1) & 0x7ff));
-    if (addend && ((((v >> 12) & 0x7ff) | hi) != read16le(off) ||
-                   (((v >> 1) & 0x7ff) | lo) != read16le(off + 2)))
-      warnAddend(addend);
-  };
-  // Apply a branch to target from pc (the base of the PC-relative offset).
-  // Any offset the instruction already encodes is added. link.exe instead
-  // merges the two bitwise; warn where that would branch elsewhere.
-  auto applyBranch = [&](uint64_t target, uint64_t pc, bool toARM) {
-    bool cond = type == IMAGE_REL_ARM_BRANCH20T;
-    uint8_t orig[4];
-    memcpy(orig, off, 4);
-    // When redirected through a range extension thunk, any embedded branch
-    // addend has already been folded into the thunk's target offset.
-    bool isThunk =
-        sym && isa_and_nonnull<RangeExtensionThunkARM>(sym->getChunk());
-    int32_t addend =
-        isThunk ? 0
-                : (type == IMAGE_REL_ARM_BRANCH20T ? readBranch20T(off)
-                                                   : readBranch24T(off));
-    int64_t v = int64_t(static_cast<uint32_t>(target + addend)) - int64_t(pc);
-    if (cond)
-      applyBranch20T(off, v);
-    else
-      applyBranch24T(off, v);
-    if (toARM)
-      write16le(off + 2, read16le(off + 2) & ~0x1000);
-    if (addend == 0 || isa_and_nonnull<DefinedSynthetic>(sym))
-      return;
-    uint8_t linkExe[4];
-    memcpy(linkExe, orig, 4);
-    applyBranchLinkExe(linkExe, int64_t(target) - int64_t(pc), cond);
-    if (toARM)
-      write16le(linkExe + 2, read16le(linkExe + 2) & ~0x1000);
-    if (memcmp(linkExe, off, 4))
-      warnAddend(addend);
-  };
-
-  switch (type) {
-  case IMAGE_REL_ARM_ABSOLUTE:
-    break;
-  case IMAGE_REL_ARM_ADDR32:
-    add32(off, sx + imageBase);
-    break;
-  case IMAGE_REL_ARM_ADDR32NB:
-    if (!isAbsoluteTarget())
-      add32(off, sx);
-    break;
-  case IMAGE_REL_ARM_MOV32T:
-    applyMOV32T(off, sx + imageBase);
-    break;
-  case IMAGE_REL_ARM_BRANCH20T:
-  case IMAGE_REL_ARM_BRANCH24T:
-    if (checkThumbBranch())
-      applyBranch(sx, p + 4, false);
-    break;
-  case IMAGE_REL_ARM_BLX23T: {
-    if (isAbsoluteTarget())
-      break;
-    uint16_t hw2 = read16le(off + 2);
-    if (thumb || !sym) {
-      applyBranch(sx, p + 4, false);
-      // A BLX would switch to ARM state; link.exe leaves it in place.
-      if (!(hw2 & 0x1000)) {
-        write16le(off + 2, read16le(off + 2) | 0x1000);
-        warnARMState("BLX", "BL", "Thumb");
-      }
-      break;
-    }
-    // A call to ARM code becomes BLX, which branches relative to Align(PC, 4)
-    // and needs a word-aligned target (link.exe: LNK2008).
-    bool isThunk =
-        sym && isa_and_nonnull<RangeExtensionThunkARM>(sym->getChunk());
-    int32_t addend = isThunk ? 0 : readBranch24T(off);
-    if (static_cast<uint32_t>(s + addend) & 3) {
-      error(toString(file) + ": IMAGE_REL_ARM_BLX23T relocation target '" +
-            toString(ctx, *sym) + "' is not 4-byte aligned");
-      break;
-    }
-    // Only a BL can become a BLX (link.exe corrupts a B.W instead).
-    if (!(hw2 & 0x4000)) {
-      error(toString(file) + ": IMAGE_REL_ARM_BLX23T relocation against '" +
-            toString(ctx, *sym) +
-            "' is not on a BL or BLX instruction and cannot reach ARM code");
-      break;
-    }
-    applyBranch(s, (p + 4) & ~uint64_t(3), true);
-    break;
-  }
-  case IMAGE_REL_ARM_MOV32A:
-    applyMOV32A(off, sx + imageBase);
-    break;
-  case IMAGE_REL_ARM_BRANCH24:
-  case IMAGE_REL_ARM_BLX24: {
-    // ARM B, BL or BLX, relative to PC + 8.
-    if (isAbsoluteTarget() || !sym)
-      break;
-    uint32_t insn = read32le(off);
-    bool isBLX = (insn & 0xfe000000) == 0xfa000000;
-    bool isUncondBL = (insn & 0xff000000) == 0xeb000000;
-    if (thumb && type == IMAGE_REL_ARM_BRANCH24) {
-      // link.exe does not turn these into BLX (LNK2013).
-      if (reportStateMismatch("in a Thumb"))
-        applyARMBranch(s, p + 8, false);
-      break;
-    }
-    if (thumb) {
-      // Only an unconditional ARM BL or BLX can become BLX to switch to Thumb.
-      if (!isUncondBL && !isBLX) {
-        error(toString(file) +
-              ": IMAGE_REL_ARM_BLX24 relocation against '" +
-              toString(ctx, *sym) +
-              "' is not on an unconditional BL or BLX instruction and cannot "
-              "reach Thumb code");
-        break;
-      }
-      // BLX24 to Thumb code: BLX, with H selecting the halfword.
-      applyARMBranch(sx, p + 8, true);
-      break;
-    }
-    int64_t addend = SignExtend64<26>((insn & 0xffffff) << 2) +
-                     (isBLX ? ((insn >> 23) & 2) : 0);
-    if ((s + addend) & 3) {
-      error(toString(file) + ": " + getARMRelocationName(type) +
-            " relocation target '" + toString(ctx, *sym) +
-            "' is not 4-byte aligned");
-      break;
-    }
-    applyARMBranch(s, p + 8, false);
-    if (isBLX) {
-      // A BLX would switch to Thumb state; link.exe leaves it in place.
-      write32le(off, (read32le(off) & 0x00ffffff) | 0xeb000000);
-      warnARMState("BLX", "BL", "ARM");
-    }
-    break;
-  }
-  case IMAGE_REL_ARM_BRANCH11:
-  case IMAGE_REL_ARM_BLX11: {
-    // Thumb-1 BL or BLX pair, relative to PC + 4.
-    if (isAbsoluteTarget() || !sym)
-      break;
-    uint16_t lo = read16le(off + 2);
-    if (thumb) {
-      applyThumb1Branch(sx, p + 4);
-      if (!(lo & 0x1000)) {
-        write16le(off + 2, read16le(off + 2) | 0x1000);
-        warnARMState("BLX", "BL", "Thumb");
-      }
-      break;
-    }
-    if (type == IMAGE_REL_ARM_BRANCH11) {
-      // link.exe does not turn these into BLX (LNK2013).
-      if (reportStateMismatch("not in a Thumb"))
-        applyThumb1Branch(s, p + 4);
-      break;
-    }
-    uint16_t hi = read16le(off);
-    int64_t addend =
-        SignExtend64<23>(((hi & 0x7ff) << 12) | ((lo & 0x7ff) << 1));
-    if ((s + addend) & 3) {
-      error(toString(file) + ": IMAGE_REL_ARM_BLX11 relocation target '" +
-            toString(ctx, *sym) + "' is not 4-byte aligned");
-      break;
-    }
-    applyThumb1Branch(s, (p + 4) & ~uint64_t(3));
-    write16le(off + 2, read16le(off + 2) & ~0x1000);
-    break;
-  }
-  case IMAGE_REL_ARM_SECTION:
-    applySecIdx(off, os, ctx.outputSections.size());
-    break;
-  case IMAGE_REL_ARM_SECREL:
-    // Debug symbol and line addresses don't carry the Thumb bit.
-    applySecRel(this, off, os, (isCodeView() || isDWARF()) ? s : sx);
-    break;
-  case IMAGE_REL_ARM_REL32:
-    if (!isAbsoluteTarget())
-      add32(off, sx - p - 4);
-    break;
-  default:
-    error("unsupported relocation type 0x" + Twine::utohexstr(type) + " in " +
-          toString(file));
-  }
-}
-
-// Interpret the existing immediate value as a byte offset to the
-// target symbol, then update the instruction with the immediate as
-// the page offset from the current instruction to the target.
-void applyArm64Addr(uint8_t *off, uint64_t s, uint64_t p, int shift) {
-  uint32_t orig = read32le(off);
-  int64_t imm =
-      SignExtend64<21>(((orig >> 29) & 0x3) | ((orig >> 3) & 0x1FFFFC));
-  s += imm;
-  imm = (s >> shift) - (p >> shift);
-  uint32_t immLo = (imm & 0x3) << 29;
-  uint32_t immHi = (imm & 0x1FFFFC) << 3;
-  uint64_t mask = (0x3 << 29) | (0x1FFFFC << 3);
-  write32le(off, (orig & ~mask) | immLo | immHi);
-}
-
-// Update the immediate field in a AARCH64 ldr, str, and add instruction.
-// Optionally limit the range of the written immediate by one or more bits
-// (rangeLimit).
-void applyArm64Imm(uint8_t *off, uint64_t imm, uint32_t rangeLimit) {
-  uint32_t orig = read32le(off);
-  imm += (orig >> 10) & 0xFFF;
-  orig &= ~(0xFFF << 10);
-  write32le(off, orig | ((imm & (0xFFF >> rangeLimit)) << 10));
-}
-
-// Add the 12 bit page offset to the existing immediate.
-// Ldr/str instructions store the opcode immediate scaled
-// by the load/store size (giving a larger range for larger
-// loads/stores). The immediate is always (both before and after
-// fixing up the relocation) stored scaled similarly.
-// Even if larger loads/stores have a larger range, limit the
-// effective offset to 12 bit, since it is intended to be a
-// page offset.
-static void applyArm64Ldr(uint8_t *off, uint64_t imm) {
-  uint32_t orig = read32le(off);
-  uint32_t size = orig >> 30;
-  // 0x04000000 indicates SIMD/FP registers
-  // 0x00800000 indicates 128 bit
-  if ((orig & 0x4800000) == 0x4800000)
-    size += 4;
-  if ((imm & ((1 << size) - 1)) != 0)
-    error("misaligned ldr/str offset");
-  applyArm64Imm(off, imm >> size, size);
-}
-
-static void applySecRelLow12A(const SectionChunk *sec, uint8_t *off,
-                              OutputSection *os, uint64_t s) {
-  if (checkSecRel(sec, os))
-    applyArm64Imm(off, (s - os->getRVA()) & 0xfff, 0);
-}
-
-static void applySecRelHigh12A(const SectionChunk *sec, uint8_t *off,
-                               OutputSection *os, uint64_t s) {
-  if (!checkSecRel(sec, os))
-    return;
-  uint32_t orig = read32le(off);
-  uint64_t imm = (orig >> 10) & 0xFFF;
-  orig &= ~(0xFFF << 10);
-  imm = (s + imm - os->getRVA()) >> 12;
-  if (0xfff < imm) {
-    error("overflow in SECREL_HIGH12A relocation in section: " +
-          sec->getSectionName());
-    return;
-  }
-  write32le(off, orig | (imm << 10));
-}
-
-static void applySecRelLdr(const SectionChunk *sec, uint8_t *off,
-                           OutputSection *os, uint64_t s) {
-  if (checkSecRel(sec, os))
-    applyArm64Ldr(off, (s - os->getRVA()) & 0xfff);
-}
-
-void applyArm64Branch26(uint8_t *off, int64_t v) {
-  if (!isInt<28>(v))
-    error("relocation out of range");
-  or32(off, (v & 0x0FFFFFFC) >> 2);
-}
-
-static void applyArm64Branch19(uint8_t *off, int64_t v) {
-  if (!isInt<21>(v))
-    error("relocation out of range");
-  or32(off, (v & 0x001FFFFC) << 3);
-}
-
-static void applyArm64Branch14(uint8_t *off, int64_t v) {
-  if (!isInt<16>(v))
-    error("relocation out of range");
-  or32(off, (v & 0x0000FFFC) << 3);
-}
-
-void SectionChunk::applyRelARM64(uint8_t *off, uint16_t type, OutputSection *os,
-                                 uint64_t s, uint64_t p,
-                                 uint64_t imageBase) const {
-  // A branch can only reach a word-aligned target; link.exe rejects others
-  // (LNK2008) rather than branching beside them.
-  if ((type == IMAGE_REL_ARM64_BRANCH26 || type == IMAGE_REL_ARM64_BRANCH19 ||
-       type == IMAGE_REL_ARM64_BRANCH14) &&
-      ((s - p) & 3)) {
-    error(toString(file) + ": branch relocation target at 0x" +
-          Twine::utohexstr(s) + " is not 4-byte aligned");
-    return;
-  }
-  switch (type) {
-  case IMAGE_REL_ARM64_PAGEBASE_REL21: applyArm64Addr(off, s, p, 12); break;
-  case IMAGE_REL_ARM64_REL21:          applyArm64Addr(off, s, p, 0); break;
-  case IMAGE_REL_ARM64_PAGEOFFSET_12A: applyArm64Imm(off, s & 0xfff, 0); break;
-  case IMAGE_REL_ARM64_PAGEOFFSET_12L: applyArm64Ldr(off, s & 0xfff); break;
-  case IMAGE_REL_ARM64_BRANCH26:       applyArm64Branch26(off, s - p); break;
-  case IMAGE_REL_ARM64_BRANCH19:       applyArm64Branch19(off, s - p); break;
-  case IMAGE_REL_ARM64_BRANCH14:       applyArm64Branch14(off, s - p); break;
-  case IMAGE_REL_ARM64_ADDR32:
-    add32(off, s + imageBase);
-    break;
-  case IMAGE_REL_ARM64_ADDR32NB:       add32(off, s); break;
-  case IMAGE_REL_ARM64_ADDR64:
-    add64(off, s + imageBase);
-    break;
-  case IMAGE_REL_ARM64_SECREL:         applySecRel(this, off, os, s); break;
-  case IMAGE_REL_ARM64_SECREL_LOW12A:  applySecRelLow12A(this, off, os, s); break;
-  case IMAGE_REL_ARM64_SECREL_HIGH12A: applySecRelHigh12A(this, off, os, s); break;
-  case IMAGE_REL_ARM64_SECREL_LOW12L:  applySecRelLdr(this, off, os, s); break;
-  case IMAGE_REL_ARM64_SECTION:
-    applySecIdx(off, os, file->symtab.ctx.outputSections.size());
-    break;
-  case IMAGE_REL_ARM64_REL32:          add32(off, s - p - 4); break;
-  default:
-    error("unsupported relocation type 0x" + Twine::utohexstr(type) + " in " +
-          toString(file));
-  }
-}
-
-static void applyMipsBranch(uint8_t *off, int64_t v) {
-  if (v & 3)
-    error("misaligned jmp offset");
-  add32(off, (v >> 2) & 0x03FFFFFC);
-}
-
-void SectionChunk::applyRelMIPS(uint8_t *off, uint16_t type, OutputSection *os,
-                                uint64_t s, uint64_t p,
-                                uint64_t imageBase) const {
-  switch (type) {
-  case IMAGE_REL_MIPS_REFWORD:
-    add32(off, s + imageBase);
-    break;
-  case IMAGE_REL_MIPS_JMPADDR:
-    applyMipsBranch(off, s + imageBase);
-    break;
-  case IMAGE_REL_MIPS_REFHI:
-    add16(off, (s + imageBase) >> 16);
-    break;
-  case IMAGE_REL_MIPS_REFLO:
-    add16(off, s + imageBase);
-    break;
-  case IMAGE_REL_MIPS_PAIR:
-    // Nothing to do
-    break;
-  case IMAGE_REL_MIPS_REFWORDNB:
-    add32(off, s);
-    break;
-  case IMAGE_REL_MIPS_SECTION:
-    applySecIdx(off, os, file->symtab.ctx.outputSections.size());
-    break;
-  case IMAGE_REL_MIPS_SECREL:
-    applySecRel(this, off, os, s);
-    break;
-  default:
-    error("unsupported relocation type 0x" + Twine::utohexstr(type) + " in " +
-          toString(file));
-  }
-}
-
 static void maybeReportRelocationToDiscarded(const SectionChunk *fromChunk,
                                              Defined *sym,
                                              const coff_relocation &rel,
@@ -837,6 +138,9 @@ void SectionChunk::writeTo(uint8_t *buf) const {
   // Apply relocations.
   size_t inputSize = getSize();
   for (const coff_relocation &rel : getRelocs()) {
+    if (file->symtab.ctx.target->isMetadataRelocation(rel))
+      continue;
+
     // Check for an invalid relocation offset. This check isn't perfect, because
     // we don't have the relocation size, which is only known after checking the
     // machine and relocation type. As a result, a relocation may overwrite the
@@ -852,13 +156,21 @@ void SectionChunk::writeTo(uint8_t *buf) const {
 
 void SectionChunk::applyRelocation(uint8_t *off,
                                    const coff_relocation &rel) const {
+  COFFLinkerContext &ctx = file->symtab.ctx;
+  if (ctx.target->isMetadataRelocation(rel))
+    return;
+  if (ctx.target->isAddendRelocation(rel)) {
+    uint64_t p = rva + rel.VirtualAddress;
+    ctx.target->applyRelocation(*this, off, rel, nullptr, 0, p);
+    return;
+  }
+
   auto *sym = dyn_cast_or_null<Defined>(file->getSymbol(rel.SymbolTableIndex));
 
   // Get the output section of the symbol for this relocation.  The output
   // section is needed to compute SECREL and SECTION relocations used in debug
   // info.
   Chunk *c = sym ? sym->getChunk() : nullptr;
-  COFFLinkerContext &ctx = file->symtab.ctx;
   OutputSection *os = c ? ctx.getOutputSection(c) : nullptr;
   if (os && ctx.tlsTemplateSection && ctx.mergedTlsChunks.contains(c))
     os = ctx.tlsTemplateSection;
@@ -896,26 +208,7 @@ void SectionChunk::applyRelocation(uint8_t *off,
 
   // Compute the RVA of the relocation for relative relocations.
   uint64_t p = rva + rel.VirtualAddress;
-  uint64_t imageBase = ctx.config.imageBase;
-  switch (getArch()) {
-  case Triple::x86_64:
-    applyRelX64(off, rel.Type, os, s, p, imageBase);
-    break;
-  case Triple::x86:
-    applyRelX86(off, rel.Type, os, s, p, imageBase);
-    break;
-  case Triple::thumb:
-    applyRelARM(off, rel.Type, os, sym, s, p, imageBase);
-    break;
-  case Triple::aarch64:
-    applyRelARM64(off, rel.Type, os, s, p, imageBase);
-    break;
-  case Triple::mipsel:
-    applyRelMIPS(off, rel.Type, os, s, p, imageBase);
-    break;
-  default:
-    llvm_unreachable("unknown machine type");
-  }
+  ctx.target->applyRelocation(*this, off, rel, os, s, p);
 }
 
 // Defend against unsorted relocations. This may be overly conservative.
@@ -947,6 +240,8 @@ void SectionChunk::writeAndRelocateSubsection(ArrayRef<uint8_t> sec,
   memcpy(buf, subsec.data(), subsec.size());
   for (; nextRelocIndex < relocsSize; ++nextRelocIndex) {
     const coff_relocation &rel = relocsData[nextRelocIndex];
+    if (file->symtab.ctx.target->isMetadataRelocation(rel))
+      continue;
     // Only apply relocations that apply to this subsection. These checks
     // assume that all subsections completely contain their relocations.
     // Relocations must not straddle the beginning or end of a subsection.
@@ -976,60 +271,35 @@ void SectionChunk::addAssociative(SectionChunk *child) {
   child->assocChildren = next;
 }
 
-static uint8_t getBaserelType(const coff_relocation &rel,
-                              Triple::ArchType arch) {
-  switch (arch) {
-  case Triple::x86_64:
-    if (rel.Type == IMAGE_REL_AMD64_ADDR64)
-      return IMAGE_REL_BASED_DIR64;
-    if (rel.Type == IMAGE_REL_AMD64_ADDR32)
-      return IMAGE_REL_BASED_HIGHLOW;
-    return IMAGE_REL_BASED_ABSOLUTE;
-  case Triple::x86:
-    if (rel.Type == IMAGE_REL_I386_DIR32)
-      return IMAGE_REL_BASED_HIGHLOW;
-    return IMAGE_REL_BASED_ABSOLUTE;
-  case Triple::thumb:
-    if (rel.Type == IMAGE_REL_ARM_ADDR32)
-      return IMAGE_REL_BASED_HIGHLOW;
-    if (rel.Type == IMAGE_REL_ARM_MOV32T)
-      return IMAGE_REL_BASED_ARM_MOV32T;
-    if (rel.Type == IMAGE_REL_ARM_MOV32A)
-      return IMAGE_REL_BASED_ARM_MOV32A;
-    return IMAGE_REL_BASED_ABSOLUTE;
-  case Triple::aarch64:
-    if (rel.Type == IMAGE_REL_ARM64_ADDR64)
-      return IMAGE_REL_BASED_DIR64;
-    if (rel.Type == IMAGE_REL_ARM64_ADDR32)
-      return IMAGE_REL_BASED_HIGHLOW;
-    return IMAGE_REL_BASED_ABSOLUTE;
-  case Triple::mipsel:
-    return IMAGE_REL_BASED_ABSOLUTE;
-  default:
-    llvm_unreachable("unknown machine type");
-  }
-}
-
 // Windows-specific.
 // Collect all locations that contain absolute addresses, which need to be
 // fixed by the loader if load-time relocation is needed.
 // Only called when base relocation is enabled.
 void SectionChunk::getBaserels(std::vector<Baserel> *res) {
+  COFFLinkerContext &ctx = file->symtab.ctx;
+  ArrayRef<uint8_t> contents = hasData ? getContents() : ArrayRef<uint8_t>();
   for (const coff_relocation &rel : getRelocs()) {
-    uint8_t ty = getBaserelType(rel, getArch());
-    if (ty == IMAGE_REL_BASED_ABSOLUTE)
+    if (ctx.target->isMetadataRelocation(rel) ||
+        ctx.target->isAddendRelocation(rel))
       continue;
-    Symbol *target = file->getSymbol(rel.SymbolTableIndex);
-    if (!isa_and_nonnull<Defined>(target) || isa<DefinedAbsolute>(target))
+    auto *target =
+        dyn_cast_or_null<Defined>(file->getSymbol(rel.SymbolTableIndex));
+    if (!target || isa<DefinedAbsolute>(target))
       continue;
-    res->emplace_back(rva + rel.VirtualAddress, ty);
+    std::optional<uint16_t> relocationValue;
+    if (rel.VirtualAddress + sizeof(uint16_t) <= contents.size())
+      relocationValue = read16le(contents.data() + rel.VirtualAddress);
+    SmallVector<BaserelInfo, 2> baserels;
+    ctx.target->appendBaserels(*this, rel, target->getRVA(), relocationValue,
+                               baserels);
+    for (const BaserelInfo &br : baserels)
+      res->emplace_back(rva + br.offset, br.type, br.extra, br.extra2);
   }
 
   // Insert a 64-bit relocation for CHPEMetadataPointer in the native load
   // config of a hybrid ARM64X image. Its value will be set in prepareLoadConfig
   // to match the value in the EC load config, which is expected to be
   // a relocatable pointer to the __chpe_metadata symbol.
-  COFFLinkerContext &ctx = file->symtab.ctx;
   if (ctx.config.machine == ARM64X && ctx.hybridSymtab->loadConfigSym &&
       ctx.hybridSymtab->loadConfigSym->getChunk() == this &&
       ctx.symtab.loadConfigSym &&
@@ -1575,8 +845,16 @@ void PseudoRelocTableChunk::writeTo(uint8_t *buf) const {
 // bytes for one .reloc entry is close to 2 bytes on average.
 BaserelChunk::BaserelChunk(uint32_t page, Baserel *begin, Baserel *end) {
   // Block header consists of 4 byte page RVA and 4 byte block size.
-  // Each entry is 2 byte. Last entry may be padding.
-  data.resize(alignTo((end - begin) * 2 + 8, 4));
+  // Most entries are 2 bytes; HIGHADJ takes 4 bytes and HIGH3ADJ takes 6 bytes.
+  size_t numWords = 0;
+  for (Baserel *i = begin; i != end; ++i) {
+    ++numWords;
+    if (i->type == IMAGE_REL_BASED_HIGHADJ)
+      ++numWords;
+    else if (i->type == IMAGE_REL_BASED_HIGH3ADJ)
+      numWords += 2;
+  }
+  data.resize(alignTo(numWords * 2 + 8, 4));
   uint8_t *p = data.data();
   write32le(p, page);
   write32le(p + 4, data.size());
@@ -1584,6 +862,15 @@ BaserelChunk::BaserelChunk(uint32_t page, Baserel *begin, Baserel *end) {
   for (Baserel *i = begin; i != end; ++i) {
     write16le(p, (i->type << 12) | (i->rva - page));
     p += 2;
+    if (i->type == IMAGE_REL_BASED_HIGHADJ) {
+      write16le(p, i->extra);
+      p += 2;
+    } else if (i->type == IMAGE_REL_BASED_HIGH3ADJ) {
+      write16le(p, i->extra);
+      p += 2;
+      write16le(p, i->extra2);
+      p += 2;
+    }
   }
 }
 
