@@ -229,6 +229,8 @@ void MachineFunction::init() {
 
   JumpTableInfo = nullptr;
 
+  UsesAsynchronousEH = llvm::usesAsynchronousEH(F);
+
   if (isFuncletEHPersonality(classifyEHPersonality(
           F.hasPersonalityFn() ? F.getPersonalityFn() : nullptr))) {
     WinEHInfo = new (Allocator) WinEHFuncInfo();
@@ -536,6 +538,11 @@ MachineFunction::CreateMachineBasicBlock(const BasicBlock *BB,
   MachineBasicBlock *MBB =
       new (BasicBlockRecycler.Allocate<MachineBasicBlock>(Allocator))
           MachineBasicBlock(*this, BB);
+  if (UsesAsynchronousEH && BB && WinEHInfo) {
+    auto It = WinEHInfo->BlockToStateMap.find(BB);
+    if (It != WinEHInfo->BlockToStateMap.end())
+      MBB->setAsyncEHState(It->second);
+  }
   // Set BBID for `-basic-block-sections=list` and `-basic-block-address-map` to
   // allow robust mapping of profiles to basic blocks.
   if (Target.Options.BBAddrMap ||

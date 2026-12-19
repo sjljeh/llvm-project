@@ -6050,6 +6050,38 @@ bool llvm::isSafeToSpeculativelyExecuteWithOpcode(
   }
 #endif
 
+  // Under asynchronous exceptions (/EHa or explicit SEH __try), instructions
+  // that can hardware-fault (non-stack memory accesses, integer division,
+  // trapping FP ops, calls) are never safe to speculatively execute.
+  if (const BasicBlock *BB = Inst->getParent()) {
+    if (const Function *F = BB->getParent();
+        F && LLVM_UNLIKELY(F->mayUseAsynchronousEH()) &&
+        usesAsynchronousEH(*F)) {
+      if (Inst->getOpcode() == Opcode) {
+        if (mayFaultUnderAsyncEH(*Inst))
+          return false;
+      } else {
+        switch (Opcode) {
+        case Instruction::FAdd:
+        case Instruction::FSub:
+        case Instruction::FMul:
+        case Instruction::FDiv:
+        case Instruction::FRem:
+        case Instruction::FPTrunc:
+        case Instruction::FPExt:
+        case Instruction::FPToUI:
+        case Instruction::FPToSI:
+        case Instruction::UIToFP:
+        case Instruction::SIToFP:
+        case Instruction::FCmp:
+          return false;
+        default:
+          break;
+        }
+      }
+    }
+  }
+
   switch (Opcode) {
   default:
     return true;

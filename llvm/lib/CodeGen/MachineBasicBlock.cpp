@@ -1048,7 +1048,9 @@ MachineBasicBlock *MachineBasicBlock::getFallThrough(bool JumpToFallThrough) {
     return nullptr;
 
   // If FallthroughBlock isn't a successor, no fallthrough is possible.
-  if (!isSuccessor(&*Fallthrough))
+  // An EH funclet entry is an outlined Windows EH procedure entered only via
+  // the unwind runtime and can never be reached by fallthrough.
+  if (!isSuccessor(&*Fallthrough) || Fallthrough->isEHFuncletEntry())
     return nullptr;
 
   // Analyze the branches, if any, at the end of the block.
@@ -1113,6 +1115,7 @@ MachineBasicBlock *MachineBasicBlock::splitAt(MachineInstr &MI,
   }
 
   MachineBasicBlock *SplitBB = MF->CreateMachineBasicBlock(getBasicBlock());
+  SplitBB->setAsyncEHState(getAsyncEHState());
 
   MF->insert(++MachineFunction::iterator(this), SplitBB);
   SplitBB->splice(SplitBB->begin(), this, SplitPoint, end());
@@ -1237,6 +1240,7 @@ MachineBasicBlock::SplitCriticalEdge(MachineBasicBlock *Succ,
 
   MachineBasicBlock *NMBB = MF->CreateMachineBasicBlock();
   NMBB->setCallFrameSize(Succ->getCallFrameSize());
+  NMBB->setAsyncEHState(getAsyncEHState());
 
   // Is there an indirect jump with jump table?
   bool ChangedIndirectJump = false;

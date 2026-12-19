@@ -12,26 +12,35 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Triple.h"
 using namespace llvm;
 
-/// See if the given exception handling personality function is one that we
-/// understand.  If so, return a description of it; otherwise return Unknown.
-EHPersonality llvm::classifyEHPersonality(const Value *Pers) {
+static StringRef getPersonalityName(const Value *Pers) {
   const GlobalValue *F =
       Pers ? dyn_cast<GlobalValue>(Pers->stripPointerCasts()) : nullptr;
   if (!F || !F->getValueType() || !F->getValueType()->isFunctionTy())
-    return EHPersonality::Unknown;
+    return {};
 
   StringRef Name = F->getName();
-  if (F->getParent()->getTargetTriple().isWindowsArm64EC()) {
+  if (F->getParent() &&
+      F->getParent()->getTargetTriple().isWindowsArm64EC()) {
     // ARM64EC function symbols are mangled by prefixing them with "#".
     // Demangle them by skipping this prefix.
     Name.consume_front("#");
   }
+  return Name;
+}
+
+/// See if the given exception handling personality function is one that we
+/// understand.  If so, return a description of it; otherwise return Unknown.
+EHPersonality llvm::classifyEHPersonality(const Value *Pers) {
+  StringRef Name = getPersonalityName(Pers);
+  if (Name.empty())
+    return EHPersonality::Unknown;
 
   return StringSwitch<EHPersonality>(Name)
       .Case("__gnat_eh_personality", EHPersonality::GNU_Ada)
@@ -43,9 +52,14 @@ EHPersonality llvm::classifyEHPersonality(const Value *Pers) {
       .Case("__gcc_personality_sj0", EHPersonality::GNU_C_SjLj)
       .Case("__objc_personality_v0", EHPersonality::GNU_ObjC)
       .Case("_except_handler3", EHPersonality::MSVC_X86SEH)
+      .Case("_except_handler3_noexcept", EHPersonality::MSVC_X86SEH)
       .Case("_except_handler4", EHPersonality::MSVC_X86SEH)
+      .Case("_except_handler4_noexcept", EHPersonality::MSVC_X86SEH)
       .Case("__C_specific_handler", EHPersonality::MSVC_TableSEH)
+      .Case("__C_specific_handler_noexcept", EHPersonality::MSVC_TableSEH)
+      .Case("__CxxFrameHandler", EHPersonality::MSVC_CXX)
       .Case("__CxxFrameHandler3", EHPersonality::MSVC_CXX)
+      .Case("__CxxFrameHandler4", EHPersonality::MSVC_CXX)
       .Case("ProcessCLRException", EHPersonality::CoreCLR)
       // Rust mangles its personality function, so we can't test exact equality.
       .EndsWith("rust_eh_personality", EHPersonality::Rust)
@@ -54,6 +68,26 @@ EHPersonality llvm::classifyEHPersonality(const Value *Pers) {
       .Case("__zos_cxx_personality_v2", EHPersonality::ZOS_CXX)
       .Case("_d_eh_personality_wasm", EHPersonality::Wasm_D)
       .Default(EHPersonality::Unknown);
+}
+
+bool llvm::isMSVCXXFrameHandler4(const Value *Pers) {
+  return getPersonalityName(Pers) == "__CxxFrameHandler4";
+}
+
+bool llvm::isNoexceptSEHPersonality(const Value *Pers) {
+  StringRef Name = getPersonalityName(Pers);
+  return Name == "__C_specific_handler_noexcept" ||
+         Name == "_except_handler3_noexcept" ||
+         Name == "_except_handler4_noexcept";
+}
+
+bool llvm::mayThrowInMSVCXXNoexcept(const CallBase &CB) {
+  if (!CB.doesNotThrow())
+    return true;
+  if (CB.isInlineAsm())
+    return false;
+  const Function *Callee = CB.getCalledFunction();
+  return !Callee || (!Callee->isIntrinsic() && !Callee->doesNotThrow());
 }
 
 StringRef llvm::getEHPersonalityName(EHPersonality Pers) {
@@ -110,9 +144,7 @@ bool llvm::canSimplifyInvokeNoUnwind(const Function *F) {
   // implies that the function does not throw synchronous exceptions.
 
   // Cannot simplify CXX Personality under AsynchEH
-  const llvm::Module *M = (const llvm::Module *)F->getParent();
-  bool EHa = M->getModuleFlag("eh-asynch");
-  return !EHa && !isAsynchronousEHPersonality(Personality);
+  return !usesAsynchronousEH(*F) && !isAsynchronousEHPersonality(Personality);
 }
 
 DenseMap<BasicBlock *, ColorVector> llvm::colorEHFunclets(Function &F) {
@@ -173,4 +205,29 @@ DenseMap<BasicBlock *, ColorVector> llvm::colorEHFunclets(Function &F) {
       Worklist.push_back({Succ, SuccColor});
   }
   return BlockColors;
+}
+
+bool llvm::isLegalToMoveCallAcrossEHFunclets(
+    const CallBase &CB, const BasicBlock &DestBB,
+    DenseMap<BasicBlock *, ColorVector> &BlockColors) {
+  const BasicBlock *SrcBB = CB.getParent();
+  if (!SrcBB || SrcBB == &DestBB)
+    return true;
+  if (!CB.getOperandBundle(LLVMContext::OB_funclet) &&
+      (CB.isInlineAsm() || (CB.getIntrinsicID() != Intrinsic::not_intrinsic &&
+                            CB.doesNotThrow())))
+    return true;
+  const Function *F = SrcBB->getParent();
+  if (!F || !F->hasPersonalityFn() ||
+      !isFuncletEHPersonality(classifyEHPersonality(F->getPersonalityFn())))
+    return true;
+
+  if (BlockColors.empty())
+    BlockColors = colorEHFunclets(*const_cast<Function *>(F));
+
+  auto SrcIt = BlockColors.find(const_cast<BasicBlock *>(SrcBB));
+  auto DstIt = BlockColors.find(const_cast<BasicBlock *>(&DestBB));
+  return SrcIt != BlockColors.end() && DstIt != BlockColors.end() &&
+         SrcIt->second.size() == 1 && DstIt->second.size() == 1 &&
+         SrcIt->second.front() == DstIt->second.front();
 }

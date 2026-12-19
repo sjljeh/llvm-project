@@ -111,6 +111,9 @@ Module &Module::operator=(Module &&Other) {
   CurrentIntrinsicIds = std::move(Other.CurrentIntrinsicIds);
   UniquedIntrinsicNames = std::move(Other.UniquedIntrinsicNames);
   ModuleFlags = std::move(Other.ModuleFlags);
+  HasAsyncEHFlagCached = Other.HasAsyncEHFlagCached;
+  AsyncEHFlagCacheValid = Other.AsyncEHFlagCacheValid;
+  HasSEHScopeIntrinsics = Other.HasSEHScopeIntrinsics;
   Context.addModule(this);
   return *this;
 }
@@ -330,8 +333,10 @@ NamedMDNode *Module::getOrInsertNamedMetadata(StringRef Name) {
     NMD = new NamedMDNode(Name);
     NMD->setParent(this);
     insertNamedMDNode(NMD);
-    if (Name == "llvm.module.flags")
+    if (Name == "llvm.module.flags") {
       ModuleFlags = NMD;
+      invalidateAsyncEHFlagCache();
+    }
   }
   return NMD;
 }
@@ -340,8 +345,10 @@ NamedMDNode *Module::getOrInsertNamedMetadata(StringRef Name) {
 /// delete it.
 void Module::eraseNamedMetadata(NamedMDNode *NMD) {
   NamedMDSymTab.erase(NMD->getName());
-  if (NMD == ModuleFlags)
+  if (NMD == ModuleFlags) {
     ModuleFlags = nullptr;
+    invalidateAsyncEHFlagCache();
+  }
   eraseNamedMDNode(NMD);
 }
 
@@ -374,6 +381,19 @@ getModuleFlagsMetadata(SmallVectorImpl<ModuleFlagEntry> &Flags) const {
 
 /// Return the corresponding value if Key appears in module flags, otherwise
 /// return null.
+bool Module::computeAsyncEHFlag() const {
+  const NamedMDNode *ModFlags = getModuleFlagsMetadata();
+  if (!ModFlags)
+    return false;
+  for (const MDNode *Flag : ModFlags->operands()) {
+    if (Flag && Flag->getNumOperands() >= 3)
+      if (const auto *Key = dyn_cast_or_null<MDString>(Flag->getOperand(1)))
+        if (Key->getString() == "eh-asynch" && Flag->getOperand(2) != nullptr)
+          return true;
+  }
+  return false;
+}
+
 Metadata *Module::getModuleFlag(StringRef Key) const {
   const NamedMDNode *ModFlags = getModuleFlagsMetadata();
   if (!ModFlags)

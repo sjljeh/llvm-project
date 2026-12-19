@@ -249,6 +249,12 @@ private:
 
   /// llvm.module.flags metadata
   NamedMDNode *ModuleFlags = nullptr;
+  /// Cached O(1) fast-path flags for asynchronous EH (/EHa / SEH scopes).
+  mutable bool HasAsyncEHFlagCached = false;
+  mutable bool AsyncEHFlagCacheValid = true;
+  bool HasSEHScopeIntrinsics = false;
+
+  LLVM_ABI bool computeAsyncEHFlag() const;
 
   friend class Constant;
 
@@ -602,6 +608,23 @@ public:
   /// Return the corresponding value if Key appears in module flags, otherwise
   /// return null.
   Metadata *getModuleFlag(StringRef Key) const;
+
+  /// Return true if this module carries the "eh-asynch" module flag (cached).
+  bool hasAsyncEHFlag() const {
+    if (LLVM_LIKELY(AsyncEHFlagCacheValid))
+      return HasAsyncEHFlagCached;
+    HasAsyncEHFlagCached = computeAsyncEHFlag();
+    AsyncEHFlagCacheValid = true;
+    return HasAsyncEHFlagCached;
+  }
+
+  /// Invalidate the cached "eh-asynch" module flag state.
+  void invalidateAsyncEHFlagCache() { AsyncEHFlagCacheValid = false; }
+
+  /// Return true if any llvm.seh.{try,scope}.{begin,end} intrinsic has been
+  /// added to this module.
+  bool hasSEHScopeIntrinsics() const { return HasSEHScopeIntrinsics; }
+  void setHasSEHScopeIntrinsics() { HasSEHScopeIntrinsics = true; }
 
   /// Returns the NamedMDNode in the module that represents module-level flags.
   /// This method returns null if there are no module-level flags.

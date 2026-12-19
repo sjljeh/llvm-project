@@ -22,6 +22,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/IR/AbstractCallSite.h"
 #include "llvm/IR/Argument.h"
+#include "llvm/IR/AsyncEH.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constant.h"
@@ -655,8 +656,31 @@ void Function::deleteBodyImpl(bool ShouldDrop) {
   clearMetadata();
 }
 
+static bool isSEHScopeIntrinsicID(Intrinsic::ID ID) {
+  return ID == Intrinsic::seh_try_begin || ID == Intrinsic::seh_try_end ||
+         ID == Intrinsic::seh_scope_begin || ID == Intrinsic::seh_scope_end;
+}
+
+void Function::setParent(Module *parent) {
+  GlobalValue::setParent(parent);
+  if (parent && isSEHScopeIntrinsicID(IntID))
+    parent->setHasSEHScopeIntrinsics();
+}
+
+bool Function::mayUseAsynchronousEH() const {
+  if (LLVM_UNLIKELY(hasAsyncExceptionsAttr()))
+    return true;
+  const Module *M = getParent();
+  if (!M)
+    return false;
+  return LLVM_UNLIKELY(M->hasAsyncEHFlag() ||
+                       (hasPersonalityFn() && M->hasSEHScopeIntrinsics()));
+}
+
 void Function::addAttributeAtIndex(unsigned i, Attribute Attr) {
   AttributeSets = AttributeSets.addAttributeAtIndex(getContext(), i, Attr);
+  if (i == AttributeList::FunctionIndex)
+    updateAsyncExceptionsBit();
 }
 
 void Function::addFnAttr(Attribute::AttrKind Kind) {
@@ -665,14 +689,20 @@ void Function::addFnAttr(Attribute::AttrKind Kind) {
 
 void Function::addFnAttr(StringRef Kind, StringRef Val) {
   AttributeSets = AttributeSets.addFnAttribute(getContext(), Kind, Val);
+  if (Kind == "async-exceptions")
+    updateAsyncExceptionsBit();
 }
 
 void Function::addFnAttr(Attribute Attr) {
   AttributeSets = AttributeSets.addFnAttribute(getContext(), Attr);
+  if (Attr.isStringAttribute() &&
+      Attr.getKindAsString() == "async-exceptions")
+    updateAsyncExceptionsBit();
 }
 
 void Function::addFnAttrs(const AttrBuilder &Attrs) {
   AttributeSets = AttributeSets.addFnAttributes(getContext(), Attrs);
+  updateAsyncExceptionsBit();
 }
 
 void Function::addRetAttr(Attribute::AttrKind Kind) {
@@ -705,6 +735,8 @@ void Function::removeAttributeAtIndex(unsigned i, Attribute::AttrKind Kind) {
 
 void Function::removeAttributeAtIndex(unsigned i, StringRef Kind) {
   AttributeSets = AttributeSets.removeAttributeAtIndex(getContext(), i, Kind);
+  if (i == AttributeList::FunctionIndex && Kind == "async-exceptions")
+    updateAsyncExceptionsBit();
 }
 
 void Function::removeFnAttr(Attribute::AttrKind Kind) {
@@ -713,10 +745,13 @@ void Function::removeFnAttr(Attribute::AttrKind Kind) {
 
 void Function::removeFnAttr(StringRef Kind) {
   AttributeSets = AttributeSets.removeFnAttribute(getContext(), Kind);
+  if (Kind == "async-exceptions")
+    updateAsyncExceptionsBit();
 }
 
 void Function::removeFnAttrs(const AttributeMask &AM) {
   AttributeSets = AttributeSets.removeFnAttributes(getContext(), AM);
+  updateAsyncExceptionsBit();
 }
 
 void Function::removeRetAttr(Attribute::AttrKind Kind) {
@@ -953,6 +988,8 @@ void Function::updateAfterNameChange() {
   }
   HasLLVMReservedName = true;
   IntID = Intrinsic::lookupIntrinsicID(Name);
+  if (Module *M = getParent(); M && isSEHScopeIntrinsicID(IntID))
+    M->setHasSEHScopeIntrinsics();
 }
 
 /// hasAddressTaken - returns true if there are any uses of this function
@@ -1163,7 +1200,7 @@ unsigned Function::getVScaleValue() const {
 }
 
 bool llvm::NullPointerIsDefined(const Function *F, unsigned AS) {
-  if (F && F->nullPointerIsDefined())
+  if (F && (F->nullPointerIsDefined() || usesAsynchronousEH(*F)))
     return true;
 
   if (AS != 0)

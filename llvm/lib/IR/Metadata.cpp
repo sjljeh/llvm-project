@@ -1620,16 +1620,26 @@ MDNode *NamedMDNode::getOperand(unsigned i) const {
   return cast_or_null<MDNode>(N);
 }
 
-void NamedMDNode::addOperand(MDNode *M) { getNMDOps(Operands).emplace_back(M); }
+void NamedMDNode::addOperand(MDNode *M) {
+  getNMDOps(Operands).emplace_back(M);
+  if (Parent && this == Parent->getModuleFlagsMetadata())
+    Parent->invalidateAsyncEHFlagCache();
+}
 
 void NamedMDNode::setOperand(unsigned I, MDNode *New) {
   assert(I < getNumOperands() && "Invalid operand number");
   getNMDOps(Operands)[I].reset(New);
+  if (Parent && this == Parent->getModuleFlagsMetadata())
+    Parent->invalidateAsyncEHFlagCache();
 }
 
 void NamedMDNode::eraseFromParent() { getParent()->eraseNamedMetadata(this); }
 
-void NamedMDNode::clearOperands() { getNMDOps(Operands).clear(); }
+void NamedMDNode::clearOperands() {
+  getNMDOps(Operands).clear();
+  if (Parent && this == Parent->getModuleFlagsMetadata())
+    Parent->invalidateAsyncEHFlagCache();
+}
 
 StringRef NamedMDNode::getName() const { return StringRef(Name); }
 

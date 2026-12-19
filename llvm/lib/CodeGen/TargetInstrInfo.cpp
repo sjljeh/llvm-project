@@ -2625,5 +2625,7 @@ bool TargetInstrInfo::isMBBSafeToOutlineFrom(MachineBasicBlock &MBB,
 
 bool TargetInstrInfo::isGlobalMemoryObject(const MachineInstr *MI) const {
   return MI->isCall() || MI->hasUnmodeledSideEffects() ||
-         (MI->hasOrderedMemoryRef() && !MI->isDereferenceableInvariantLoad());
+         (MI->hasOrderedMemoryRef() &&
+          (!MI->isDereferenceableInvariantLoad() ||
+           MI->mayRaiseFPException()));
 }

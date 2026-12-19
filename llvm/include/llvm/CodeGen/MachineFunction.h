@@ -263,6 +263,7 @@ class LLVM_ABI MachineFunction {
   bool HasEHContTarget = false;
   bool HasEHScopes = false;
   bool HasEHFunclets = false;
+  bool UsesAsynchronousEH = false;
   bool HasFakeUses = false;
   bool IsOutlined = false;
 
@@ -740,6 +741,10 @@ public:
   /// True if this function uses SEH unwind opcodes and needs an unwind table
   /// entry.
   bool needsWinCFI() const;
+
+  /// True if asynchronous exception semantics (/EHa or explicit SEH __try)
+  /// apply to this function.
+  bool usesAsynchronousEH() const { return UsesAsynchronousEH; }
 
   /// Get the function properties
   const MachineFunctionProperties &getProperties() const { return Properties; }

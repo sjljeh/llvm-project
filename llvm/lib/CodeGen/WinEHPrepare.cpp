@@ -1474,34 +1474,13 @@ void WinEHPrepareImpl::replaceUseWithLoad(
     // coming in from the same block, which is illegal SSA form.
     // For this reason, we keep track of and reuse loads we insert.
     BasicBlock *IncomingBlock = UsingPHI->getIncomingBlock(U);
-    if (auto *CatchRet =
-            dyn_cast<CatchReturnInst>(IncomingBlock->getTerminator())) {
+    if (isa<CatchReturnInst>(IncomingBlock->getTerminator())) {
       // Putting a load above a catchret and use on the phi would still leave
-      // a cross-funclet def/use.  We need to split the edge, change the
-      // catchret to target the new block, and put the load there.
+      // a cross-funclet def/use.  SplitEdge splits after catchret, producing
+      // IncomingBlock (catchret -> NewBlock) and NewBlock (br -> PHIBlock),
+      // so we can insert the load in NewBlock outside the catchpad funclet.
       BasicBlock *PHIBlock = UsingInst->getParent();
       BasicBlock *NewBlock = SplitEdge(IncomingBlock, PHIBlock);
-      // SplitEdge gives us:
-      //   IncomingBlock:
-      //     ...
-      //     br label %NewBlock
-      //   NewBlock:
-      //     catchret label %PHIBlock
-      // But we need:
-      //   IncomingBlock:
-      //     ...
-      //     catchret label %NewBlock
-      //   NewBlock:
-      //     br label %PHIBlock
-      // So move the terminators to each others' blocks and swap their
-      // successors.
-      UncondBrInst *Goto = cast<UncondBrInst>(IncomingBlock->getTerminator());
-      Goto->removeFromParent();
-      CatchRet->removeFromParent();
-      CatchRet->insertInto(IncomingBlock, IncomingBlock->end());
-      Goto->insertInto(NewBlock, NewBlock->end());
-      Goto->setSuccessor(PHIBlock);
-      CatchRet->setSuccessor(NewBlock);
       // Update the color mapping for the newly split edge.
       // Grab a reference to the ColorVector to be inserted before getting the
       // reference to the vector we are copying because inserting the new

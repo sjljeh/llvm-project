@@ -20,6 +20,7 @@
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/AsyncEH.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/IRBuilder.h"
@@ -471,9 +472,10 @@ bool llvm::isSafeToLoadUnconditionally(Value *V, Align Alignment,
                                        const SimplifyQuery &SQ,
                                        bool IgnoreFree) {
   if (isDereferenceableAndAlignedPointer(V, Alignment, Size, SQ, IgnoreFree)) {
-    // With sanitizers `Dereferenceable` is not always enough for unconditional
-    // load.
-    if (!SQ.CtxI || !suppressSpeculativeLoadForSanitizers(*SQ.CtxI))
+    // With sanitizers or asynchronous EH, `dereferenceable` is not enough for
+    // unconditional speculative loads (non-alloca pointers may still fault).
+    if (!SQ.CtxI || (!suppressSpeculativeLoadForSanitizers(*SQ.CtxI) &&
+                     !usesAsynchronousEH(*SQ.CtxI->getFunction())))
       return true;
   }
 

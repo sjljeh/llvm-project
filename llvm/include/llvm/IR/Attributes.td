@@ -513,4 +513,5 @@ def : MergeRule<"adjustCallerStackProbes">;
 def : MergeRule<"adjustCallerStackProbeSize">;
 def : MergeRule<"adjustMinLegalVectorWidth">;
 def : MergeRule<"adjustNullPointerValidAttr">;
+def : MergeRule<"adjustAsyncExceptionsAttr">;
 def : MergeRule<"setAND<MustProgressAttr>">;

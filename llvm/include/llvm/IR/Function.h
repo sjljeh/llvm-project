@@ -113,7 +113,20 @@ private:
   enum {
     /// Whether this function is materializable.
     IsMaterializableBit = 0,
+    /// Cached bit mirroring hasFnAttribute("async-exceptions").
+    HasAsyncExceptionsAttrBit = 1,
   };
+
+  void updateAsyncExceptionsBit() {
+    unsigned Data = getGlobalObjectSubClassData();
+    if (AttributeSets.hasFnAttr("async-exceptions"))
+      Data |= (1u << HasAsyncExceptionsAttrBit);
+    else
+      Data &= ~(1u << HasAsyncExceptionsAttrBit);
+    setGlobalObjectSubClassData(Data);
+  }
+
+  LLVM_ABI void setParent(Module *parent);
 
   friend class SymbolTableListTraits<Function>;
 
@@ -335,7 +348,20 @@ public:
   AttributeList getAttributes() const { return AttributeSets; }
 
   /// Set the attribute list for this Function.
-  void setAttributes(AttributeList Attrs) { AttributeSets = Attrs; }
+  void setAttributes(AttributeList Attrs) {
+    AttributeSets = Attrs;
+    updateAsyncExceptionsBit();
+  }
+
+  /// Cached O(1) query for the "async-exceptions" function attribute.
+  bool hasAsyncExceptionsAttr() const {
+    return (getGlobalObjectSubClassData() &
+            (1u << HasAsyncExceptionsAttrBit)) != 0;
+  }
+
+  /// Fast O(1) conservative check for whether this function may use
+  /// asynchronous EH (/EHa or explicit SEH scopes).
+  LLVM_ABI bool mayUseAsynchronousEH() const;
 
   // TODO: remove non-AtIndex versions of these methods.
   /// adds the attribute to the list of attributes.

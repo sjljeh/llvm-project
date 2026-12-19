@@ -10,14 +10,22 @@
 #define LLVM_IR_EHPERSONALITIES_H
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/TinyPtrVector.h"
+#include "llvm/IR/AsyncEH.h"
 #include "llvm/Support/Compiler.h"
 
 namespace llvm {
 class BasicBlock;
+class CallBase;
 class Function;
 class Triple;
 class Value;
+
+/// Marks a function whose noexcept contract is enforced by MSVC C++ EH
+/// metadata (__CxxFrameHandler3 / __CxxFrameHandler4). This is distinct from
+/// generic nounwind, which optimizations can infer.
+inline constexpr StringLiteral MSVCXXNoexceptAttr = "msvc-cxx-eh-noexcept";
 
 enum class EHPersonality {
   Unknown,
@@ -42,6 +50,14 @@ enum class EHPersonality {
 /// that we understand.  If so, return a description of it; otherwise return
 /// Unknown.
 LLVM_ABI EHPersonality classifyEHPersonality(const Value *Pers);
+
+/// Returns true if \p Pers is the compact Microsoft C++ FH4 personality.
+LLVM_ABI bool isMSVCXXFrameHandler4(const Value *Pers);
+
+/// Returns true if \p Pers is an MSVC noexcept SEH personality
+/// (__C_specific_handler_noexcept, _except_handler3_noexcept, or
+/// _except_handler4_noexcept).
+LLVM_ABI bool isNoexceptSEHPersonality(const Value *Pers);
 
 LLVM_ABI StringRef getEHPersonalityName(EHPersonality Pers);
 
@@ -107,6 +123,18 @@ inline bool isNoOpWithoutInvoke(EHPersonality Pers) {
   llvm_unreachable("invalid enum");
 }
 
+/// Return true if \p CB may throw a C++ exception that must be intercepted by
+/// an enclosing function's MSVC C++ EH noexcept metadata. Call sites inside a
+/// noexcept (nounwind) function may carry a call-site nounwind attribute even
+/// when the callee can throw, so this inspects the callee as well.
+LLVM_ABI bool mayThrowInMSVCXXNoexcept(const CallBase &CB);
+
+/// Return true if \p Name is the legacy MSVC C++ personality used by
+/// pre-MSVC 2005 x86 (__CxxFrameHandler).
+inline bool isLegacyMSVCCXXPersonalityName(StringRef Name) {
+  return Name == "__CxxFrameHandler";
+}
+
 LLVM_ABI bool canSimplifyInvokeNoUnwind(const Function *F);
 
 typedef TinyPtrVector<BasicBlock *> ColorVector;
@@ -116,6 +144,14 @@ typedef TinyPtrVector<BasicBlock *> ColorVector;
 /// some blocks are in multiple funclets. Consider this analysis to be
 /// expensive.
 LLVM_ABI DenseMap<BasicBlock *, ColorVector> colorEHFunclets(Function &F);
+
+/// Return true if \p CB can legally be moved to \p DestBB without crossing a
+/// WinEH/CoreCLR funclet boundary (where "funclet" operand bundles would
+/// become missing or mismatched). Lazily populates \p BlockColors on demand
+/// when \p CB's parent function uses a funclet EH personality.
+LLVM_ABI bool isLegalToMoveCallAcrossEHFunclets(
+    const CallBase &CB, const BasicBlock &DestBB,
+    DenseMap<BasicBlock *, ColorVector> &BlockColors);
 
 } // end namespace llvm
 

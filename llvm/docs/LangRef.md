@@ -3060,7 +3060,17 @@ fn -> other_fn -> other_fn ; fn is norecurse
     - `fixed`: The call has a C ISO 18037 fixed-point argument.
     - `float`: The call has a floating point argument
 
-
+`"msvc-cxx-eh-noexcept"`
+:   On Windows MSVC targets using Microsoft C++ exception handling
+    (`__CxxFrameHandler4` or `__CxxFrameHandler3`), this function attribute
+    indicates that the function enforces a C++ `noexcept` termination contract
+    via runtime `FuncInfo` metadata (`isNoExcept` / `FI_EHNOEXCEPT_FLAG`)
+    rather than explicit terminate cleanup funclets. Unlike `nounwind`, which
+    optimizers may infer, `"msvc-cxx-eh-noexcept"` represents a semantic
+    termination boundary: the inliner must preserve termination semantics when
+    inlining into a throwing caller, must not mark potentially throwing calls
+    cloned from the callee as `nounwind`, and the backend emits the personality
+    and `FuncInfo` noexcept flag whenever a potentially throwing call survives.
 
 ### Call Site Attributes
 
@@ -15621,6 +15631,41 @@ being the desired unwind destination for any potentially-throwing instructions
 within the region.  `llvm.seh.scope.end` is used to mark when the scope ends
 and the EH cleanup is no longer required (e.g., because the destructor is being
 called).
+
+Like `llvm.seh.try.begin` and `llvm.seh.try.end`, both `llvm.seh.scope.begin`
+and `llvm.seh.scope.end` are modeled with write-memory and `willreturn`
+semantics (`IntrWriteMem, IntrWillReturn`) so memory optimizations do not hoist
+or sink potentially faulting memory accesses across EH scope boundaries.
+
+#### '`llvm.seh.localunwind`' Intrinsic
+
+##### Syntax:
+
+```
+declare void @llvm.seh.localunwind() noreturn
+```
+
+##### Overview:
+
+The '`llvm.seh.localunwind`' intrinsic performs a Windows SEH local unwind from
+an outlined `__finally` cleanup funclet to a bailout continuation block in the
+enclosing parent frame.
+
+##### Semantics:
+
+`llvm.seh.localunwind` is always `noreturn` and is invoked inside an SEH
+`cleanuppad` funclet with an unwind edge targeting a `catchswitch`/`catchpad`
+carrying a filter function that returns `0` (`EXCEPTION_CONTINUE_SEARCH`). On
+table-based SEH targets, it lowers to a CRT local-unwind helper call passing
+the parent's `EstablisherFrame` and target continuation address
+(`_local_unwind` on x86-64 and AArch64, `#_local_unwind` on ARM64EC, and
+`__jump_unwind` on ARM/Thumb) that unwinds the active exception frame and
+resumes execution at the target block in the parent function; when nested
+inside an enclosing SEH scope, the `catchpad` emits a barrier `ScopeTable` entry
+using that 0-returning filter so the local unwind stops before executing
+enclosing `__finally` handlers twice. On 32-bit x86, it unlinks the SEH
+registration record from `fs:[0]`, restores `EBP`, and transfers control directly
+to the target pad.
 
 (int_read_register)=
 (int_read_volatile_register)=

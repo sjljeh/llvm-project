@@ -2831,6 +2831,16 @@ adjustNullPointerValidAttr(Function &Caller, const Function &Callee) {
   }
 }
 
+/// If the inlined function has the async-exceptions attribute,
+/// propagate it to the caller post inlining.
+static void
+adjustAsyncExceptionsAttr(Function &Caller, const Function &Callee) {
+  if (Callee.hasFnAttribute("async-exceptions") &&
+      !Caller.hasFnAttribute("async-exceptions")) {
+    Caller.addFnAttr("async-exceptions");
+  }
+}
+
 struct EnumAttr {
   static bool isSet(const Function &Fn,
                     Attribute::AttrKind Kind) {

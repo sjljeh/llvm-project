@@ -14,6 +14,7 @@
 #include "LLVMContextImpl.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/IR/AsyncEH.h"
 #include "llvm/IR/AttributeMask.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Constants.h"
@@ -1102,6 +1103,16 @@ bool Instruction::isUsedOutsideOfBlock(const BasicBlock *BB) const {
   return false;
 }
 
+static bool hasAsyncEHParent(const Instruction *I) {
+  const BasicBlock *BB = I->getParent();
+  const Function *F = BB ? BB->getParent() : nullptr;
+  if (!F || LLVM_LIKELY(!F->mayUseAsynchronousEH()))
+    return false;
+  return usesAsynchronousEH(*F);
+}
+
+bool Instruction::isAsyncEHFenceLike() const { return hasAsyncEHParent(this); }
+
 MemoryEffects Instruction::getMemoryEffects() const {
   auto GetEffects = [](ModRefInfo BaseMR, AtomicOrdering Ordering,
                        bool IsVolatile) {
@@ -1125,6 +1136,10 @@ MemoryEffects Instruction::getMemoryEffects() const {
   case Instruction::CatchRet:
   case Instruction::Fence:
     return MemoryEffects::unknown();
+  case Instruction::CleanupPad:
+  case Instruction::LandingPad:
+    return hasAsyncEHParent(this) ? MemoryEffects::unknown()
+                                  : MemoryEffects::none();
   case Instruction::Call:
   case Instruction::Invoke:
   case Instruction::CallBr:
@@ -1165,6 +1180,9 @@ bool Instruction::mayReadFromMemory() const {
   case Instruction::CatchPad:
   case Instruction::CatchRet:
     return true;
+  case Instruction::CleanupPad:
+  case Instruction::LandingPad:
+    return hasAsyncEHParent(this);
   case Instruction::Call:
   case Instruction::Invoke:
   case Instruction::CallBr:
@@ -1185,6 +1203,9 @@ bool Instruction::mayWriteToMemory() const {
   case Instruction::CatchPad:
   case Instruction::CatchRet:
     return true;
+  case Instruction::CleanupPad:
+  case Instruction::LandingPad:
+    return hasAsyncEHParent(this);
   case Instruction::Call:
   case Instruction::Invoke:
   case Instruction::CallBr:
@@ -1208,6 +1229,9 @@ bool Instruction::mayReadOrWriteMemory() const {
   case Instruction::CatchPad:
   case Instruction::CatchRet:
     return true;
+  case Instruction::CleanupPad:
+  case Instruction::LandingPad:
+    return hasAsyncEHParent(this);
   case Instruction::Call:
   case Instruction::Invoke:
   case Instruction::CallBr:
@@ -1361,7 +1385,8 @@ static bool canUnwindPastLandingPad(const LandingPadInst *LP,
 bool Instruction::mayThrow(bool IncludePhaseOneUnwind) const {
   switch (getOpcode()) {
   case Instruction::Call:
-    return !cast<CallInst>(this)->doesNotThrow();
+    return !cast<CallInst>(this)->doesNotThrow() ||
+           (hasAsyncEHParent(this) && mayFaultUnderAsyncEH(*this));
   case Instruction::CleanupRet:
     return cast<CleanupReturnInst>(this)->unwindsToCaller();
   case Instruction::CatchSwitch:
@@ -1381,7 +1406,7 @@ bool Instruction::mayThrow(bool IncludePhaseOneUnwind) const {
     // Treat the same as cleanup landingpad.
     return IncludePhaseOneUnwind;
   default:
-    return false;
+    return hasAsyncEHParent(this) && mayFaultUnderAsyncEH(*this);
   }
 }
 
@@ -1392,8 +1417,12 @@ bool Instruction::mayHaveSideEffects() const {
   case Instruction::CallBr:
     return mayWriteToMemory() || mayThrow() || !willReturn();
   case Instruction::Load:
-    // Ordered loads write to memory, and volatile loads may not return.
-    return !cast<LoadInst>(this)->isUnordered();
+    // Ordered loads write to memory, volatile loads may not return, and
+    // potentially faulting loads under asynchronous EH may throw.
+    return !cast<LoadInst>(this)->isUnordered() || mayThrow();
+  case Instruction::CleanupPad:
+  case Instruction::LandingPad:
+    return hasAsyncEHParent(this);
   case Instruction::CleanupRet:
     return cast<CleanupReturnInst>(this)->unwindsToCaller();
   case Instruction::CatchSwitch:
@@ -1408,6 +1437,8 @@ bool Instruction::mayHaveSideEffects() const {
   case Instruction::Resume:
     return true;
   default:
+    if (mayThrow())
+      return true;
     assert(!mayWriteToMemory() && !mayThrow() && willReturn() &&
            "missing instruction with side effects");
     return false;
