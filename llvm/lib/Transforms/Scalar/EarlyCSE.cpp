@@ -582,6 +582,61 @@ public:
       ScopedHashTable<CallValue, std::pair<Instruction *, unsigned>>;
   CallHTType AvailableCalls;
 
+  /// Scoped tables for opt-in optimization of explicit `@llvm.trapping.*`
+  /// intrinsics: dominated load CSE / store-to-load forwarding (respecting
+  /// alignment and memory generation) and dominated trapping div/rem CSE.
+  struct TrappingMemKey {
+    Value *Ptr;
+    Type *Ty;
+  };
+  struct TrappingMemKeyInfo {
+    static inline TrappingMemKey getEmptyKey() {
+      return {reinterpret_cast<Value *>(-1), nullptr};
+    }
+    static inline TrappingMemKey getTombstoneKey() {
+      return {reinterpret_cast<Value *>(-2), nullptr};
+    }
+    static unsigned getHashValue(const TrappingMemKey &K) {
+      return hash_combine(K.Ptr, K.Ty);
+    }
+    static bool isEqual(const TrappingMemKey &LHS, const TrappingMemKey &RHS) {
+      return LHS.Ptr == RHS.Ptr && LHS.Ty == RHS.Ty;
+    }
+  };
+  struct TrappingMemValue {
+    Value *Val = nullptr;
+    Instruction *DefInst = nullptr;
+    const BasicBlock *EHPad = nullptr;
+    Align Alignment = Align(1);
+    unsigned Generation = 0;
+  };
+  using TrappingMemHTType =
+      ScopedHashTable<TrappingMemKey, TrappingMemValue, TrappingMemKeyInfo>;
+  TrappingMemHTType AvailableTrappingMem;
+
+  struct TrappingDivKey {
+    unsigned IID;
+    Value *LHS;
+    Value *RHS;
+  };
+  struct TrappingDivKeyInfo {
+    static inline TrappingDivKey getEmptyKey() {
+      return {~0U, reinterpret_cast<Value *>(-1), nullptr};
+    }
+    static inline TrappingDivKey getTombstoneKey() {
+      return {~0U - 1, reinterpret_cast<Value *>(-2), nullptr};
+    }
+    static unsigned getHashValue(const TrappingDivKey &K) {
+      return hash_combine(K.IID, K.LHS, K.RHS);
+    }
+    static bool isEqual(const TrappingDivKey &LHS, const TrappingDivKey &RHS) {
+      return LHS.IID == RHS.IID && LHS.LHS == RHS.LHS && LHS.RHS == RHS.RHS;
+    }
+  };
+  using TrappingDivHTType =
+      ScopedHashTable<TrappingDivKey, Value *, TrappingDivKeyInfo>;
+  TrappingDivHTType AvailableTrappingDivs;
+
   using GEPMapAllocatorTy =
       RecyclingAllocator<BumpPtrAllocator,
                          ScopedHashTableVal<GEPValue, Value *>>;
@@ -591,6 +646,14 @@ public:
 
   /// This is the current generation of the memory value.
   unsigned CurrentGeneration = 0;
+
+  /// Enclosing EHPad block in the current domtree path (used to avoid CSEing
+  /// `@llvm.trapping.load` across an unwind edge into a handler).
+  const BasicBlock *CurrentEHPad = nullptr;
+
+  /// True when the function contains an EHPad whose instruction is not modeled
+  /// as a MemoryDef in MemorySSA (`landingpad` or `cleanuppad`).
+  bool HasUnmodeledEHPad = false;
 
   /// Set up the EarlyCSE runner for a particular function.
   EarlyCSE(const ScalarOptions &Opts, const DataLayout &DL,
@@ -610,10 +673,13 @@ private:
   public:
     NodeScope(ScopedHTType &AvailableValues, LoadHTType &AvailableLoads,
               InvariantHTType &AvailableInvariants, CallHTType &AvailableCalls,
-              GEPHTType &AvailableGEPs)
+              GEPHTType &AvailableGEPs,
+              TrappingMemHTType &AvailableTrappingMem,
+              TrappingDivHTType &AvailableTrappingDivs)
         : Scope(AvailableValues), LoadScope(AvailableLoads),
           InvariantScope(AvailableInvariants), CallScope(AvailableCalls),
-          GEPScope(AvailableGEPs) {}
+          GEPScope(AvailableGEPs), TrappingMemScope(AvailableTrappingMem),
+          TrappingDivScope(AvailableTrappingDivs) {}
     NodeScope(const NodeScope &) = delete;
     NodeScope &operator=(const NodeScope &) = delete;
 
@@ -623,6 +689,8 @@ private:
     InvariantHTType::ScopeTy InvariantScope;
     CallHTType::ScopeTy CallScope;
     GEPHTType::ScopeTy GEPScope;
+    TrappingMemHTType::ScopeTy TrappingMemScope;
+    TrappingDivHTType::ScopeTy TrappingDivScope;
   };
 
   // Contains all the needed information to create a stack for doing a depth
@@ -633,13 +701,17 @@ private:
   public:
     StackNode(ScopedHTType &AvailableValues, LoadHTType &AvailableLoads,
               InvariantHTType &AvailableInvariants, CallHTType &AvailableCalls,
-              GEPHTType &AvailableGEPs, unsigned cg, DomTreeNode *n,
+              GEPHTType &AvailableGEPs,
+              TrappingMemHTType &AvailableTrappingMem,
+              TrappingDivHTType &AvailableTrappingDivs, unsigned cg,
+              const BasicBlock *ehpad, DomTreeNode *n,
               DomTreeNode::const_iterator child,
               DomTreeNode::const_iterator end)
-        : CurrentGeneration(cg), ChildGeneration(cg), Node(n), ChildIter(child),
-          EndIter(end),
+        : CurrentGeneration(cg), ChildGeneration(cg), CurrentEHPad(ehpad),
+          Node(n), ChildIter(child), EndIter(end),
           Scopes(AvailableValues, AvailableLoads, AvailableInvariants,
-                 AvailableCalls, AvailableGEPs) {}
+                 AvailableCalls, AvailableGEPs, AvailableTrappingMem,
+                 AvailableTrappingDivs) {}
     StackNode(const StackNode &) = delete;
     StackNode &operator=(const StackNode &) = delete;
 
@@ -647,6 +719,7 @@ private:
     unsigned currentGeneration() const { return CurrentGeneration; }
     unsigned childGeneration() const { return ChildGeneration; }
     void childGeneration(unsigned generation) { ChildGeneration = generation; }
+    const BasicBlock *currentEHPad() const { return CurrentEHPad; }
     DomTreeNode *node() { return Node; }
     DomTreeNode::const_iterator childIter() const { return ChildIter; }
 
@@ -663,6 +736,7 @@ private:
   private:
     unsigned CurrentGeneration;
     unsigned ChildGeneration;
+    const BasicBlock *CurrentEHPad;
     DomTreeNode *Node;
     DomTreeNode::const_iterator ChildIter;
     DomTreeNode::const_iterator EndIter;
@@ -1259,7 +1333,7 @@ bool EarlyCSE::processNode(DomTreeNode *Node) {
   // have invalidated the live-out memory values of our parent value.  For now,
   // just be conservative and invalidate memory if this block has multiple
   // predecessors.
-  if (!BB->getSinglePredecessor())
+  if (!BB->getSinglePredecessor() || BB->isEHPad())
     ++CurrentGeneration;
 
   // If this node has a single predecessor which ends in a conditional branch,
@@ -1527,6 +1601,76 @@ bool EarlyCSE::processNode(DomTreeNode *Node) {
         !(MemInst.isValid() && !MemInst.mayReadFromMemory()))
       LastStore = nullptr;
 
+    // Opt-in optimizations for explicit `@llvm.trapping.*` intrinsics.
+    if (auto *II = dyn_cast<IntrinsicInst>(&Inst)) {
+      Intrinsic::ID IID = II->getIntrinsicID();
+      if (IID == Intrinsic::trapping_load) {
+        LastStore = nullptr;
+        if (!II->hasOperandBundles()) {
+          Value *Ptr = II->getArgOperand(0);
+          Align LoadAlign = II->getParamAlign(0).valueOrOne();
+          TrappingMemKey Key{Ptr, II->getType()};
+          TrappingMemValue Entry = AvailableTrappingMem.lookup(Key);
+          bool SameMemState =
+              Entry.DefInst && Entry.EHPad == CurrentEHPad &&
+              Entry.Alignment >= LoadAlign &&
+              ((HasUnmodeledEHPad &&
+                Entry.DefInst->getParent() != II->getParent())
+                   ? Entry.Generation == CurrentGeneration
+                   : isSameMemGeneration(Entry.Generation, CurrentGeneration,
+                                         Entry.DefInst, II));
+          if (SameMemState) {
+            if (!II->use_empty())
+              II->replaceAllUsesWith(Entry.Val);
+            salvageKnowledge(II, &AC);
+            removeMSSA(*II);
+            II->eraseFromParent();
+            Changed = true;
+            ++NumCSELoad;
+            continue;
+          }
+          AvailableTrappingMem.insert(
+              Key, TrappingMemValue{II, II, CurrentEHPad, LoadAlign,
+                                    CurrentGeneration});
+        }
+        continue;
+      }
+      if (IID == Intrinsic::trapping_store) {
+        LastStore = nullptr;
+        ++CurrentGeneration;
+        if (!II->hasOperandBundles()) {
+          Value *Val = II->getArgOperand(0);
+          Value *Ptr = II->getArgOperand(1);
+          Align StoreAlign = II->getParamAlign(1).valueOrOne();
+          TrappingMemKey Key{Ptr, Val->getType()};
+          AvailableTrappingMem.insert(
+              Key, TrappingMemValue{Val, II, CurrentEHPad, StoreAlign,
+                                    CurrentGeneration});
+        }
+        continue;
+      }
+      if (IID == Intrinsic::trapping_sdiv || IID == Intrinsic::trapping_udiv ||
+          IID == Intrinsic::trapping_srem || IID == Intrinsic::trapping_urem) {
+        LastStore = nullptr;
+        if (!II->hasOperandBundles()) {
+          TrappingDivKey Key{static_cast<unsigned>(IID), II->getArgOperand(0),
+                             II->getArgOperand(1)};
+          if (Value *V = AvailableTrappingDivs.lookup(Key)) {
+            if (!II->use_empty())
+              II->replaceAllUsesWith(V);
+            salvageKnowledge(II, &AC);
+            removeMSSA(*II);
+            II->eraseFromParent();
+            Changed = true;
+            ++NumCSECall;
+            continue;
+          }
+          AvailableTrappingDivs.insert(Key, II);
+        }
+        continue;
+      }
+    }
+
     // If this is a read-only or write-only call, process it. Skip store
     // MemInsts, as they will be more precisely handled later on. Also skip
     // memsets, as DSE may be able to optimize them better by removing the
@@ -1695,11 +1839,24 @@ bool EarlyCSE::run() {
 
   bool Changed = false;
 
+  HasUnmodeledEHPad = false;
+  if (Function *F = DT.getRootNode()->getBlock()->getParent()) {
+    for (const BasicBlock &BB : *F) {
+      if (BB.isEHPad() && !isa<CatchPadInst>(BB.getFirstNonPHIIt()) &&
+          !isa<CatchSwitchInst>(BB.getFirstNonPHIIt())) {
+        HasUnmodeledEHPad = true;
+        break;
+      }
+    }
+  }
+
   // Process the root node.
+  const BasicBlock *RootBB = DT.getRootNode()->getBlock();
   nodesToProcess.push_back(new StackNode(
       AvailableValues, AvailableLoads, AvailableInvariants, AvailableCalls,
-      AvailableGEPs, CurrentGeneration, DT.getRootNode(),
-      DT.getRootNode()->begin(), DT.getRootNode()->end()));
+      AvailableGEPs, AvailableTrappingMem, AvailableTrappingDivs,
+      CurrentGeneration, RootBB->isEHPad() ? RootBB : nullptr,
+      DT.getRootNode(), DT.getRootNode()->begin(), DT.getRootNode()->end()));
 
   assert(!CurrentGeneration && "Create a new EarlyCSE instance to rerun it.");
 
@@ -1711,6 +1868,7 @@ bool EarlyCSE::run() {
 
     // Initialize class members.
     CurrentGeneration = NodeToProcess->currentGeneration();
+    CurrentEHPad = NodeToProcess->currentEHPad();
 
     // Check if the node needs to be processed.
     if (!NodeToProcess->isProcessed()) {
@@ -1721,10 +1879,14 @@ bool EarlyCSE::run() {
     } else if (NodeToProcess->childIter() != NodeToProcess->end()) {
       // Push the next child onto the stack.
       DomTreeNode *child = NodeToProcess->nextChild();
+      const BasicBlock *ChildEHPad = child->getBlock()->isEHPad()
+                                         ? child->getBlock()
+                                         : NodeToProcess->currentEHPad();
       nodesToProcess.push_back(new StackNode(
           AvailableValues, AvailableLoads, AvailableInvariants, AvailableCalls,
-          AvailableGEPs, NodeToProcess->childGeneration(), child,
-          child->begin(), child->end()));
+          AvailableGEPs, AvailableTrappingMem, AvailableTrappingDivs,
+          NodeToProcess->childGeneration(), ChildEHPad, child, child->begin(),
+          child->end()));
     } else {
       // It has been processed, and there are no more children to process,
       // so delete it and pop it off the stack.

@@ -390,6 +390,7 @@ private:
   // Helper functions of redundant load elimination.
   bool processLoad(LoadInst *L);
   bool processMaskedLoad(IntrinsicInst *I);
+  bool processTrappingLoad(IntrinsicInst *I);
   bool processNonLocalLoad(LoadInst *L);
   bool processNonLocalLoad(LoadInst *L, SmallVectorImpl<ReachingMemVal> &Deps);
   bool processAssumeIntrinsic(AssumeInst *II);
@@ -777,6 +778,29 @@ uint32_t GVNValueTable::lookupOrAddCall(CallInst *C) {
   if (C->hasOperandBundles()) {
     ValueNumbering[C] = NextValueNumber;
     return NextValueNumber++;
+  }
+
+  if (auto *II = dyn_cast<IntrinsicInst>(C)) {
+    switch (II->getIntrinsicID()) {
+    case Intrinsic::trapping_sdiv:
+    case Intrinsic::trapping_udiv:
+    case Intrinsic::trapping_srem:
+    case Intrinsic::trapping_urem: {
+      // Integer trapping div/rem depends only on its SSA operands; assign an
+      // expression VN so GVN eliminates strictly dominated duplicates while
+      // never hoisting via PRE.
+      Expression Exp = createExpr(C);
+      uint32_t E = assignExpNewValueNum(Exp).first;
+      ValueNumbering[C] = E;
+      return E;
+    }
+    case Intrinsic::trapping_load:
+      // Handled explicitly in processTrappingLoad with alignment checks.
+      ValueNumbering[C] = NextValueNumber;
+      return NextValueNumber++;
+    default:
+      break;
+    }
   }
 
   if (AA->doesNotAccessMemory(C)) {
@@ -3271,6 +3295,76 @@ bool GVNPassImpl::processMaskedLoad(IntrinsicInst *I) {
   return true;
 }
 
+// Opt-in value-numbered CSE and store-to-load forwarding for
+// `@llvm.trapping.load` across local instructions and single-predecessor
+// dominator chains without intervening memory writes.
+bool GVNPassImpl::processTrappingLoad(IntrinsicInst *I) {
+  if (I->hasOperandBundles())
+    return false;
+
+  Value *Ptr = I->getArgOperand(0);
+  uint32_t PtrVN = VN.lookupOrAdd(Ptr);
+  Align LoadAlign = I->getParamAlign(0).valueOrOne();
+  Type *LoadTy = I->getType();
+
+  BasicBlock *CurBB = I->getParent();
+  auto It = I->getIterator();
+  unsigned BlocksVisited = 0;
+  unsigned InstsScanned = 0;
+  constexpr unsigned MaxBlocks = 16;
+  constexpr unsigned MaxInsts = 64;
+
+  while (true) {
+    while (It != CurBB->begin()) {
+      --It;
+      if (++InstsScanned > MaxInsts)
+        return false;
+      Instruction &Cand = *It;
+      if (auto *CandII = dyn_cast<IntrinsicInst>(&Cand)) {
+        Intrinsic::ID CID = CandII->getIntrinsicID();
+        if (!CandII->hasOperandBundles()) {
+          if (CID == Intrinsic::trapping_load) {
+            if (CandII->getType() == LoadTy &&
+                CandII->getParamAlign(0).valueOrOne() >= LoadAlign &&
+                VN.lookupOrAdd(CandII->getArgOperand(0)) == PtrVN) {
+              ICF->removeUsersOf(I);
+              I->replaceAllUsesWith(CandII);
+              salvageAndRemoveInstruction(I);
+              ++NumGVNLoad;
+              return true;
+            }
+            continue;
+          }
+          if (CID == Intrinsic::trapping_store) {
+            Value *StoreVal = CandII->getArgOperand(0);
+            if (StoreVal->getType() == LoadTy &&
+                CandII->getParamAlign(1).valueOrOne() >= LoadAlign &&
+                VN.lookupOrAdd(CandII->getArgOperand(1)) == PtrVN) {
+              ICF->removeUsersOf(I);
+              I->replaceAllUsesWith(StoreVal);
+              salvageAndRemoveInstruction(I);
+              ++NumGVNLoad;
+              return true;
+            }
+            return false;
+          }
+        }
+      }
+      if (Cand.mayWriteToMemory())
+        return false;
+    }
+
+    if (CurBB->isEHPad())
+      return false;
+
+    BasicBlock *Pred = CurBB->getSinglePredecessor();
+    if (!Pred || Pred == CurBB || ++BlocksVisited >= MaxBlocks)
+      return false;
+    CurBB = Pred;
+    It = CurBB->end();
+  }
+}
+
 /// Return a pair the first field showing the value number of \p Exp and the
 /// second field showing whether it is a value number newly created.
 std::pair<uint32_t, bool> GVNValueTable::assignExpNewValueNum(Expression &Exp) {
@@ -3784,6 +3878,10 @@ bool GVNPassImpl::processInstruction(Instruction *I) {
 
   if (match(I, m_Intrinsic<Intrinsic::masked_load>()) &&
       processMaskedLoad(cast<IntrinsicInst>(I)))
+    return true;
+
+  if (match(I, m_Intrinsic<Intrinsic::trapping_load>()) &&
+      processTrappingLoad(cast<IntrinsicInst>(I)))
     return true;
 
   // For conditional branches, we can perform simple conditional propagation on

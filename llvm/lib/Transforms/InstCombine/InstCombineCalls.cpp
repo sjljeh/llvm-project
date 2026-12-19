@@ -2216,6 +2216,175 @@ Instruction *InstCombinerImpl::visitCallInst(CallInst &CI) {
 
   Intrinsic::ID IID = II->getIntrinsicID();
   switch (IID) {
+  case Intrinsic::trapping_sdiv:
+  case Intrinsic::trapping_udiv:
+  case Intrinsic::trapping_srem:
+  case Intrinsic::trapping_urem: {
+    // Opt-in simplification: if the divisor is a provably non-trapping
+    // constant (non-zero, and for signed division/remainder also not -1),
+    // lower to the standard IR operator so strength reduction / folding runs.
+    bool IsSigned =
+        IID == Intrinsic::trapping_sdiv || IID == Intrinsic::trapping_srem;
+    auto IsSafeDivisorConst = [IsSigned](Value *V) -> bool {
+      auto IsSafeElt = [IsSigned](const ConstantInt *CI) {
+        return !CI->isZero() && (!IsSigned || !CI->isMinusOne());
+      };
+      if (auto *CInt = dyn_cast<ConstantInt>(V))
+        return IsSafeElt(CInt);
+      if (auto *CDV = dyn_cast<ConstantDataVector>(V)) {
+        for (unsigned I = 0, E = CDV->getNumElements(); I != E; ++I) {
+          auto *Elt = dyn_cast<ConstantInt>(CDV->getElementAsConstant(I));
+          if (!Elt || !IsSafeElt(Elt))
+            return false;
+        }
+        return true;
+      }
+      if (auto *CV = dyn_cast<ConstantVector>(V)) {
+        for (unsigned I = 0, E = CV->getNumOperands(); I != E; ++I) {
+          auto *Elt = dyn_cast<ConstantInt>(CV->getOperand(I));
+          if (!Elt || !IsSafeElt(Elt))
+            return false;
+        }
+        return true;
+      }
+      return false;
+    };
+    if (IsSafeDivisorConst(II->getArgOperand(1))) {
+      Value *LHS = II->getArgOperand(0);
+      Value *RHS = II->getArgOperand(1);
+      Value *Repl = IID == Intrinsic::trapping_sdiv   ? Builder.CreateSDiv(LHS, RHS)
+                    : IID == Intrinsic::trapping_udiv ? Builder.CreateUDiv(LHS, RHS)
+                    : IID == Intrinsic::trapping_srem ? Builder.CreateSRem(LHS, RHS)
+                                                      : Builder.CreateURem(LHS, RHS);
+      replaceInstUsesWith(CI, Repl);
+      return eraseInstFromFunction(CI);
+    }
+    return nullptr;
+  }
+  case Intrinsic::trapping_memcpy:
+  case Intrinsic::trapping_memmove:
+  case Intrinsic::trapping_memset: {
+    // Zero-length transfer/set touches no memory and cannot trap.
+    if (auto *Len = dyn_cast<ConstantInt>(II->getArgOperand(2)))
+      if (Len->isZero())
+        return eraseInstFromFunction(CI);
+    return nullptr;
+  }
+  case Intrinsic::trapping_load:
+  case Intrinsic::trapping_store: {
+    // In a function without EH pads, a trapping load/store to a provably
+    // in-bounds, aligned, non-escaping static alloca (commonly exposed after
+    // inlining) cannot trap or be observed by a Phase-1 SEH filter, so
+    // downgrade it to a normal load/store to unlock SROA/Mem2Reg.
+    Function *F = CI.getFunction();
+    if (!CI.hasOperandBundles() &&
+        none_of(*F, [](const BasicBlock &BB) { return BB.isEHPad(); })) {
+      bool IsLoad = IID == Intrinsic::trapping_load;
+      Value *Ptr = II->getArgOperand(IsLoad ? 0 : 1);
+      Type *AccessTy =
+          IsLoad ? II->getType() : II->getArgOperand(0)->getType();
+      Align AccessAlign = II->getParamAlign(IsLoad ? 0 : 1).valueOrOne();
+
+      int64_t Offset = 0;
+      const Value *Cur = Ptr;
+      bool ValidOffset = true;
+      for (unsigned Depth = 0; Depth < 16; ++Depth) {
+        if (const auto *GEP = dyn_cast<GEPOperator>(Cur)) {
+          APInt GEPOff(DL.getIndexTypeSizeInBits(GEP->getType()), 0);
+          if (!GEP->accumulateConstantOffset(DL, GEPOff) ||
+              !GEPOff.isSignedIntN(64)) {
+            ValidOffset = false;
+            break;
+          }
+          int64_t Delta = GEPOff.getSExtValue();
+          if ((Delta > 0 && Offset > INT64_MAX - Delta) ||
+              (Delta < 0 && Offset < INT64_MIN - Delta)) {
+            ValidOffset = false;
+            break;
+          }
+          Offset += Delta;
+          Cur = GEP->getPointerOperand();
+          continue;
+        }
+        if (const auto *BC = dyn_cast<BitCastOperator>(Cur)) {
+          Cur = BC->getOperand(0);
+          continue;
+        }
+        break;
+      }
+
+      if (ValidOffset) {
+        if (const auto *AI = dyn_cast<AllocaInst>(Cur)) {
+          std::optional<TypeSize> AllocSize = AI->getAllocationSize(DL);
+          TypeSize AccessSize = DL.getTypeStoreSize(AccessTy);
+          if (AI->isStaticAlloca() && AI->getAddressSpace() == 0 &&
+              Offset >= 0 && AllocSize && !AllocSize->isScalable() &&
+              !AccessSize.isScalable()) {
+            uint64_t UOff = static_cast<uint64_t>(Offset);
+            uint64_t AccessBytes = AccessSize.getFixedValue();
+            uint64_t AllocBytes = AllocSize->getFixedValue();
+            if (UOff <= AllocBytes && AccessBytes <= AllocBytes - UOff &&
+                commonAlignment(AI->getAlign(), UOff) >= AccessAlign) {
+              // Ensure the alloca has not escaped (for Phase-1 SEH filter
+              // safety on stores).
+              bool Escaped = false;
+              if (!IsLoad) {
+                SmallVector<const Value *, 8> WL = {AI};
+                SmallPtrSet<const Value *, 16> Visited = {AI};
+                while (!WL.empty() && !Escaped) {
+                  const Value *V = WL.pop_back_val();
+                  for (const Use &U : V->uses()) {
+                    const auto *UI = dyn_cast<Instruction>(U.getUser());
+                    if (!UI) {
+                      Escaped = true;
+                      break;
+                    }
+                    if (isa<LoadInst>(UI))
+                      continue;
+                    if (const auto *SI = dyn_cast<StoreInst>(UI)) {
+                      if (SI->getValueOperand() == V)
+                        Escaped = true;
+                      continue;
+                    }
+                    if (const auto *UII = dyn_cast<IntrinsicInst>(UI)) {
+                      if (UII->isLifetimeStartOrEnd() ||
+                          UII->isAssumeLikeIntrinsic() ||
+                          UII->getIntrinsicID() == Intrinsic::trapping_load)
+                        continue;
+                      if (UII->getIntrinsicID() == Intrinsic::trapping_store &&
+                          UII->getArgOperand(0) != V)
+                        continue;
+                    }
+                    if (isa<GetElementPtrInst>(UI) || isa<BitCastInst>(UI)) {
+                      if (Visited.insert(UI).second)
+                        WL.push_back(UI);
+                      continue;
+                    }
+                    Escaped = true;
+                    break;
+                  }
+                }
+              }
+              if (!Escaped) {
+                if (IsLoad) {
+                  LoadInst *NewL =
+                      Builder.CreateAlignedLoad(AccessTy, Ptr, AccessAlign);
+                  NewL->setAAMetadata(CI.getAAMetadata());
+                  replaceInstUsesWith(CI, NewL);
+                } else {
+                  StoreInst *NewS = Builder.CreateAlignedStore(
+                      II->getArgOperand(0), Ptr, AccessAlign);
+                  NewS->setAAMetadata(CI.getAAMetadata());
+                }
+                return eraseInstFromFunction(CI);
+              }
+            }
+          }
+        }
+      }
+    }
+    return nullptr;
+  }
   case Intrinsic::objectsize: {
     SmallVector<Instruction *> InsertedInstructions;
     if (Value *V = lowerObjectSizeCall(II, DL, &TLI, AA, /*MustSucceed=*/false,

@@ -1086,6 +1086,11 @@ struct DSEState {
   // Try to eliminate dead defs killed by `KillingDefWrapper` and return the
   // change state: whether make any change.
   bool eliminateDeadDefs(const MemoryDefWrapper &KillingDefWrapper);
+
+  // Opt-in DSE for back-to-back `@llvm.trapping.store` to the same pointer and
+  // byte size (with non-decreasing alignment) and no intervening memory access,
+  // side effect, or potentially throwing instruction.
+  bool eliminateDeadTrappingStores();
 };
 
 } // end anonymous namespace
@@ -2739,6 +2744,58 @@ bool DSEState::eliminateDeadDefs(const MemoryDefWrapper &KillingDefWrapper) {
   return MadeChange;
 }
 
+bool DSEState::eliminateDeadTrappingStores() {
+  // Only eliminate a back-to-back trapping.store when both stores write the
+  // exact same naturally-aligned non-padded single-word scalar type with the
+  // exact same alignment to the exact same pointer. Mismatched types (e.g.
+  // padded structs or x86_fp80) may leave bytes unwritten, multi-word or
+  // under-aligned stores may split and fault partway through writing, and
+  // mismatched alignments change STATUS_DATATYPE_MISALIGNMENT behavior.
+  auto IsSafeTrappingStoreScalar = [&](Type *Ty) {
+    bool IsScalar = Ty->isPointerTy() || Ty->isHalfTy() || Ty->isBFloatTy() ||
+                    Ty->isFloatTy() || Ty->isDoubleTy();
+    if (!IsScalar) {
+      auto *IT = dyn_cast<IntegerType>(Ty);
+      if (!IT)
+        return false;
+      unsigned BW = IT->getBitWidth();
+      if (BW < 8 || !isPowerOf2_32(BW))
+        return false;
+    }
+    return DL.getTypeStoreSize(Ty).getFixedValue() <= DL.getPointerSize(0);
+  };
+
+  bool MadeChange = false;
+  for (BasicBlock &BB : F) {
+    IntrinsicInst *LastStore = nullptr;
+    for (Instruction &I : BB) {
+      if (auto *II = dyn_cast<IntrinsicInst>(&I);
+          II && II->getIntrinsicID() == Intrinsic::trapping_store &&
+          !II->hasOperandBundles()) {
+        Type *ValTy = II->getArgOperand(0)->getType();
+        Align StoreAlign = II->getParamAlign(1).valueOrOne();
+        if (LastStore &&
+            LastStore->getArgOperand(1) == II->getArgOperand(1) &&
+            LastStore->getArgOperand(0)->getType() == ValTy &&
+            IsSafeTrappingStoreScalar(ValTy) &&
+            StoreAlign.value() >= DL.getTypeStoreSize(ValTy).getFixedValue() &&
+            StoreAlign == LastStore->getParamAlign(1).valueOrOne()) {
+          LLVM_DEBUG(dbgs() << "DSE: Remove dead trapping.store:\n  DEAD: "
+                            << *LastStore << "\n  KILL: " << *II << '\n');
+          deleteDeadInstruction(LastStore);
+          MadeChange = true;
+        }
+        LastStore = II;
+        continue;
+      }
+      if (I.mayReadOrWriteMemory() || I.mayThrow() || I.mayHaveSideEffects() ||
+          !I.willReturn())
+        LastStore = nullptr;
+    }
+  }
+  return MadeChange;
+}
+
 static bool eliminateDeadStores(Function &F, AliasAnalysis &AA, MemorySSA &MSSA,
                                 DominatorTree &DT, PostDominatorTree &PDT,
                                 const TargetLibraryInfo &TLI,
@@ -2766,6 +2823,7 @@ static bool eliminateDeadStores(Function &F, AliasAnalysis &AA, MemorySSA &MSSA,
   MadeChange |= State.eliminateRedundantStoresOfExistingValues();
   MadeChange |= State.eliminateDeadWritesAtEndOfFunction();
   MadeChange |= State.eliminateRedundantStoresViaDominatingConditions();
+  MadeChange |= State.eliminateDeadTrappingStores();
 
   while (!State.ToRemove.empty()) {
     Instruction *DeadInst = State.ToRemove.pop_back_val();
