@@ -104,7 +104,9 @@ void llvm::initializeCodeGen(PassRegistry &Registry) {
   initializeMachineSanitizerBinaryMetadataLegacyPass(Registry);
   initializeModuloScheduleTestPass(Registry);
   initializeMachinePostDominatorTreeWrapperPassPass(Registry);
+  initializeMachinePredicateRenamerLegacyPass(Registry);
   initializeMachineRegionInfoPassPass(Registry);
+  initializeMachineRegionSchedulerLegacyPass(Registry);
   initializeMachineSchedulerLegacyPass(Registry);
   initializeMachineSinkingLegacyPass(Registry);
   initializeMachineUniformityAnalysisPassPass(Registry);

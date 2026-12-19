@@ -42,6 +42,7 @@ class InstrItineraryData;
 class MachineFunction;
 class MachineInstr;
 class MachineLoopInfo;
+class MachinePredicateGraph;
 class MCInstrDesc;
 class SUnit;
 class TargetInstrInfo;
@@ -163,6 +164,15 @@ public:
 
   // Return the ResourceTracker.
   DFAPacketizer *getResourceTracker() {return ResourceTracker;}
+
+  // Return the Predicate Partition Graph built for the current block, or
+  // nullptr if the target does not enable MachinePredicateGraph analysis.
+  const MachinePredicateGraph *getPredicateGraph() const;
+
+  // Return true iff A and B execute under provably disjoint predicates and
+  // neither unconditionally writes destination predicates (e.g., cmp.unc).
+  bool arePredicatesDisjoint(const MachineInstr &A,
+                             const MachineInstr &B) const;
 
   // addToPacket - Add MI to the current packet.
   virtual MachineBasicBlock::iterator addToPacket(MachineInstr &MI) {

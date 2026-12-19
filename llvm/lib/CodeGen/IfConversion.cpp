@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/CodeGen/IfConversion.h"
+#include "IfConversionImpl.h"
 #include "BranchFolding.h"
 #include "CodeGenOptions.h"
 #include "llvm/ADT/STLExtras.h"
@@ -34,6 +35,7 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineOperand.h"
 #include "llvm/CodeGen/MachinePassManager.h"
+#include "llvm/CodeGen/MachinePredicateAnalysis.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/RegisterClassInfo.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
@@ -57,8 +59,7 @@
 #include <vector>
 
 using namespace llvm;
-
-#define DEBUG_TYPE "if-converter"
+using namespace llvm::ifcvt;
 
 STATISTIC(NumSimple,       "Number of simple if-conversions performed");
 STATISTIC(NumSimpleFalse,  "Number of simple (F) if-conversions performed");
@@ -67,342 +68,21 @@ STATISTIC(NumTriangleRev,  "Number of triangle (R) if-conversions performed");
 STATISTIC(NumTriangleFalse,"Number of triangle (F) if-conversions performed");
 STATISTIC(NumTriangleFRev, "Number of triangle (F/R) if-conversions performed");
 STATISTIC(NumDiamonds,     "Number of diamond if-conversions performed");
+STATISTIC(NumDiamondColdExits,
+          "Number of cold-exit diamond if-conversions performed");
 STATISTIC(NumForkedDiamonds, "Number of forked-diamond if-conversions performed");
 STATISTIC(NumIfConvBBs,    "Number of if-converted blocks");
 STATISTIC(NumDupBBs,       "Number of duplicated blocks");
+STATISTIC(NumDiamondTailDups,
+          "Number of selective diamond arm tail-duplications performed");
+STATISTIC(NumHyperblockPredCalls,
+          "Number of predicated call blocks if-converted");
+STATISTIC(NumHyperblockNested,
+          "Number of nested hyperblock if-conversions performed");
 STATISTIC(NumUnpred,       "Number of true blocks of diamonds unpredicated");
 
+
 namespace {
-
-class IfConverterImpl {
-  enum IfcvtKind {
-    ICNotClassfied,  // BB data valid, but not classified.
-    ICSimpleFalse,   // Same as ICSimple, but on the false path.
-    ICSimple,        // BB is entry of an one split, no rejoin sub-CFG.
-    ICTriangleFRev,  // Same as ICTriangleFalse, but false path rev condition.
-    ICTriangleRev,   // Same as ICTriangle, but true path rev condition.
-    ICTriangleFalse, // Same as ICTriangle, but on the false path.
-    ICTriangle,      // BB is entry of a triangle sub-CFG.
-    ICDiamond,       // BB is entry of a diamond sub-CFG.
-    ICForkedDiamond  // BB is entry of an almost diamond sub-CFG, with a
-                     // common tail that can be shared.
-  };
-
-  /// One per MachineBasicBlock, this is used to cache the result
-  /// if-conversion feasibility analysis. This includes results from
-  /// TargetInstrInfo::analyzeBranch() (i.e. TBB, FBB, and Cond), and its
-  /// classification, and common tail block of its successors (if it's a
-  /// diamond shape), its size, whether it's predicable, and whether any
-  /// instruction can clobber the 'would-be' predicate.
-  ///
-  /// IsDone          - True if BB is not to be considered for ifcvt.
-  /// IsBeingAnalyzed - True if BB is currently being analyzed.
-  /// IsAnalyzed      - True if BB has been analyzed (info is still valid).
-  /// IsEnqueued      - True if BB has been enqueued to be ifcvt'ed.
-  /// IsBrAnalyzable  - True if analyzeBranch() returns false.
-  /// HasFallThrough  - True if BB has fallthrough to the following BB.
-  ///                   Note that BB may have a fallthrough if both
-  ///                   !HasFallThrough and !IsBrAnalyzable is true. Also note
-  ///                   that blockNeverFallThrough() can be used to prove that
-  ///                   there is no fall through.
-  /// IsUnpredicable  - True if BB is known to be unpredicable.
-  /// ClobbersPred    - True if BB could modify predicates (e.g. has
-  ///                   cmp, call, etc.)
-  /// NonPredSize     - Number of non-predicated instructions.
-  /// ExtraCost       - Extra cost for multi-cycle instructions.
-  /// ExtraCost2      - Some instructions are slower when predicated
-  /// BB              - Corresponding MachineBasicBlock.
-  /// TrueBB / FalseBB- See analyzeBranch(), but note that FalseBB can be set
-  ///                   by AnalyzeBranches even if there is a fallthrough. So
-  ///                   it doesn't correspond exactly to the result from
-  ///                   TTI::analyzeBranch.
-  /// BrCond          - Conditions for end of block conditional branches.
-  /// Predicate       - Predicate used in the BB.
-  struct BBInfo {
-    bool IsDone : 1;
-    bool IsBeingAnalyzed : 1;
-    bool IsAnalyzed : 1;
-    bool IsEnqueued : 1;
-    bool IsBrAnalyzable : 1;
-    bool IsBrReversible : 1;
-    bool HasFallThrough : 1;
-    bool IsUnpredicable : 1;
-    bool CannotBeCopied : 1;
-    bool ClobbersPred : 1;
-    unsigned NonPredSize = 0;
-    unsigned ExtraCost = 0;
-    unsigned ExtraCost2 = 0;
-    MachineBasicBlock *BB = nullptr;
-    MachineBasicBlock *TrueBB = nullptr;
-    MachineBasicBlock *FalseBB = nullptr;
-    SmallVector<MachineOperand, 4> BrCond;
-    SmallVector<MachineOperand, 4> Predicate;
-
-    BBInfo()
-        : IsDone(false), IsBeingAnalyzed(false), IsAnalyzed(false),
-          IsEnqueued(false), IsBrAnalyzable(false), IsBrReversible(false),
-          HasFallThrough(false), IsUnpredicable(false), CannotBeCopied(false),
-          ClobbersPred(false) {}
-  };
-
-  /// Record information about pending if-conversions to attempt:
-  /// BBI             - Corresponding BBInfo.
-  /// Kind            - Type of block. See IfcvtKind.
-  /// NeedSubsumption - True if the to-be-predicated BB has already been
-  ///                   predicated.
-  /// NumDups      - Number of instructions that would be duplicated due
-  ///                   to this if-conversion. (For diamonds, the number of
-  ///                   identical instructions at the beginnings of both
-  ///                   paths).
-  /// NumDups2     - For diamonds, the number of identical instructions
-  ///                   at the ends of both paths.
-  struct IfcvtToken {
-    BBInfo &BBI;
-    IfcvtKind Kind;
-    unsigned NumDups;
-    unsigned NumDups2;
-    bool NeedSubsumption : 1;
-    bool TClobbersPred : 1;
-    bool FClobbersPred : 1;
-
-    IfcvtToken(BBInfo &b, IfcvtKind k, bool s, unsigned d, unsigned d2 = 0,
-               bool tc = false, bool fc = false)
-        : BBI(b), Kind(k), NumDups(d), NumDups2(d2), NeedSubsumption(s),
-          TClobbersPred(tc), FClobbersPred(fc) {}
-  };
-
-  /// Results of if-conversion feasibility analysis indexed by basic block
-  /// number.
-  std::vector<BBInfo> BBAnalysis;
-  TargetSchedModel SchedModel;
-
-  const TargetInstrInfo *TII = nullptr;
-  const TargetRegisterInfo *TRI = nullptr;
-  const MachineBranchProbabilityInfo *MBPI = nullptr;
-  MachineRegisterInfo *MRI = nullptr;
-
-  LivePhysRegs Redefs;
-
-  bool PreRegAlloc = true;
-  bool MadeChange = false;
-  int FnNum = -1;
-
-  bool reverseBranchCondition(BBInfo &BBI) const;
-  bool ValidSimple(BBInfo &TrueBBI, unsigned &Dups,
-                   BranchProbability Prediction) const;
-  bool ValidTriangle(BBInfo &TrueBBI, BBInfo &FalseBBI, bool FalseBranch,
-                     unsigned &Dups, BranchProbability Prediction) const;
-  bool CountDuplicatedInstructions(
-      MachineBasicBlock::iterator &TIB, MachineBasicBlock::iterator &FIB,
-      MachineBasicBlock::iterator &TIE, MachineBasicBlock::iterator &FIE,
-      unsigned &Dups1, unsigned &Dups2, MachineBasicBlock &TBB,
-      MachineBasicBlock &FBB, bool SkipUnconditionalBranches) const;
-  bool ValidDiamond(BBInfo &TrueBBI, BBInfo &FalseBBI, unsigned &Dups1,
-                    unsigned &Dups2, BBInfo &TrueBBICalc,
-                    BBInfo &FalseBBICalc) const;
-  bool ValidForkedDiamond(BBInfo &TrueBBI, BBInfo &FalseBBI, unsigned &Dups1,
-                          unsigned &Dups2, BBInfo &TrueBBICalc,
-                          BBInfo &FalseBBICalc) const;
-  void AnalyzeBranches(BBInfo &BBI);
-  void ScanInstructions(BBInfo &BBI, MachineBasicBlock::iterator &Begin,
-                        MachineBasicBlock::iterator &End,
-                        bool BranchUnpredicable = false) const;
-  bool RescanInstructions(MachineBasicBlock::iterator &TIB,
-                          MachineBasicBlock::iterator &FIB,
-                          MachineBasicBlock::iterator &TIE,
-                          MachineBasicBlock::iterator &FIE, BBInfo &TrueBBI,
-                          BBInfo &FalseBBI) const;
-  void AnalyzeBlock(MachineBasicBlock &MBB,
-                    std::vector<std::unique_ptr<IfcvtToken>> &Tokens);
-  bool FeasibilityAnalysis(BBInfo &BBI, SmallVectorImpl<MachineOperand> &Pred,
-                           bool isTriangle = false, bool RevBranch = false,
-                           bool hasCommonTail = false);
-  void AnalyzeBlocks(MachineFunction &MF,
-                     std::vector<std::unique_ptr<IfcvtToken>> &Tokens);
-  void InvalidatePreds(MachineBasicBlock &MBB);
-  bool IfConvertSimple(BBInfo &BBI, IfcvtKind Kind);
-  bool IfConvertTriangle(BBInfo &BBI, IfcvtKind Kind);
-  bool IfConvertDiamondCommon(BBInfo &BBI, BBInfo &TrueBBI, BBInfo &FalseBBI,
-                              unsigned NumDups1, unsigned NumDups2,
-                              bool TClobbersPred, bool FClobbersPred,
-                              bool RemoveBranch, bool MergeAddEdges);
-  bool IfConvertDiamond(BBInfo &BBI, IfcvtKind Kind, unsigned NumDups1,
-                        unsigned NumDups2, bool TClobbers, bool FClobbers);
-  bool IfConvertForkedDiamond(BBInfo &BBI, IfcvtKind Kind, unsigned NumDups1,
-                              unsigned NumDups2, bool TClobbers,
-                              bool FClobbers);
-  void PredicateBlock(BBInfo &BBI, MachineBasicBlock::iterator E,
-                      SmallVectorImpl<MachineOperand> &Cond,
-                      SmallSet<MCRegister, 4> *LaterRedefs = nullptr);
-  void CopyAndPredicateBlock(BBInfo &ToBBI, BBInfo &FromBBI,
-                             SmallVectorImpl<MachineOperand> &Cond,
-                             bool IgnoreBr = false);
-  void MergeBlocks(BBInfo &ToBBI, BBInfo &FromBBI, bool AddEdges = true);
-
-  bool MeetIfcvtSizeLimit(MachineBasicBlock &BB, unsigned Cycle, unsigned Extra,
-                          BranchProbability Prediction) const {
-    return Cycle > 0 && TII->isProfitableToIfCvt(BB, Cycle, Extra, Prediction);
-  }
-
-  bool MeetIfcvtSizeLimit(BBInfo &TBBInfo, BBInfo &FBBInfo,
-                          MachineBasicBlock &CommBB, unsigned Dups,
-                          BranchProbability Prediction, bool Forked) const {
-    const MachineFunction &MF = *TBBInfo.BB->getParent();
-    if (MF.getFunction().hasMinSize()) {
-      MachineBasicBlock::iterator TIB = TBBInfo.BB->begin();
-      MachineBasicBlock::iterator FIB = FBBInfo.BB->begin();
-      MachineBasicBlock::iterator TIE = TBBInfo.BB->end();
-      MachineBasicBlock::iterator FIE = FBBInfo.BB->end();
-
-      unsigned Dups1 = 0, Dups2 = 0;
-      if (!CountDuplicatedInstructions(TIB, FIB, TIE, FIE, Dups1, Dups2,
-                                       *TBBInfo.BB, *FBBInfo.BB,
-                                       /*SkipUnconditionalBranches*/ true))
-        llvm_unreachable("should already have been checked by ValidDiamond");
-
-      unsigned BranchBytes = 0;
-      unsigned CommonBytes = 0;
-
-      // Count common instructions at the start of the true and false blocks.
-      for (auto &I : make_range(TBBInfo.BB->begin(), TIB)) {
-        LLVM_DEBUG(dbgs() << "Common inst: " << I);
-        CommonBytes += TII->getInstSizeInBytes(I);
-      }
-      for (auto &I : make_range(FBBInfo.BB->begin(), FIB)) {
-        LLVM_DEBUG(dbgs() << "Common inst: " << I);
-        CommonBytes += TII->getInstSizeInBytes(I);
-      }
-
-      // Count instructions at the end of the true and false blocks, after
-      // the ones we plan to predicate. Analyzable branches will be removed
-      // (unless this is a forked diamond), and all other instructions are
-      // common between the two blocks.
-      for (auto &I : make_range(TIE, TBBInfo.BB->end())) {
-        if (I.isBranch() && TBBInfo.IsBrAnalyzable && !Forked) {
-          LLVM_DEBUG(dbgs() << "Saving branch: " << I);
-          BranchBytes += TII->predictBranchSizeForIfCvt(I);
-        } else {
-          LLVM_DEBUG(dbgs() << "Common inst: " << I);
-          CommonBytes += TII->getInstSizeInBytes(I);
-        }
-      }
-      for (auto &I : make_range(FIE, FBBInfo.BB->end())) {
-        if (I.isBranch() && FBBInfo.IsBrAnalyzable && !Forked) {
-          LLVM_DEBUG(dbgs() << "Saving branch: " << I);
-          BranchBytes += TII->predictBranchSizeForIfCvt(I);
-        } else {
-          LLVM_DEBUG(dbgs() << "Common inst: " << I);
-          CommonBytes += TII->getInstSizeInBytes(I);
-        }
-      }
-      for (auto &I : CommBB.terminators()) {
-        if (I.isBranch()) {
-          LLVM_DEBUG(dbgs() << "Saving branch: " << I);
-          BranchBytes += TII->predictBranchSizeForIfCvt(I);
-        }
-      }
-
-      // The common instructions in one branch will be eliminated, halving
-      // their code size.
-      CommonBytes /= 2;
-
-      // Count the instructions which we need to predicate.
-      unsigned NumPredicatedInstructions = 0;
-      for (auto &I : make_range(TIB, TIE)) {
-        if (!I.isDebugInstr()) {
-          LLVM_DEBUG(dbgs() << "Predicating: " << I);
-          NumPredicatedInstructions++;
-        }
-      }
-      for (auto &I : make_range(FIB, FIE)) {
-        if (!I.isDebugInstr()) {
-          LLVM_DEBUG(dbgs() << "Predicating: " << I);
-          NumPredicatedInstructions++;
-        }
-      }
-
-      // Even though we're optimising for size at the expense of performance,
-      // avoid creating really long predicated blocks.
-      if (NumPredicatedInstructions > 15)
-        return false;
-
-      // Some targets (e.g. Thumb2) need to insert extra instructions to
-      // start predicated blocks.
-      unsigned ExtraPredicateBytes =
-          TII->extraSizeToPredicateInstructions(MF, NumPredicatedInstructions);
-
-      LLVM_DEBUG(
-          dbgs() << "MeetIfcvtSizeLimit(BranchBytes=" << BranchBytes
-                 << ", CommonBytes=" << CommonBytes
-                 << ", NumPredicatedInstructions=" << NumPredicatedInstructions
-                 << ", ExtraPredicateBytes=" << ExtraPredicateBytes << ")\n");
-      return (BranchBytes + CommonBytes) > ExtraPredicateBytes;
-    } else {
-      unsigned TCycle = TBBInfo.NonPredSize + TBBInfo.ExtraCost - Dups;
-      unsigned FCycle = FBBInfo.NonPredSize + FBBInfo.ExtraCost - Dups;
-      bool Res = TCycle > 0 && FCycle > 0 &&
-                 TII->isProfitableToIfCvt(
-                     *TBBInfo.BB, TCycle, TBBInfo.ExtraCost2, *FBBInfo.BB,
-                     FCycle, FBBInfo.ExtraCost2, Prediction);
-      LLVM_DEBUG(dbgs() << "MeetIfcvtSizeLimit(TCycle=" << TCycle << ", FCycle="
-                        << FCycle << ", TExtra=" << TBBInfo.ExtraCost2
-                        << ", FExtra=" << FBBInfo.ExtraCost2 << ") = " << Res
-                        << "\n");
-      return Res;
-    }
-  }
-
-  /// Returns true if Block ends without a terminator.
-  bool blockAlwaysFallThrough(BBInfo &BBI) const {
-    return BBI.IsBrAnalyzable && BBI.TrueBB == nullptr;
-  }
-
-  /// Returns true if Block is known not to fallthrough to the following BB.
-  bool blockNeverFallThrough(BBInfo &BBI) const {
-    // Trust "HasFallThrough" if we could analyze branches.
-    if (BBI.IsBrAnalyzable)
-      return !BBI.HasFallThrough;
-    // If this is the last MBB in the function, or if the textual successor
-    // isn't in the successor list, then there is no fallthrough.
-    MachineFunction::iterator PI = BBI.BB->getIterator();
-    MachineFunction::iterator I = std::next(PI);
-    if (I == BBI.BB->getParent()->end() || !PI->isSuccessor(&*I))
-      return true;
-    // Could not prove that there is no fallthrough.
-    return false;
-  }
-
-  /// Used to sort if-conversion candidates.
-  static bool IfcvtTokenCmp(const std::unique_ptr<IfcvtToken> &C1,
-                            const std::unique_ptr<IfcvtToken> &C2) {
-    int Incr1 = (C1->Kind == ICDiamond) ? -(int)(C1->NumDups + C1->NumDups2)
-                                        : (int)C1->NumDups;
-    int Incr2 = (C2->Kind == ICDiamond) ? -(int)(C2->NumDups + C2->NumDups2)
-                                        : (int)C2->NumDups;
-    if (Incr1 > Incr2)
-      return true;
-    else if (Incr1 == Incr2) {
-      // Favors subsumption.
-      if (!C1->NeedSubsumption && C2->NeedSubsumption)
-        return true;
-      else if (C1->NeedSubsumption == C2->NeedSubsumption) {
-        // Favors diamond over triangle, etc.
-        if ((unsigned)C1->Kind < (unsigned)C2->Kind)
-          return true;
-        else if (C1->Kind == C2->Kind)
-          return C1->BBI.BB->getNumber() < C2->BBI.BB->getNumber();
-      }
-    }
-    return false;
-  }
-
-public:
-  bool runOnMachineFunction(
-      MachineFunction &MF, function_ref<MachineBlockFrequencyInfo &()> GetMBFI,
-      function_ref<MachineBranchProbabilityInfo *()> GetMBPI,
-      function_ref<ProfileSummaryInfo *()> GetPSI,
-      function_ref<bool(const MachineFunction &MF)> PredicateFtor);
-};
 
 class IfConverterLegacy : public MachineFunctionPass {
   std::function<bool(const MachineFunction &)> PredicateFtor;
@@ -452,7 +132,8 @@ bool IfConverterImpl::runOnMachineFunction(
   const TargetSubtargetInfo &ST = MF.getSubtarget();
   TII = ST.getInstrInfo();
   TRI = ST.getRegisterInfo();
-  MBFIWrapper MBFI(GetMBFI());
+  MBFIWrapper MBFIWrap(GetMBFI());
+  MBFI = &MBFIWrap;
   MBPI = GetMBPI();
   ProfileSummaryInfo *PSI = GetPSI();
   MRI = &MF.getRegInfo();
@@ -461,11 +142,12 @@ bool IfConverterImpl::runOnMachineFunction(
   if (!TII) return false;
 
   PreRegAlloc = MRI->isSSA();
+  EnableHyperblock = !PreRegAlloc && TII->enableHyperblockIfConversion();
 
   bool BFChange = false;
   if (!PreRegAlloc) {
     // Tail merge tend to expose more if-conversion opportunities.
-    BranchFolder BF(true, false, MBFI, *MBPI, PSI);
+    BranchFolder BF(true, false, MBFIWrap, *MBPI, PSI);
     BFChange = BF.OptimizeFunction(MF, TII, ST.getRegisterInfo());
   }
 
@@ -478,6 +160,12 @@ bool IfConverterImpl::runOnMachineFunction(
     return false;
   }
   LLVM_DEBUG(dbgs() << "\n");
+
+  // In hyperblock mode, fold consecutive same-target guard branches into
+  // parallel `.or.andcm` compares before if-conversion so compound `||`/`&&`
+  // conditions expose clean dual-complement diamonds and triangles.
+  if (EnableHyperblock)
+    BFChange |= foldParallelOrAndCmDiamonds(MF);
 
   MF.RenumberBlocks();
   BBAnalysis.resize(MF.getNumBlockIDs());
@@ -575,6 +263,18 @@ bool IfConverterImpl::runOnMachineFunction(
         LLVM_DEBUG(dbgs() << (RetVal ? "succeeded!" : "failed!") << "\n");
         if (RetVal) ++NumDiamonds;
         break;
+      case ICDiamondColdExit:
+        if (!Opts.ifcvt_diamond)
+          break;
+        LLVM_DEBUG(dbgs() << "Ifcvt (Diamond Cold Exit): "
+                          << printMBBReference(*BBI.BB)
+                          << " (T:" << BBI.TrueBB->getNumber()
+                          << ",F:" << BBI.FalseBB->getNumber() << ") ");
+        RetVal = IfConvertDiamondColdExit(BBI);
+        LLVM_DEBUG(dbgs() << (RetVal ? "succeeded!" : "failed!") << "\n");
+        if (RetVal)
+          ++NumDiamondColdExits;
+        break;
       case ICForkedDiamond:
         if (!Opts.ifcvt_forked_diamond)
           break;
@@ -610,10 +310,16 @@ bool IfConverterImpl::runOnMachineFunction(
   BBAnalysis.clear();
 
   if (MadeChange && Opts.ifcvt_branch_fold) {
-    BranchFolder BF(false, false, MBFI, *MBPI, PSI);
+    BranchFolder BF(false, false, MBFIWrap, *MBPI, PSI);
     BF.OptimizeFunction(MF, TII, MF.getSubtarget().getRegisterInfo());
   }
 
+  if (EnableHyperblock) {
+    MadeChange |= foldParallelOrAndCmDiamonds(MF);
+    MadeChange |= collapseMultiWayCascades(MF);
+  }
+
+  MBFI = nullptr;
   MadeChange |= BFChange;
   return MadeChange;
 }
@@ -643,14 +349,6 @@ bool IfConverterImpl::reverseBranchCondition(BBInfo &BBI) const {
 
 /// Returns the next block in the function blocks ordering. If it is the end,
 /// returns NULL.
-static inline MachineBasicBlock *getNextBlock(MachineBasicBlock &MBB) {
-  MachineFunction::iterator I = MBB.getIterator();
-  MachineFunction::iterator E = MBB.getParent()->end();
-  if (++I == E)
-    return nullptr;
-  return &*I;
-}
-
 /// Returns true if the 'true' block (along with its predecessor) forms a valid
 /// simple shape for ifcvt. It also returns the number of instructions that the
 /// ifcvt would need to duplicate if performed in Dups.
@@ -818,12 +516,11 @@ bool IfConverterImpl::CountDuplicatedInstructions(
 /// @param FalseBBI - BBInfo to update for the false block.
 /// @returns - false if either block cannot be predicated or if both blocks end
 ///   with a predicate-clobbering instruction.
-bool IfConverterImpl::RescanInstructions(MachineBasicBlock::iterator &TIB,
-                                         MachineBasicBlock::iterator &FIB,
-                                         MachineBasicBlock::iterator &TIE,
-                                         MachineBasicBlock::iterator &FIE,
-                                         BBInfo &TrueBBI,
-                                         BBInfo &FalseBBI) const {
+bool IfConverterImpl::RescanInstructions(
+    MachineBasicBlock::iterator &TIB, MachineBasicBlock::iterator &FIB,
+    MachineBasicBlock::iterator &TIE, MachineBasicBlock::iterator &FIE,
+    BBInfo &TrueBBI, BBInfo &FalseBBI, ArrayRef<MachineOperand> TrueCond,
+    ArrayRef<MachineOperand> FalseCond) const {
   bool BranchUnpredicable = true;
   TrueBBI.IsUnpredicable = FalseBBI.IsUnpredicable = false;
   ScanInstructions(TrueBBI, TIB, TIE, BranchUnpredicable);
@@ -832,8 +529,24 @@ bool IfConverterImpl::RescanInstructions(MachineBasicBlock::iterator &TIB,
   ScanInstructions(FalseBBI, FIB, FIE, BranchUnpredicable);
   if (FalseBBI.IsUnpredicable)
     return false;
-  if (TrueBBI.ClobbersPred && FalseBBI.ClobbersPred)
-    return false;
+  if (TrueBBI.ClobbersPred && FalseBBI.ClobbersPred) {
+    if (!EnableHyperblock || TrueCond.empty() || FalseCond.empty())
+      return false;
+    // Allow both arms to contain predicate-clobbering instructions (such as
+    // dual predicated calls or nested .unc compares) iff at least one
+    // sequential ordering preserves the second arm's qualifying predicate.
+    const MachineFunction &MF = *TrueBBI.BB->getParent();
+    MCRegister TPred = extractCondPredReg(TrueCond);
+    MCRegister FPred = extractCondPredReg(FalseCond);
+    if (!TPred || !FPred)
+      return false;
+    bool TrueFirstOK = !doesBlockClobberPredReg(TrueBBI, FPred, MF,
+                                                /*IgnoreInternalUnc=*/true);
+    bool FalseFirstOK = !doesBlockClobberPredReg(FalseBBI, TPred, MF,
+                                                 /*IgnoreInternalUnc=*/true);
+    if (!TrueFirstOK && !FalseFirstOK)
+      return false;
+  }
   return true;
 }
 
@@ -957,10 +670,18 @@ bool IfConverterImpl::ValidForkedDiamond(BBInfo &TrueBBI, BBInfo &FalseBBI,
     return false;
 
   // The size is used to decide whether to if-convert, and the shared portions
-  // are subtracted off. Because of the subtraction, we just use the size that
-  // was calculated by the original ScanInstructions, as it is correct.
-  TrueBBICalc.NonPredSize = TrueBBI.NonPredSize;
-  FalseBBICalc.NonPredSize = FalseBBI.NonPredSize;
+  // are subtracted off. When ScanInstructions bailed early on an unpredicable
+  // common tail (e.g., identical returns in both diamond arms),
+  // TrueBBI/FalseBBI.NonPredSize did not count the Dups2 tail instructions;
+  // restore the full count from the rescanned un-duplicated range so
+  // MeetIfcvtSizeLimit and hyperblock profitability do not underflow to 0.
+  if (EnableHyperblock) {
+    TrueBBICalc.NonPredSize += Dups1 + Dups2;
+    FalseBBICalc.NonPredSize += Dups1 + Dups2;
+  } else {
+    TrueBBICalc.NonPredSize = TrueBBI.NonPredSize;
+    FalseBBICalc.NonPredSize = FalseBBI.NonPredSize;
+  }
   return true;
 }
 
@@ -968,8 +689,10 @@ bool IfConverterImpl::ValidForkedDiamond(BBInfo &TrueBBI, BBInfo &FalseBBI,
 /// with their common predecessor) forms a valid diamond shape for ifcvt.
 bool IfConverterImpl::ValidDiamond(BBInfo &TrueBBI, BBInfo &FalseBBI,
                                    unsigned &Dups1, unsigned &Dups2,
-                                   BBInfo &TrueBBICalc,
-                                   BBInfo &FalseBBICalc) const {
+                                   BBInfo &TrueBBICalc, BBInfo &FalseBBICalc,
+                                   const BBInfo *HeaderBBI,
+                                   ArrayRef<MachineOperand> TrueCond,
+                                   ArrayRef<MachineOperand> FalseCond) const {
   Dups1 = Dups2 = 0;
   if (TrueBBI.IsBeingAnalyzed || TrueBBI.IsDone ||
       FalseBBI.IsBeingAnalyzed || FalseBBI.IsDone)
@@ -991,8 +714,22 @@ bool IfConverterImpl::ValidDiamond(BBInfo &TrueBBI, BBInfo &FalseBBI,
     return false;
   if (!TT && (TrueBBI.IsBrAnalyzable || FalseBBI.IsBrAnalyzable))
     return false;
-  if  (TrueBBI.BB->pred_size() > 1 || FalseBBI.BB->pred_size() > 1)
-    return false;
+
+  bool HasMultiPredArm =
+      TrueBBI.BB->pred_size() > 1 || FalseBBI.BB->pred_size() > 1;
+  if (HasMultiPredArm) {
+    if (!EnableHyperblock || !HeaderBBI || !TT)
+      return false;
+    BranchProbability TrueProb =
+        MBPI->getEdgeProbability(HeaderBBI->BB, TrueBBI.BB);
+    if (TrueBBI.BB->pred_size() > 1 &&
+        !isDiamondArmDupProfitable(*HeaderBBI->BB, TrueBBI, TrueProb))
+      return false;
+    if (FalseBBI.BB->pred_size() > 1 &&
+        !isDiamondArmDupProfitable(*HeaderBBI->BB, FalseBBI,
+                                   TrueProb.getCompl()))
+      return false;
+  }
 
   // FIXME: Allow true block to have an early exit?
   if (TrueBBI.FalseBB || FalseBBI.FalseBB)
@@ -1008,22 +745,62 @@ bool IfConverterImpl::ValidDiamond(BBInfo &TrueBBI, BBInfo &FalseBBI,
   MachineBasicBlock::iterator FIB = FalseBBI.BB->begin();
   MachineBasicBlock::iterator TIE = TrueBBI.BB->end();
   MachineBasicBlock::iterator FIE = FalseBBI.BB->end();
-  if(!CountDuplicatedInstructions(TIB, FIB, TIE, FIE, Dups1, Dups2,
-                                  *TrueBBI.BB, *FalseBBI.BB,
-                                  SkipUnconditionalBranches))
-    return false;
+  if (!HasMultiPredArm) {
+    if (!CountDuplicatedInstructions(TIB, FIB, TIE, FIE, Dups1, Dups2,
+                                     *TrueBBI.BB, *FalseBBI.BB,
+                                     SkipUnconditionalBranches))
+      return false;
+  } else {
+    // When tail-duplicating a shared arm, keep the full arm body intact and
+    // skip trailing unconditional branches only.
+    while (TIE != TIB && std::prev(TIE)->isUnconditionalBranch())
+      --TIE;
+    while (FIE != FIB && std::prev(FIE)->isUnconditionalBranch())
+      --FIE;
+  }
 
   TrueBBICalc.BB = TrueBBI.BB;
   FalseBBICalc.BB = FalseBBI.BB;
   TrueBBICalc.IsBrAnalyzable = TrueBBI.IsBrAnalyzable;
   FalseBBICalc.IsBrAnalyzable = FalseBBI.IsBrAnalyzable;
-  if (!RescanInstructions(TIB, FIB, TIE, FIE, TrueBBICalc, FalseBBICalc))
+  TrueBBICalc.HyperblockBBCount = TrueBBI.HyperblockBBCount;
+  FalseBBICalc.HyperblockBBCount = FalseBBI.HyperblockBBCount;
+  TrueBBICalc.HyperblockDepth = TrueBBI.HyperblockDepth;
+  FalseBBICalc.HyperblockDepth = FalseBBI.HyperblockDepth;
+  if (!RescanInstructions(TIB, FIB, TIE, FIE, TrueBBICalc, FalseBBICalc,
+                          TrueCond, FalseCond))
     return false;
+  if (EnableHyperblock && !TrueCond.empty() && !FalseCond.empty()) {
+    if ((Dups1 > 0 || Dups2 > 0) &&
+        (sharedRangeTouchesPreds(*TrueBBI.BB, TIB, TIE,
+                                 TrueBBICalc.InternalUncPreds) ||
+         sharedRangeTouchesPreds(*FalseBBI.BB, FIB, FIE,
+                                 FalseBBICalc.InternalUncPreds)))
+      return false;
+    SmallVector<std::pair<MCRegister, MCRegister>, 4> TrueMap;
+    if (!canPredicateArmWithCond(TrueBBICalc, TrueCond, FalseCond, FalseBBI.BB,
+                                 TT, /*ExtraAvoid=*/{}, &TrueMap))
+      return false;
+    SmallVector<MCRegister, 4> FalseExtraAvoid;
+    for (auto [OldP, NewP] : TrueMap)
+      FalseExtraAvoid.push_back(NewP);
+    if (!canPredicateArmWithCond(FalseBBICalc, FalseCond, TrueCond, TrueBBI.BB,
+                                 TT, FalseExtraAvoid))
+      return false;
+  }
   // The size is used to decide whether to if-convert, and the shared portions
-  // are subtracted off. Because of the subtraction, we just use the size that
-  // was calculated by the original ScanInstructions, as it is correct.
-  TrueBBICalc.NonPredSize = TrueBBI.NonPredSize;
-  FalseBBICalc.NonPredSize = FalseBBI.NonPredSize;
+  // are subtracted off. When ScanInstructions bailed early on an unpredicable
+  // common tail (e.g., identical returns in both diamond arms),
+  // TrueBBI/FalseBBI.NonPredSize did not count the Dups2 tail instructions;
+  // restore the full count from the rescanned un-duplicated range so
+  // MeetIfcvtSizeLimit and hyperblock profitability do not underflow to 0.
+  if (EnableHyperblock) {
+    TrueBBICalc.NonPredSize += Dups1 + Dups2;
+    FalseBBICalc.NonPredSize += Dups1 + Dups2;
+  } else {
+    TrueBBICalc.NonPredSize = TrueBBI.NonPredSize;
+    FalseBBICalc.NonPredSize = FalseBBI.NonPredSize;
+  }
   return true;
 }
 
@@ -1078,40 +855,49 @@ void IfConverterImpl::ScanInstructions(BBInfo &BBI,
   BBI.ExtraCost = 0;
   BBI.ExtraCost2 = 0;
   BBI.ClobbersPred = false;
+  BBI.HasPredicableCall = false;
+  BBI.HasPostCallOps = false;
+  BBI.HasNestedPreds = false;
+  BBI.ClobbersVolatilePreds = false;
+  BBI.ClobbersAllPreds = false;
+  BBI.ClobberedPredRegs.clear();
+  BBI.InternalUncPreds.clear();
+  BBI.NonUncClobberedPredRegs.clear();
+
+  SmallSet<MCRegister, 8> DefinedUncPreds;
+  bool SawCall = false;
+
+  auto recordClobberedPreds = [&](MachineInstr &MI) {
+    std::vector<MachineOperand> PredDefs;
+    if (!TII->ClobbersPredicate(MI, PredDefs, true))
+      return;
+    BBI.ClobbersPred = true;
+    if (!EnableHyperblock)
+      return;
+    if (TII->isPredicateBarrier(MI)) {
+      BBI.ClobbersAllPreds = true;
+      return;
+    }
+    for (const MachineOperand &MO : PredDefs) {
+      if (MO.isRegMask()) {
+        if (MI.isCall() && TII->isCallPredicable(MI))
+          BBI.ClobbersVolatilePreds = true;
+        else
+          BBI.ClobbersAllPreds = true;
+      } else if (MO.isReg() && MO.getReg().isPhysical()) {
+        MCRegister R = MO.getReg().asMCReg();
+        if (!llvm::is_contained(BBI.ClobberedPredRegs, R))
+          BBI.ClobberedPredRegs.push_back(R);
+        if (!llvm::is_contained(BBI.NonUncClobberedPredRegs, R))
+          BBI.NonUncClobberedPredRegs.push_back(R);
+      }
+    }
+  };
+
   for (MachineInstr &MI : make_range(Begin, End)) {
     if (MI.isDebugInstr())
       continue;
 
-    // It's unsafe to duplicate convergent instructions in this context, so set
-    // BBI.CannotBeCopied to true if MI is convergent.  To see why, consider the
-    // following CFG, which is subject to our "simple" transformation.
-    //
-    //    BB0     // if (c1) goto BB1; else goto BB2;
-    //   /   \
-    //  BB1   |
-    //   |   BB2  // if (c2) goto TBB; else goto FBB;
-    //   |   / |
-    //   |  /  |
-    //   TBB   |
-    //    |    |
-    //    |   FBB
-    //    |
-    //    exit
-    //
-    // Suppose we want to move TBB's contents up into BB1 and BB2 (in BB1 they'd
-    // be unconditional, and in BB2, they'd be predicated upon c2), and suppose
-    // TBB contains a convergent instruction.  This is safe iff doing so does
-    // not add a control-flow dependency to the convergent instruction -- i.e.,
-    // it's safe iff the set of control flows that leads us to the convergent
-    // instruction does not get smaller after the transformation.
-    //
-    // Originally we executed TBB if c1 || c2.  After the transformation, there
-    // are two copies of TBB's instructions.  We get to the first if c1, and we
-    // get to the second if !c1 && c2.
-    //
-    // There are clearly fewer ways to satisfy the condition "c1" than
-    // "c1 || c2".  Since we've shrunk the set of control flows which lead to
-    // our convergent instruction, the transformation is unsafe.
     if (MI.isNotDuplicable() || MI.isConvergent())
       BBI.CannotBeCopied = true;
 
@@ -1126,6 +912,111 @@ void IfConverterImpl::ScanInstructions(BBInfo &BBI,
     // A conditional branch is not predicable, but it may be eliminated.
     if (isCondBr)
       continue;
+
+    if (EnableHyperblock) {
+      // Handle unconditional predicate-defining compares (`cmp*.unc`) inside
+      // nested hyperblocks and cold-exit arms. Predicating an unpredicated
+      // `cmp*.unc` on P_outer clears its outputs to 0 whenever P_outer == 0,
+      // transitively guarding all downstream ops predicated on those outputs.
+      if (MI.isCompare() && !MI.isPseudo() && TII->isUncondPredicateDef(MI) &&
+          !MI.getFlag(MachineInstr::FrameSetup) &&
+          !MI.getFlag(MachineInstr::FrameDestroy)) {
+        bool ValidNestedUnc = false;
+        if (!isPredicated) {
+          ValidNestedUnc = true;
+          if (SawCall)
+            BBI.HasPostCallOps = true;
+        } else {
+          bool IsInv = false;
+          Register Q = TII->extractPredicate(MI, IsInv);
+          if (!IsInv && Q.isPhysical() && DefinedUncPreds.contains(Q.asMCReg())) {
+            ValidNestedUnc = true;
+            BBI.HasNestedPreds = true;
+          }
+        }
+        if (!ValidNestedUnc) {
+          BBI.IsUnpredicable = true;
+          return;
+        }
+        TargetInstrInfo::PredicateDefInfo Info =
+            TII->analyzeComparePredicate(MI);
+        auto recordUncDest = [&](Register R) {
+          if (R.isValid() && R.isPhysical()) {
+            MCRegister PR = R.asMCReg();
+            DefinedUncPreds.insert(PR);
+            if (!llvm::is_contained(BBI.InternalUncPreds, PR))
+              BBI.InternalUncPreds.push_back(PR);
+            if (!llvm::is_contained(BBI.ClobberedPredRegs, PR))
+              BBI.ClobberedPredRegs.push_back(PR);
+          }
+        };
+        recordUncDest(Info.TruePred);
+        recordUncDest(Info.FalsePred);
+        BBI.ClobbersPred = true;
+        BBI.NonPredSize++;
+        unsigned NumCycles = SchedModel.computeInstrLatency(&MI, false);
+        if (NumCycles > 1)
+          BBI.ExtraCost += NumCycles - 1;
+        BBI.ExtraCost2 += TII->getPredicationCost(MI);
+        continue;
+      }
+
+      if (isPredicated) {
+        bool IsInv = false;
+        Register Q = TII->extractPredicate(MI, IsInv);
+        if (!IsInv && Q.isPhysical() && DefinedUncPreds.contains(Q.asMCReg())) {
+          BBI.HasNestedPreds = true;
+          BBI.NonPredSize++;
+          unsigned NumCycles = SchedModel.computeInstrLatency(&MI, false);
+          if (NumCycles > 1)
+            BBI.ExtraCost += NumCycles - 1;
+          if (MI.isCall()) {
+            BBI.HasPredicableCall = true;
+            SawCall = true;
+            BBI.ClobbersVolatilePreds = true;
+            BBI.ClobbersPred = true;
+          } else {
+            recordClobberedPreds(MI);
+          }
+          continue;
+        }
+        if (!AlreadyPredicated || !TII->isPredicable(MI)) {
+          BBI.IsUnpredicable = true;
+          return;
+        }
+        recordClobberedPreds(MI);
+        continue;
+      }
+
+      if (!isPredicated) {
+        if (SawCall && !MI.isBranch())
+          BBI.HasPostCallOps = true;
+        if (BBI.ClobbersAllPreds) {
+          BBI.IsUnpredicable = true;
+          return;
+        }
+        if (MI.isCall()) {
+          if (!TII->isCallPredicable(MI)) {
+            BBI.IsUnpredicable = true;
+            return;
+          }
+          BBI.HasPredicableCall = true;
+          SawCall = true;
+        }
+        if (!TII->isPredicable(MI)) {
+          BBI.IsUnpredicable = true;
+          return;
+        }
+        BBI.NonPredSize++;
+        unsigned ExtraPredCost = TII->getPredicationCost(MI);
+        unsigned NumCycles = SchedModel.computeInstrLatency(&MI, false);
+        if (NumCycles > 1)
+          BBI.ExtraCost += NumCycles - 1;
+        BBI.ExtraCost2 += ExtraPredCost;
+        recordClobberedPreds(MI);
+        continue;
+      }
+    }
 
     if (!isPredicated) {
       BBI.NonPredSize++;
@@ -1153,9 +1044,7 @@ void IfConverterImpl::ScanInstructions(BBInfo &BBI,
 
     // FIXME: Make use of PredDefs? e.g. ADDC, SUBC sets predicates but are
     // still potentially predicable.
-    std::vector<MachineOperand> PredDefs;
-    if (TII->ClobbersPredicate(MI, PredDefs, true))
-      BBI.ClobbersPred = true;
+    recordClobberedPreds(MI);
 
     if (!TII->isPredicable(MI)) {
       BBI.IsUnpredicable = true;
@@ -1177,6 +1066,9 @@ bool IfConverterImpl::FeasibilityAnalysis(BBInfo &BBI,
                                           SmallVectorImpl<MachineOperand> &Pred,
                                           bool isTriangle, bool RevBranch,
                                           bool hasCommonTail) {
+  if (!Pred.empty() && !TII->canPredicateBranchCond(Pred))
+    return false;
+
   // If the block is dead or unpredicable, then it cannot be predicated.
   // Two blocks may share a common unpredicable tail, but this doesn't prevent
   // them from being if-converted. The non-shared portion is assumed to have
@@ -1191,8 +1083,17 @@ bool IfConverterImpl::FeasibilityAnalysis(BBInfo &BBI,
     return false;
 
   // If it is already predicated, check if the new predicate subsumes
-  // its predicate.
-  if (BBI.Predicate.size() && !TII->SubsumesPredicate(Pred, BBI.Predicate))
+  // its predicate. In hyperblock mode, a nested hyperblock whose internal
+  // predicated ops are all derived from internal `.unc` compares (verified by
+  // ScanInstructions + canPredicateArmWithCond) does not require subsumption.
+  if (BBI.Predicate.size() && !TII->SubsumesPredicate(Pred, BBI.Predicate)) {
+    if (!EnableHyperblock || !BBI.HasNestedPreds)
+      return false;
+  }
+
+  if (EnableHyperblock && !hasCommonTail &&
+      !canPredicateArmWithCond(BBI, Pred, /*SiblingCond=*/{},
+                               /*SiblingBB=*/nullptr, /*JoinBB=*/nullptr))
     return false;
 
   if (!hasCommonTail && BBI.BrCond.size()) {
@@ -1250,7 +1151,8 @@ void IfConverterImpl::AnalyzeBlock(
 
       // Unanalyzable or ends with fallthrough or unconditional branch, or if is
       // not considered for ifcvt anymore.
-      if (!BBI.IsBrAnalyzable || BBI.BrCond.empty() || BBI.IsDone) {
+      if (!BBI.IsBrAnalyzable || BBI.BrCond.empty() || BBI.IsDone ||
+          !TII->canPredicateBranchCond(BBI.BrCond)) {
         BBI.IsBeingAnalyzed = false;
         BBI.IsAnalyzed = true;
         BBStack.pop_back();
@@ -1309,6 +1211,27 @@ void IfConverterImpl::AnalyzeBlock(
       auto feasibleDiamond = [&](bool Forked) {
         bool MeetsSize = MeetIfcvtSizeLimit(TrueBBICalc, FalseBBICalc, *BB,
                                             Dups + Dups2, Prediction, Forked);
+        if (EnableHyperblock && !MeetsSize && !Forked) {
+          // Allow issue-width-aware hyperblock profitability to approve
+          // dual-call or wide-EPIC diamonds that exceed the scalar cycle cap.
+          unsigned TailDupOps = 0;
+          if (TrueBBI.BB->pred_size() > 1)
+            TailDupOps += TrueBBI.NonPredSize;
+          if (FalseBBI.BB->pred_size() > 1)
+            TailDupOps += FalseBBI.NonPredSize;
+          MeetsSize = isHyperblockDiamondProfitable(
+              BBI, TrueBBICalc, FalseBBICalc, Dups + Dups2, TailDupOps,
+              Prediction, /*HasColdExit=*/false);
+        } else if (EnableHyperblock && MeetsSize && !Forked) {
+          unsigned TailDupOps = 0;
+          if (TrueBBI.BB->pred_size() > 1)
+            TailDupOps += TrueBBI.NonPredSize;
+          if (FalseBBI.BB->pred_size() > 1)
+            TailDupOps += FalseBBI.NonPredSize;
+          MeetsSize = isHyperblockDiamondProfitable(
+              BBI, TrueBBICalc, FalseBBICalc, Dups + Dups2, TailDupOps,
+              Prediction, /*HasColdExit=*/false);
+        }
         bool TrueFeasible = FeasibilityAnalysis(TrueBBI, BBI.BrCond,
                                                 /* IsTriangle */ false, /* RevCond */ false,
                                                 /* hasCommonTail */ true);
@@ -1319,7 +1242,7 @@ void IfConverterImpl::AnalyzeBlock(
       };
 
       if (ValidDiamond(TrueBBI, FalseBBI, Dups, Dups2,
-                       TrueBBICalc, FalseBBICalc)) {
+                       TrueBBICalc, FalseBBICalc, &BBI, BBI.BrCond, RevCond)) {
         if (feasibleDiamond(false)) {
           // Diamond:
           //   EBB
@@ -1352,15 +1275,42 @@ void IfConverterImpl::AnalyzeBlock(
               (bool) TrueBBICalc.ClobbersPred, (bool) FalseBBICalc.ClobbersPred));
           Enqueued = true;
         }
+      } else if (EnableHyperblock) {
+        bool ExitOnTrue = false;
+        MachineBasicBlock *ColdTailBB = nullptr;
+        MachineBasicBlock *ColdExitBB = nullptr;
+        if (ValidDiamondColdExit(BBI, TrueBBI, FalseBBI, BBI.BrCond, RevCond,
+                                 ExitOnTrue, ColdTailBB, ColdExitBB)) {
+          Tokens.push_back(std::make_unique<IfcvtToken>(
+              BBI, ICDiamondColdExit, TNeedSub | FNeedSub, 0, 0,
+              (bool)TrueBBI.ClobbersPred, (bool)FalseBBI.ClobbersPred));
+          Enqueued = true;
+        }
       }
     }
+
+    auto hyperblockTriangleOK = [&](const BBInfo &ArmBBI,
+                                    const BBInfo &JoinBBI,
+                                    ArrayRef<MachineOperand> Cond,
+                                    unsigned DupCount,
+                                    BranchProbability Prob) {
+      if (!EnableHyperblock)
+        return true;
+      if (ArmBBI.HasNestedPreds && ArmBBI.FalseBB)
+        return false;
+      return isHyperblockTriangleProfitable(BBI, ArmBBI, DupCount, Prob) &&
+             canPredicateArmWithCond(ArmBBI, Cond, /*SiblingCond=*/{},
+                                     /*SiblingBB=*/nullptr, JoinBBI.BB);
+    };
 
     if (TrueSameAsyncEH) {
       if (ValidTriangle(TrueBBI, FalseBBI, false, Dups, Prediction) &&
           MeetIfcvtSizeLimit(*TrueBBI.BB,
                              TrueBBI.NonPredSize + TrueBBI.ExtraCost,
                              TrueBBI.ExtraCost2, Prediction) &&
-          FeasibilityAnalysis(TrueBBI, BBI.BrCond, true)) {
+          FeasibilityAnalysis(TrueBBI, BBI.BrCond, true) &&
+          hyperblockTriangleOK(TrueBBI, FalseBBI, BBI.BrCond, Dups,
+                               Prediction)) {
         // Triangle:
         //   EBB
         //   | \_
@@ -1377,13 +1327,17 @@ void IfConverterImpl::AnalyzeBlock(
           MeetIfcvtSizeLimit(*TrueBBI.BB,
                              TrueBBI.NonPredSize + TrueBBI.ExtraCost,
                              TrueBBI.ExtraCost2, Prediction) &&
-          FeasibilityAnalysis(TrueBBI, BBI.BrCond, true, true)) {
+          FeasibilityAnalysis(TrueBBI, BBI.BrCond, true, true) &&
+          hyperblockTriangleOK(TrueBBI, FalseBBI, BBI.BrCond, Dups,
+                               Prediction)) {
         Tokens.push_back(
             std::make_unique<IfcvtToken>(BBI, ICTriangleRev, TNeedSub, Dups));
         Enqueued = true;
       }
 
       if (ValidSimple(TrueBBI, Dups, Prediction) &&
+          (!EnableHyperblock ||
+           (!TrueBBI.HasPredicableCall && !TrueBBI.HasNestedPreds)) &&
           MeetIfcvtSizeLimit(*TrueBBI.BB,
                              TrueBBI.NonPredSize + TrueBBI.ExtraCost,
                              TrueBBI.ExtraCost2, Prediction) &&
@@ -1408,7 +1362,9 @@ void IfConverterImpl::AnalyzeBlock(
           MeetIfcvtSizeLimit(*FalseBBI.BB,
                              FalseBBI.NonPredSize + FalseBBI.ExtraCost,
                              FalseBBI.ExtraCost2, Prediction.getCompl()) &&
-          FeasibilityAnalysis(FalseBBI, RevCond, true)) {
+          FeasibilityAnalysis(FalseBBI, RevCond, true) &&
+          hyperblockTriangleOK(FalseBBI, TrueBBI, RevCond, Dups,
+                               Prediction.getCompl())) {
         Tokens.push_back(std::make_unique<IfcvtToken>(BBI, ICTriangleFalse,
                                                        FNeedSub, Dups));
         Enqueued = true;
@@ -1419,13 +1375,17 @@ void IfConverterImpl::AnalyzeBlock(
           MeetIfcvtSizeLimit(*FalseBBI.BB,
                              FalseBBI.NonPredSize + FalseBBI.ExtraCost,
                            FalseBBI.ExtraCost2, Prediction.getCompl()) &&
-        FeasibilityAnalysis(FalseBBI, RevCond, true, true)) {
+          FeasibilityAnalysis(FalseBBI, RevCond, true, true) &&
+          hyperblockTriangleOK(FalseBBI, TrueBBI, RevCond, Dups,
+                               Prediction.getCompl())) {
         Tokens.push_back(
             std::make_unique<IfcvtToken>(BBI, ICTriangleFRev, FNeedSub, Dups));
         Enqueued = true;
       }
 
       if (ValidSimple(FalseBBI, Dups, Prediction.getCompl()) &&
+          (!EnableHyperblock ||
+           (!FalseBBI.HasPredicableCall && !FalseBBI.HasNestedPreds)) &&
           MeetIfcvtSizeLimit(*FalseBBI.BB,
                              FalseBBI.NonPredSize + FalseBBI.ExtraCost,
                              FalseBBI.ExtraCost2, Prediction.getCompl()) &&
@@ -1455,7 +1415,7 @@ void IfConverterImpl::AnalyzeBlocks(
 
 /// Returns true either if ToMBB is the next block after MBB or that all the
 /// intervening blocks are empty (given MBB can fall through to its next block).
-static bool canFallThroughTo(MachineBasicBlock &MBB, MachineBasicBlock &ToMBB) {
+bool llvm::ifcvt::canFallThroughTo(MachineBasicBlock &MBB, MachineBasicBlock &ToMBB) {
   MachineFunction::iterator PI = MBB.getIterator();
   MachineFunction::iterator I = std::next(PI);
   MachineFunction::iterator TI = ToMBB.getIterator();
@@ -1491,9 +1451,20 @@ static void InsertUncondBranch(MachineBasicBlock &MBB, MachineBasicBlock &ToMBB,
   TII->insertBranch(MBB, &ToMBB, nullptr, NoCond, dl);
 }
 
+/// Clear stale kill flags in \p MBB prior to predication in hyperblock mode so
+/// LivePhysRegs::stepForward() does not prematurely drop registers that remain
+/// live-in to a sibling or merged block; recomputeLivenessFlags() restores
+/// exact kill/dead flags immediately after if-conversion.
+void llvm::ifcvt::clearStaleKillFlags(MachineBasicBlock &MBB) {
+  for (MachineInstr &MI : MBB)
+    MI.clearKillInfo();
+}
+
 /// Behaves like LivePhysRegs::stepForward() but also adds implicit uses to all
 /// values defined in MI which are also live/used by MI.
-static void UpdatePredRedefs(MachineInstr &MI, LivePhysRegs &Redefs) {
+void llvm::ifcvt::UpdatePredRedefs(MachineInstr &MI, LivePhysRegs &Redefs,
+                                     bool Deduplicate,
+                                     bool SkipImplicitUses) {
   const TargetRegisterInfo *TRI = MI.getMF()->getSubtarget().getRegisterInfo();
 
   // Before stepping forward past MI, remember which regs were live
@@ -1507,6 +1478,9 @@ static void UpdatePredRedefs(MachineInstr &MI, LivePhysRegs &Redefs) {
   SmallVector<std::pair<MCPhysReg, const MachineOperand*>, 4> Clobbers;
   Redefs.stepForward(MI, Clobbers);
 
+  if (SkipImplicitUses)
+    return;
+
   // Now add the implicit uses for each of the clobbered values.
   for (auto Clobber : Clobbers) {
     // FIXME: Const cast here is nasty, but better than making StepForward
@@ -1518,20 +1492,37 @@ static void UpdatePredRedefs(MachineInstr &MI, LivePhysRegs &Redefs) {
     if (Op.isRegMask()) {
       // First handle regmasks.  They clobber any entries in the mask which
       // means that we need a def for those registers.
-      if (LiveBeforeMI.count(Reg))
-        MIB.addReg(Reg, RegState::Implicit);
+      if (LiveBeforeMI.count(Reg)) {
+        if (!Deduplicate || !OpMI->readsRegister(Reg, TRI))
+          MIB.addReg(Reg, RegState::Implicit);
+      }
 
       // We also need to add an implicit def of this register for the later
       // use to read from.
-      // For the register allocator to have allocated a register clobbered
-      // by the call which is used later, it must be the case that
-      // the call doesn't return.
-      MIB.addReg(Reg, RegState::Implicit | RegState::Define);
+      if (Deduplicate) {
+        bool HasDef = false;
+        for (MachineOperand &MO : OpMI->operands()) {
+          if (MO.isReg() && MO.isDef() && MO.getReg() == Reg) {
+            if (LiveBeforeMI.count(Reg))
+              MO.setIsDead(false);
+            HasDef = true;
+            break;
+          }
+        }
+        if (!HasDef)
+          MIB.addReg(Reg, RegState::Implicit | RegState::Define);
+        if (LiveBeforeMI.count(Reg))
+          Redefs.addReg(Reg);
+      } else {
+        MIB.addReg(Reg, RegState::Implicit | RegState::Define);
+      }
       continue;
     }
     if (any_of(TRI->subregs_inclusive(Reg),
-               [&](MCPhysReg S) { return LiveBeforeMI.count(S); }))
-      MIB.addReg(Reg, RegState::Implicit);
+               [&](MCPhysReg S) { return LiveBeforeMI.count(S); })) {
+      if (!Deduplicate || !OpMI->readsRegister(Reg, TRI))
+        MIB.addReg(Reg, RegState::Implicit);
+    }
   }
 }
 
@@ -1685,6 +1676,22 @@ bool IfConverterImpl::IfConvertTriangle(BBInfo &BBI, IfcvtKind Kind) {
     BBCvt = MBPI->getEdgeProbability(BBI.BB, &CvtMBB);
   }
 
+  // In hyperblock mode, alpha-rename any internal `.unc` predicates in CvtMBB
+  // that collide with Cond BEFORE mutating BBI.BB's branch. For multi-pred
+  // blocks, renameConflictingInternalPreds returns true iff no renaming is
+  // needed and false if a collision exists (refusing to mutate in place).
+  if (EnableHyperblock && !CvtBBI->InternalUncPreds.empty()) {
+    MCRegister PReg = extractCondPredReg(Cond);
+    SmallVector<MCRegister, 2> Avoid;
+    if (PReg)
+      Avoid.push_back(PReg);
+    if (!renameConflictingInternalPreds(
+            CvtMBB, CvtBBI->InternalUncPreds, Avoid, /*SiblingBB=*/nullptr,
+            &NextMBB, HasEarlyExit ? CvtBBI->FalseBB : nullptr,
+            /*DryRun=*/false, HasEarlyExit ? &CvtBBI->BrCond : nullptr))
+      return false;
+  }
+
   // Remove the branches from the entry so we can add the contents of the true
   // block to it.
   BBI.NonPredSize -= TII->removeBranch(*BBI.BB);
@@ -1694,6 +1701,8 @@ bool IfConverterImpl::IfConvertTriangle(BBInfo &BBI, IfcvtKind Kind) {
     // the entry block.
     CopyAndPredicateBlock(BBI, *CvtBBI, Cond, true);
   } else {
+    if (EnableHyperblock)
+      clearStaleKillFlags(CvtMBB);
     // Predicate the 'true' block after removing its branch.
     CvtBBI->NonPredSize -= TII->removeBranch(CvtMBB);
     PredicateBlock(*CvtBBI, CvtMBB.end(), Cond);
@@ -1739,7 +1748,8 @@ bool IfConverterImpl::IfConvertTriangle(BBInfo &BBI, IfcvtKind Kind) {
     // block. By not merging them, we make it possible to iteratively
     // ifcvt the blocks.
     if (!HasEarlyExit && NextMBB.pred_size() == 1 &&
-        blockNeverFallThrough(*NextBBI) && !NextMBB.hasAddressTaken()) {
+        blockNeverFallThrough(*NextBBI) && !NextMBB.hasAddressTaken() &&
+        BBI.BB->getAsyncEHState() == NextMBB.getAsyncEHState()) {
       MergeBlocks(BBI, *NextBBI);
       FalseBBDead = true;
     } else {
@@ -1752,6 +1762,19 @@ bool IfConverterImpl::IfConvertTriangle(BBInfo &BBI, IfcvtKind Kind) {
   }
 
   // Update block info. BB can be iteratively if-converted.
+  if (EnableHyperblock) {
+    if (CvtBBI->HasPredicableCall)
+      ++NumHyperblockPredCalls;
+    if (CvtBBI->HasNestedPreds)
+      ++NumHyperblockNested;
+    BBI.HyperblockBBCount += CvtBBI->HyperblockBBCount;
+    BBI.HyperblockDepth =
+        std::max(BBI.HyperblockDepth, CvtBBI->HyperblockDepth + 1);
+    if (!IterIfcvt && !HasEarlyExit &&
+        BBI.HyperblockBBCount < MaxHyperblockBBs &&
+        BBI.HyperblockDepth < MaxHyperblockNestingDepth)
+      IterIfcvt = true;
+  }
   if (!IterIfcvt)
     BBI.IsDone = true;
   InvalidatePreds(*BBI.BB);
@@ -1779,8 +1802,18 @@ bool IfConverterImpl::IfConvertDiamondCommon(
     unsigned NumDups2, bool TClobbersPred, bool FClobbersPred,
     bool RemoveBranch, bool MergeAddEdges) {
 
+  bool HasMultiPredArm =
+      TrueBBI.BB->pred_size() > 1 || FalseBBI.BB->pred_size() > 1;
+  auto isMultiPredArmValid = [](const BBInfo &Arm) {
+    return !Arm.CannotBeCopied && !Arm.HasPredicableCall &&
+           !Arm.HasNestedPreds && Arm.IsBrAnalyzable && Arm.BrCond.empty() &&
+           Arm.InternalUncPreds.empty();
+  };
   if (TrueBBI.IsDone || FalseBBI.IsDone ||
-      TrueBBI.BB->pred_size() > 1 || FalseBBI.BB->pred_size() > 1) {
+      (HasMultiPredArm &&
+       (!EnableHyperblock || NumDups1 != 0 || NumDups2 != 0 || !RemoveBranch ||
+        (TrueBBI.BB->pred_size() > 1 && !isMultiPredArmValid(TrueBBI)) ||
+        (FalseBBI.BB->pred_size() > 1 && !isMultiPredArmValid(FalseBBI))))) {
     // Something has changed. It's no longer safe to predicate these blocks.
     BBI.IsAnalyzed = false;
     TrueBBI.IsAnalyzed = false;
@@ -1788,7 +1821,8 @@ bool IfConverterImpl::IfConvertDiamondCommon(
     return false;
   }
 
-  if (TrueBBI.BB->hasAddressTaken() || FalseBBI.BB->hasAddressTaken())
+  if ((TrueBBI.BB->pred_size() == 1 && TrueBBI.BB->hasAddressTaken()) ||
+      (FalseBBI.BB->pred_size() == 1 && FalseBBI.BB->hasAddressTaken()))
     // Conservatively abort if-conversion if either BB has its address taken.
     return false;
 
@@ -1803,18 +1837,189 @@ bool IfConverterImpl::IfConvertDiamondCommon(
   SmallVector<MachineOperand, 4> *Cond1 = &BBI.BrCond;
   SmallVector<MachineOperand, 4> *Cond2 = &RevCond;
 
+  BBInfo TrueCalc, FalseCalc;
+  BBInfo *Calc1 = &TrueBBI;
+  BBInfo *Calc2 = &FalseBBI;
+
   // Figure out the more profitable ordering.
   bool DoSwap = false;
-  if (TClobbersPred && !FClobbersPred)
-    DoSwap = true;
-  else if (!TClobbersPred && !FClobbersPred) {
-    if (TrueBBI.NonPredSize > FalseBBI.NonPredSize)
+  if (EnableHyperblock) {
+    // Rescan the exact non-shared instruction ranges of both arms so all
+    // hyperblock predicate/call decisions reflect the exact instructions that
+    // will be predicated (excluding shared Dups1/Dups2 and trailing branches).
+    auto computeArmRange = [&](const BBInfo &ArmBBI,
+                               MachineBasicBlock::iterator &BeginIt,
+                               MachineBasicBlock::iterator &EndIt) {
+      MachineBasicBlock &MBB = *ArmBBI.BB;
+      BeginIt = MBB.begin();
+      if (!HasMultiPredArm && NumDups1 > 0) {
+        BeginIt = MBB.getFirstNonDebugInstr(false);
+        for (unsigned i = 0; i < NumDups1 && BeginIt != MBB.end(); ++BeginIt) {
+          if (!BeginIt->isDebugInstr())
+            ++i;
+        }
+      }
+      EndIt = MBB.end();
+      while (EndIt != BeginIt) {
+        auto Prev = std::prev(EndIt);
+        if (!Prev->isBranch() && !Prev->isDebugInstr())
+          break;
+        EndIt = Prev;
+      }
+      if (!HasMultiPredArm) {
+        unsigned RemDups2 = NumDups2;
+        while (RemDups2 != 0 && EndIt != BeginIt) {
+          --EndIt;
+          if (!EndIt->isDebugInstr())
+            --RemDups2;
+        }
+      }
+    };
+
+    MachineBasicBlock::iterator TIB, TIE, FIB, FIE;
+    computeArmRange(TrueBBI, TIB, TIE);
+    computeArmRange(FalseBBI, FIB, FIE);
+
+    TrueCalc.BB = TrueBBI.BB;
+    FalseCalc.BB = FalseBBI.BB;
+    TrueCalc.IsBrAnalyzable = TrueBBI.IsBrAnalyzable;
+    FalseCalc.IsBrAnalyzable = FalseBBI.IsBrAnalyzable;
+    TrueCalc.Predicate = TrueBBI.Predicate;
+    FalseCalc.Predicate = FalseBBI.Predicate;
+    TrueCalc.HyperblockDepth = TrueBBI.HyperblockDepth;
+    FalseCalc.HyperblockDepth = FalseBBI.HyperblockDepth;
+    ScanInstructions(TrueCalc, TIB, TIE, /*BranchUnpredicable=*/true);
+    if (TrueCalc.IsUnpredicable)
+      return false;
+    ScanInstructions(FalseCalc, FIB, FIE, /*BranchUnpredicable=*/true);
+    if (FalseCalc.IsUnpredicable)
+      return false;
+
+    if (HasMultiPredArm) {
+      auto isMultiPredCalcValid = [](const BBInfo &Calc) {
+        return !Calc.HasPredicableCall && !Calc.HasNestedPreds &&
+               Calc.InternalUncPreds.empty();
+      };
+      if ((TrueBBI.BB->pred_size() > 1 && !isMultiPredCalcValid(TrueCalc)) ||
+          (FalseBBI.BB->pred_size() > 1 && !isMultiPredCalcValid(FalseCalc)))
+        return false;
+    }
+
+    if ((NumDups1 > 0 || NumDups2 > 0) &&
+        (sharedRangeTouchesPreds(*TrueBBI.BB, TIB, TIE,
+                                 TrueCalc.InternalUncPreds) ||
+         sharedRangeTouchesPreds(*FalseBBI.BB, FIB, FIE,
+                                 FalseCalc.InternalUncPreds)))
+      return false;
+
+    const MachineFunction &MF = *BBI.BB->getParent();
+    MCRegister TPred = extractCondPredReg(BBI.BrCond);
+    MCRegister FPred = extractCondPredReg(RevCond);
+    if (!TPred || !FPred)
+      return false;
+
+    bool TClobF = doesBlockClobberPredReg(TrueCalc, FPred, MF,
+                                          /*IgnoreInternalUnc=*/true);
+    bool FClobT = doesBlockClobberPredReg(FalseCalc, TPred, MF,
+                                          /*IgnoreInternalUnc=*/true);
+    if (TClobF && FClobT)
+      return false;
+
+    MachineBasicBlock *JoinBB = TrueBBI.TrueBB ? TrueBBI.TrueBB
+                                               : (blockAlwaysFallThrough(TrueBBI)
+                                                      ? getNextBlock(*TrueBBI.BB)
+                                                      : nullptr);
+    MachineBasicBlock *ExtraBB = TrueBBI.FalseBB;
+
+    // Atomically verify both arms (including cross-arm alpha-renaming) in
+    // DryRun mode BEFORE mutating either arm.
+    SmallVector<std::pair<MCRegister, MCRegister>, 4> TrueMap;
+    if (!canPredicateArmWithCond(TrueCalc, BBI.BrCond, RevCond, FalseBBI.BB,
+                                 JoinBB, /*ExtraAvoid=*/{}, &TrueMap, ExtraBB))
+      return false;
+    SmallVector<MCRegister, 6> FalseExtraAvoid;
+    for (auto [OldP, NewP] : TrueMap)
+      FalseExtraAvoid.push_back(NewP);
+    if (!canPredicateArmWithCond(FalseCalc, RevCond, BBI.BrCond, TrueBBI.BB,
+                                 JoinBB, FalseExtraAvoid, /*OutMapping=*/nullptr,
+                                 ExtraBB))
+      return false;
+
+    // Both dry-runs succeeded; now apply the alpha-renamings cleanly.
+    SmallVector<MCRegister, 6> TrueAvoid = {TPred, FPred};
+    if (!TrueCalc.InternalUncPreds.empty()) {
+      bool RenamedT = renameConflictingInternalPreds(
+          *TrueBBI.BB, TrueCalc.InternalUncPreds, TrueAvoid, FalseBBI.BB,
+          JoinBB, ExtraBB, /*DryRun=*/false);
+      assert(RenamedT && "DryRun succeeded but TrueArm rename failed");
+      (void)RenamedT;
+    }
+    SmallVector<MCRegister, 6> FalseAvoid = {TPred, FPred};
+    FalseAvoid.append(FalseExtraAvoid.begin(), FalseExtraAvoid.end());
+    if (!FalseCalc.InternalUncPreds.empty()) {
+      bool RenamedF = renameConflictingInternalPreds(
+          *FalseBBI.BB, FalseCalc.InternalUncPreds, FalseAvoid, TrueBBI.BB,
+          JoinBB, ExtraBB, /*DryRun=*/false);
+      assert(RenamedF && "DryRun succeeded but FalseArm rename failed");
+      (void)RenamedF;
+    }
+
+    Calc1 = &TrueCalc;
+    Calc2 = &FalseCalc;
+
+    if (TClobF && !FClobT)
       DoSwap = true;
-  } else if (TClobbersPred && FClobbersPred)
-    llvm_unreachable("Predicate info cannot be clobbered by both sides.");
+    else if (!TClobF && !FClobT) {
+      // When only one arm contains a predicated call, prefer placing the
+      // non-call arm first so its operations co-issue before the call's stop
+      // bit and the call's regmask does not cross the sibling's volatile uses.
+      if (TrueCalc.HasPredicableCall != FalseCalc.HasPredicableCall)
+        DoSwap = TrueCalc.HasPredicableCall;
+      else if (TrueBBI.NonPredSize > FalseBBI.NonPredSize)
+        DoSwap = true;
+    }
+  } else {
+    if (TClobbersPred && !FClobbersPred)
+      DoSwap = true;
+    else if (!TClobbersPred && !FClobbersPred) {
+      if (TrueBBI.NonPredSize > FalseBBI.NonPredSize)
+        DoSwap = true;
+    } else if (TClobbersPred && FClobbersPred)
+      llvm_unreachable("Predicate info cannot be clobbered by both sides.");
+  }
   if (DoSwap) {
     std::swap(BBI1, BBI2);
+    std::swap(Calc1, Calc2);
     std::swap(Cond1, Cond2);
+  }
+
+  // Selective diamond tail-duplication path (hyperblock mode only): copy and
+  // predicate any multi-predecessor arm while merging single-predecessor arms.
+  if (HasMultiPredArm) {
+    BBI.NonPredSize -= TII->removeBranch(*BBI.BB);
+    MachineBasicBlock &MBB1 = *BBI1->BB;
+    MachineBasicBlock &MBB2 = *BBI2->BB;
+
+    Redefs.init(*TRI);
+    if (MRI->tracksLiveness()) {
+      Redefs.addLiveInsNoPristines(MBB1);
+      Redefs.addLiveInsNoPristines(MBB2);
+    }
+
+    auto emitArm = [&](BBInfo *Arm, SmallVectorImpl<MachineOperand> &Cond) {
+      if (Arm->BB->pred_size() > 1) {
+        CopyAndPredicateBlock(BBI, *Arm, Cond, /*IgnoreBr=*/true);
+        ++NumDiamondTailDups;
+      } else {
+        clearStaleKillFlags(*Arm->BB);
+        Arm->NonPredSize -= TII->removeBranch(*Arm->BB);
+        PredicateBlock(*Arm, Arm->BB->end(), Cond);
+        MergeBlocks(BBI, *Arm, /*AddEdges=*/false);
+      }
+    };
+    emitArm(BBI1, *Cond1);
+    emitArm(BBI2, *Cond2);
+    return true;
   }
 
   // Remove the conditional branch from entry to the blocks.
@@ -1834,13 +2039,24 @@ bool IfConverterImpl::IfConvertDiamondCommon(
     Redefs.addLiveInsNoPristines(MBB1);
     Redefs.addLiveInsNoPristines(MBB2);
   }
+  if (EnableHyperblock) {
+    clearStaleKillFlags(MBB1);
+    clearStaleKillFlags(MBB2);
+  }
 
   // Remove the duplicated instructions at the beginnings of both paths.
   // Skip dbg_value instructions.
   MachineBasicBlock::iterator DI1 = MBB1.getFirstNonDebugInstr(false);
   MachineBasicBlock::iterator DI2 = MBB2.getFirstNonDebugInstr(false);
-  BBI1->NonPredSize -= NumDups1;
-  BBI2->NonPredSize -= NumDups1;
+  if (EnableHyperblock) {
+    BBI1->NonPredSize =
+        BBI1->NonPredSize > NumDups1 ? BBI1->NonPredSize - NumDups1 : 0;
+    BBI2->NonPredSize =
+        BBI2->NonPredSize > NumDups1 ? BBI2->NonPredSize - NumDups1 : 0;
+  } else {
+    BBI1->NonPredSize -= NumDups1;
+    BBI2->NonPredSize -= NumDups1;
+  }
 
   // Skip past the dups on each side separately since there may be
   // differing dbg_value entries. NumDups1 can include a "return"
@@ -1915,9 +2131,14 @@ bool IfConverterImpl::IfConvertDiamondCommon(
   DI2 = BBI2->BB->end();
   // The branches have been checked to match. Skip over the branch in the false
   // block so that we don't try to predicate it.
-  if (RemoveBranch)
-    BBI2->NonPredSize -= TII->removeBranch(*BBI2->BB);
-  else {
+  if (RemoveBranch) {
+    unsigned Removed = TII->removeBranch(*BBI2->BB);
+    if (EnableHyperblock)
+      BBI2->NonPredSize =
+          BBI2->NonPredSize > Removed ? BBI2->NonPredSize - Removed : 0;
+    else
+      BBI2->NonPredSize -= Removed;
+  } else {
     // Make DI2 point to the end of the range where the common "tail"
     // instructions could be found.
     while (DI2 != MBB2.begin()) {
@@ -1937,6 +2158,51 @@ bool IfConverterImpl::IfConvertDiamondCommon(
       --NumDups2;
   }
 
+  // Dual-call diamond layout (hyperblock mode): when both arms end with a
+  // mutually-exclusive predicable call (and neither has post-call ops), emit
+  // both arms' pre-call argument setups before both adjacent calls so
+  // downstream VLIW/EPIC bundlers can co-issue both calls in one .mbb bundle.
+  if (EnableHyperblock && Calc1->HasPredicableCall && Calc2->HasPredicableCall &&
+      !Calc1->HasPostCallOps && !Calc2->HasPostCallOps &&
+      !MBB1.empty() && DI2 != MBB2.begin()) {
+    auto findLastNonDebug = [](MachineBasicBlock &MBB,
+                               MachineBasicBlock::iterator EndIt)
+        -> MachineBasicBlock::iterator {
+      auto It = EndIt;
+      while (It != MBB.begin()) {
+        --It;
+        if (!It->isDebugInstr())
+          return It;
+      }
+      return EndIt;
+    };
+    auto Call1It = findLastNonDebug(MBB1, MBB1.end());
+    auto Call2It = findLastNonDebug(MBB2, DI2);
+    if (Call1It != MBB1.end() && Call2It != DI2 &&
+        Call1It->isCall() && !Call1It->isTerminator() &&
+        TII->isCallPredicable(*Call1It) &&
+        Call2It->isCall() && !Call2It->isTerminator() &&
+        TII->isCallPredicable(*Call2It)) {
+      PredicateBlock(*BBI1, Call1It, *Cond1);
+      PredicateBlock(*BBI2, Call2It, *Cond2);
+      if (!TII->PredicateInstruction(*Call1It, *Cond1))
+        llvm_unreachable("Unable to predicate dual-call arm 1!");
+      UpdatePredRedefs(*Call1It, Redefs, /*Deduplicate=*/true);
+      if (!TII->PredicateInstruction(*Call2It, *Cond2))
+        llvm_unreachable("Unable to predicate dual-call arm 2!");
+      UpdatePredRedefs(*Call2It, Redefs, /*Deduplicate=*/true);
+
+      BBI.BB->splice(BBI.BB->end(), &MBB1, MBB1.begin(), Call1It);
+      BBI.BB->splice(BBI.BB->end(), &MBB2, MBB2.begin(), Call2It);
+      BBI.BB->splice(BBI.BB->end(), &MBB1, Call1It, MBB1.end());
+      BBI.BB->splice(BBI.BB->end(), &MBB2, Call2It, MBB2.end());
+
+      MergeBlocks(BBI, *BBI1, MergeAddEdges);
+      MergeBlocks(BBI, *BBI2, MergeAddEdges);
+      return true;
+    }
+  }
+
   // Remember which registers would later be defined by the false block.
   // This allows us not to predicate instructions in the true block that would
   // later be re-defined. That is, rather than
@@ -1947,7 +2213,12 @@ bool IfConverterImpl::IfConvertDiamondCommon(
   //   addne  r0, r1, #1
   SmallSet<MCRegister, 4> RedefsByFalse;
   SmallSet<MCRegister, 4> ExtUses;
-  if (TII->isProfitableToUnpredicate(MBB1, MBB2)) {
+  bool AllowUnpred =
+      (!EnableHyperblock ||
+       (!Calc1->HasPredicableCall && !Calc2->HasPredicableCall &&
+        !Calc1->HasNestedPreds && !Calc2->HasNestedPreds)) &&
+      TII->isProfitableToUnpredicate(MBB1, MBB2);
+  if (AllowUnpred) {
     for (const MachineInstr &FI : make_range(MBB2.begin(), DI2)) {
       if (FI.isDebugInstr())
         continue;
@@ -2074,8 +2345,13 @@ bool IfConverterImpl::IfConvertDiamond(BBInfo &BBI, IfcvtKind Kind,
     BBI.BB->removeSuccessor(FalseBBI.BB, true);
 
     BBInfo &TailBBI = BBAnalysis[TailBB->getNumber()];
-    bool CanMergeTail =
-        blockNeverFallThrough(TailBBI) && !TailBBI.BB->hasAddressTaken();
+    const bool SameTailAsyncEH =
+        BBI.BB->getAsyncEHState() == TailBB->getAsyncEHState();
+    bool CanMergeTail = SameTailAsyncEH && blockNeverFallThrough(TailBBI) &&
+                        !TailBBI.BB->hasAddressTaken();
+    if (EnableHyperblock &&
+        (!TrueBBI.BB->pred_empty() || !FalseBBI.BB->pred_empty()))
+      CanMergeTail = false;
     // The if-converted block can still have a predicated terminator
     // (e.g. a predicated return). If that is the case, we cannot merge
     // it with the tail block.
@@ -2095,6 +2371,38 @@ bool IfConverterImpl::IfConvertDiamond(BBInfo &BBI, IfcvtKind Kind,
     if (CanMergeTail) {
       MergeBlocks(BBI, TailBBI);
       TailBBI.IsDone = true;
+    } else if (EnableHyperblock && SameTailAsyncEH &&
+               TrueBBI.BB->pred_empty() && FalseBBI.BB->pred_empty() &&
+               TailBB != &BBI.BB->getParent()->front() &&
+               TailBB != BBI.BB && !TailBBI.IsDone && TailBBI.IsAnalyzed &&
+               !TailBBI.BB->hasAddressTaken() &&
+               (TI == BBI.BB->end() || !TII->isPredicated(*TI)) &&
+               (NumPreds == 0 ||
+                (NumPreds == 1 && (*TailBB->pred_begin() == TrueBBI.BB ||
+                                   *TailBB->pred_begin() == FalseBBI.BB))) &&
+               TailBBI.IsBrAnalyzable && TailBBI.BrCond.empty() &&
+               TailBBI.HasFallThrough && !TailBBI.TrueBB && !TailBBI.FalseBB &&
+               TailBB->succ_size() == 1 &&
+               BBI.HyperblockBBCount + TrueBBI.HyperblockBBCount +
+                       FalseBBI.HyperblockBBCount + TailBBI.HyperblockBBCount <=
+                   MaxHyperblockBBs) {
+      MachineBasicBlock *TailNext = getNextBlock(*TailBB);
+      if (TailNext && TailBB->isSuccessor(TailNext)) {
+        MergeBlocks(BBI, TailBBI, /*AddEdges=*/false);
+        TailBBI.IsDone = true;
+        BBI.HyperblockBBCount += TailBBI.HyperblockBBCount;
+        BBI.BB->addSuccessor(TailNext, BranchProbability::getOne());
+        if (!canFallThroughTo(*BBI.BB, *TailNext)) {
+          InsertUncondBranch(*BBI.BB, *TailNext, TII);
+          BBI.HasFallThrough = false;
+        } else {
+          BBI.HasFallThrough = true;
+        }
+      } else {
+        BBI.BB->addSuccessor(TailBB, BranchProbability::getOne());
+        InsertUncondBranch(*BBI.BB, *TailBB, TII);
+        BBI.HasFallThrough = false;
+      }
     } else {
       BBI.BB->addSuccessor(TailBB, BranchProbability::getOne());
       InsertUncondBranch(*BBI.BB, *TailBB, TII);
@@ -2103,12 +2411,38 @@ bool IfConverterImpl::IfConvertDiamond(BBInfo &BBI, IfcvtKind Kind,
   }
 
   // Update block info.
-  BBI.IsDone = TrueBBI.IsDone = FalseBBI.IsDone = true;
+  if (EnableHyperblock) {
+    if (TrueBBI.HasPredicableCall || FalseBBI.HasPredicableCall)
+      ++NumHyperblockPredCalls;
+    if (TrueBBI.HasNestedPreds || FalseBBI.HasNestedPreds)
+      ++NumHyperblockNested;
+    BBI.HyperblockBBCount +=
+        TrueBBI.HyperblockBBCount + FalseBBI.HyperblockBBCount;
+    BBI.HyperblockDepth =
+        std::max({BBI.HyperblockDepth, TrueBBI.HyperblockDepth + 1,
+                  FalseBBI.HyperblockDepth + 1});
+    bool CanNestMore = BBI.HyperblockBBCount < MaxHyperblockBBs &&
+                       BBI.HyperblockDepth < MaxHyperblockNestingDepth;
+    BBI.IsDone = !CanNestMore;
+    BBI.IsAnalyzed = false;
+    // Only mark merged arms done if they have no remaining external preds.
+    if (TrueBBI.BB->pred_empty())
+      TrueBBI.IsDone = true;
+    else
+      TrueBBI.IsAnalyzed = false;
+    if (FalseBBI.BB->pred_empty())
+      FalseBBI.IsDone = true;
+    else
+      FalseBBI.IsAnalyzed = false;
+  } else {
+    BBI.IsDone = TrueBBI.IsDone = FalseBBI.IsDone = true;
+  }
   InvalidatePreds(*BBI.BB);
 
   // FIXME: Must maintain LiveIns.
   return true;
 }
+
 
 static bool MaySpeculate(const MachineInstr &MI,
                          SmallSet<MCRegister, 4> &LaterRedefs) {
@@ -2137,8 +2471,16 @@ void IfConverterImpl::PredicateBlock(BBInfo &BBI, MachineBasicBlock::iterator E,
   bool AnyUnpred = false;
   bool MaySpec = LaterRedefs != nullptr;
   for (MachineInstr &I : make_range(BBI.BB->begin(), E)) {
-    if (I.isDebugInstr() || TII->isPredicated(I))
+    if (I.isDebugInstr())
       continue;
+    if (TII->isPredicated(I)) {
+      if (EnableHyperblock) {
+        MaySpec = false;
+        UpdatePredRedefs(I, Redefs, /*Deduplicate=*/true,
+                         /*SkipImplicitUses=*/TII->isUncondPredicateDef(I));
+      }
+      continue;
+    }
     // It may be possible not to predicate an instruction if it's the 'true'
     // side of a diamond and the 'false' side may re-define the instruction's
     // defs.
@@ -2164,7 +2506,9 @@ void IfConverterImpl::PredicateBlock(BBInfo &BBI, MachineBasicBlock::iterator E,
 
     // If the predicated instruction now redefines a register as the result of
     // if-conversion, add an implicit kill.
-    UpdatePredRedefs(I, Redefs);
+    UpdatePredRedefs(
+        I, Redefs, /*Deduplicate=*/EnableHyperblock,
+        /*SkipImplicitUses=*/EnableHyperblock && TII->isUncondPredicateDef(I));
   }
 
   BBI.Predicate.append(Cond.begin(), Cond.end());
@@ -2191,6 +2535,8 @@ void IfConverterImpl::CopyAndPredicateBlock(
       break;
 
     MachineInstr *MI = MF.CloneMachineInstr(&I);
+    if (EnableHyperblock)
+      MI->clearKillInfo();
     // Make a copy of the call info.
     if (I.isCandidateForAdditionalCallInfo())
       MF.copyAdditionalCallInfo(&I, MI);
@@ -2217,7 +2563,10 @@ void IfConverterImpl::CopyAndPredicateBlock(
 
     // If the predicated instruction now redefines a register as the result of
     // if-conversion, add an implicit kill.
-    UpdatePredRedefs(*MI, Redefs);
+    UpdatePredRedefs(
+        *MI, Redefs, /*Deduplicate=*/EnableHyperblock,
+        /*SkipImplicitUses=*/EnableHyperblock &&
+            TII->isUncondPredicateDef(*MI));
   }
 
   if (!IgnoreBr) {
@@ -2379,6 +2728,7 @@ void IfConverterImpl::MergeBlocks(BBInfo &ToBBI, BBInfo &FromBBI,
   FromBBI.IsAnalyzed = false;
 }
 
+
 FunctionPass *llvm::createIfConverterLegacyPass(
     std::function<bool(const MachineFunction &)> Ftor) {
   return new IfConverterLegacy(std::move(Ftor));
@@ -2428,3 +2778,6 @@ PreservedAnalyses IfConverterPass::run(MachineFunction &MF,
     return PreservedAnalyses::all();
   return getMachineFunctionPassPreservedAnalyses();
 }
+
+void llvm::ifcvt::noteHyperblockPredCall() { ++NumHyperblockPredCalls; }
+void llvm::ifcvt::noteHyperblockNested() { ++NumHyperblockNested; }
