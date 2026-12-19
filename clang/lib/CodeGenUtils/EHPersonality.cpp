@@ -39,10 +39,18 @@ const EHPersonality EHPersonality::GNUstep_ObjC = {
     "__gnustep_objc_personality_v0", nullptr};
 const EHPersonality EHPersonality::MSVC_except_handler = {"_except_handler3",
                                                           nullptr};
+const EHPersonality EHPersonality::MSVC_except_handler_noexcept = {
+    "_except_handler3_noexcept", nullptr};
 const EHPersonality EHPersonality::MSVC_C_specific_handler = {
     "__C_specific_handler", nullptr};
+const EHPersonality EHPersonality::MSVC_C_specific_handler_noexcept = {
+    "__C_specific_handler_noexcept", nullptr};
+const EHPersonality EHPersonality::MSVC_CxxFrameHandler = {
+    "__CxxFrameHandler", nullptr};
 const EHPersonality EHPersonality::MSVC_CxxFrameHandler3 = {
     "__CxxFrameHandler3", nullptr};
+const EHPersonality EHPersonality::MSVC_CxxFrameHandler4 = {
+    "__CxxFrameHandler4", nullptr};
 const EHPersonality EHPersonality::GNU_Wasm_CPlusPlus = {
     "__gxx_wasm_personality_v0", nullptr};
 const EHPersonality EHPersonality::XL_CPlusPlus = {"__xlcxx_personality_v1",
@@ -51,10 +59,17 @@ const EHPersonality EHPersonality::ZOS_CPlusPlus = {"__zos_cxx_personality_v2",
                                                     nullptr};
 
 static const EHPersonality &getCPersonality(const TargetInfo &Target,
-                                            const CodeGenOptions &CGOpts) {
+                                            const CodeGenOptions &CGOpts,
+                                            const LangOptions &LangOpts) {
   const llvm::Triple &T = Target.getTriple();
-  if (T.isWindowsMSVCEnvironment())
+  if (T.isWindowsMSVCEnvironment()) {
+    if (T.getArch() == llvm::Triple::x86 && LangOpts.isCompatibleWithMSVC() &&
+        !LangOpts.isCompatibleWithMSVC(LangOptions::MSVC2005))
+      return EHPersonality::MSVC_CxxFrameHandler;
+    if (T.getArch() == llvm::Triple::x86_64 && CGOpts.MSVCCXXEH4)
+      return EHPersonality::MSVC_CxxFrameHandler4;
     return EHPersonality::MSVC_CxxFrameHandler3;
+  }
   if (CGOpts.hasSjLjExceptions())
     return EHPersonality::GNU_C_SJLJ;
   if (CGOpts.hasDWARFExceptions())
@@ -69,13 +84,13 @@ static const EHPersonality &getObjCPersonality(const TargetInfo &Target,
                                                const LangOptions &L) {
   const llvm::Triple &T = Target.getTriple();
   if (T.isWindowsMSVCEnvironment())
-    return EHPersonality::MSVC_CxxFrameHandler3;
+    return getCPersonality(Target, CGOpts, L);
   if (T.isWasm())
     return EHPersonality::GNU_Wasm_CPlusPlus;
 
   switch (L.ObjCRuntime.getKind()) {
   case ObjCRuntime::FragileMacOSX:
-    return getCPersonality(Target, CGOpts);
+    return getCPersonality(Target, CGOpts, L);
   case ObjCRuntime::MacOSX:
   case ObjCRuntime::iOS:
   case ObjCRuntime::WatchOS:
@@ -98,10 +113,11 @@ static const EHPersonality &getObjCPersonality(const TargetInfo &Target,
 }
 
 const EHPersonality &getCXXEHPersonality(const TargetInfo &Target,
-                                         const CodeGenOptions &CGOpts) {
+                                         const CodeGenOptions &CGOpts,
+                                         const LangOptions &LangOpts) {
   const llvm::Triple &T = Target.getTriple();
   if (T.isWindowsMSVCEnvironment())
-    return EHPersonality::MSVC_CxxFrameHandler3;
+    return getCPersonality(Target, CGOpts, LangOpts);
   if (T.isOSAIX())
     return EHPersonality::XL_CPlusPlus;
   if (CGOpts.hasSjLjExceptions())
@@ -124,7 +140,7 @@ static const EHPersonality &getObjCXXPersonality(const TargetInfo &Target,
                                                  const LangOptions &L) {
   auto Triple = Target.getTriple();
   if (Triple.isWindowsMSVCEnvironment())
-    return EHPersonality::MSVC_CxxFrameHandler3;
+    return getCPersonality(Target, CGOpts, L);
   if (Triple.isWasm())
     return EHPersonality::GNU_Wasm_CPlusPlus;
 
@@ -132,7 +148,7 @@ static const EHPersonality &getObjCXXPersonality(const TargetInfo &Target,
   // In the fragile ABI, just use C++ exception handling and hope
   // they're not doing crazy exception mixing.
   case ObjCRuntime::FragileMacOSX:
-    return getCXXEHPersonality(Target, CGOpts);
+    return getCXXEHPersonality(Target, CGOpts, L);
 
   // The ObjC personality defers to the C++ personality for non-ObjC
   // handlers.  Unlike the C++ case, we use the same personality
@@ -156,10 +172,54 @@ static const EHPersonality &getObjCXXPersonality(const TargetInfo &Target,
   llvm_unreachable("bad runtime kind");
 }
 
-static const EHPersonality &getSEHPersonalityMSVC(const llvm::Triple &T) {
+/// Return true if \p Target and \p LangOpts support MSVC 2017+ (vcruntime140)
+/// metadata-based noexcept enforcement (FI_EHNOEXCEPT_FLAG / *_noexcept SEH).
+static bool supportsMSVCNoexceptMetadata(const TargetInfo &Target,
+                                         const LangOptions &LangOpts) {
+  const llvm::Triple &T = Target.getTriple();
+  if (!T.isWindowsMSVCEnvironment())
+    return false;
+  if (!T.isX86() && !T.isAArch64() && !T.isARM() && !T.isThumb())
+    return false;
+  return !LangOpts.isCompatibleWithMSVC() ||
+         LangOpts.isCompatibleWithMSVC(LangOptions::MSVC2017);
+}
+
+bool useMSVCNoexceptEHMetadata(const TargetInfo &Target,
+                               const LangOptions &LangOpts,
+                               const EHPersonality &Personality) {
+  if (&Personality == &EHPersonality::MSVC_CxxFrameHandler4 ||
+      &Personality == &EHPersonality::MSVC_C_specific_handler_noexcept ||
+      &Personality == &EHPersonality::MSVC_except_handler_noexcept)
+    return true;
+  if (&Personality == &EHPersonality::MSVC_CxxFrameHandler3)
+    return supportsMSVCNoexceptMetadata(Target, LangOpts);
+  return false;
+}
+
+static bool isMSVCSEHNoexceptFunction(const TargetInfo &Target,
+                                      const LangOptions &LangOpts,
+                                      const FunctionDecl *FD) {
+  if (!FD || !LangOpts.CXXExceptions ||
+      !supportsMSVCNoexceptMetadata(Target, LangOpts))
+    return false;
+  const auto *Proto = FD->getType()->getAs<FunctionProtoType>();
+  if (!Proto || Proto->canThrow() != CT_Cannot)
+    return false;
+  ExceptionSpecificationType EST = Proto->getExceptionSpecType();
+  return EST != EST_NoThrow && (EST != EST_DynamicNone || LangOpts.CPlusPlus17);
+}
+
+static const EHPersonality &getSEHPersonalityMSVC(const TargetInfo &Target,
+                                                  const LangOptions &LangOpts,
+                                                  const FunctionDecl *FD) {
+  const llvm::Triple &T = Target.getTriple();
+  bool Noexcept = isMSVCSEHNoexceptFunction(Target, LangOpts, FD);
   if (T.getArch() == llvm::Triple::x86)
-    return EHPersonality::MSVC_except_handler;
-  return EHPersonality::MSVC_C_specific_handler;
+    return Noexcept ? EHPersonality::MSVC_except_handler_noexcept
+                    : EHPersonality::MSVC_except_handler;
+  return Noexcept ? EHPersonality::MSVC_C_specific_handler_noexcept
+                  : EHPersonality::MSVC_C_specific_handler;
 }
 
 const EHPersonality &getEHPersonality(const TargetInfo &Target,
@@ -168,13 +228,13 @@ const EHPersonality &getEHPersonality(const TargetInfo &Target,
                                       const FunctionDecl *FD) {
   // Functions using SEH get an SEH personality.
   if (FD && FD->usesSEHTry())
-    return getSEHPersonalityMSVC(Target.getTriple());
+    return getSEHPersonalityMSVC(Target, LangOpts, FD);
 
   if (LangOpts.ObjC)
     return LangOpts.CPlusPlus ? getObjCXXPersonality(Target, CGOpts, LangOpts)
                               : getObjCPersonality(Target, CGOpts, LangOpts);
-  return LangOpts.CPlusPlus ? getCXXEHPersonality(Target, CGOpts)
-                            : getCPersonality(Target, CGOpts);
+  return LangOpts.CPlusPlus ? getCXXEHPersonality(Target, CGOpts, LangOpts)
+                            : getCPersonality(Target, CGOpts, LangOpts);
 }
 
 } // namespace clang::CodeGenUtils

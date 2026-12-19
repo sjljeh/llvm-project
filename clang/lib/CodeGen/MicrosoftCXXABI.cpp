@@ -958,6 +958,40 @@ void MicrosoftCXXABI::emitRethrow(CodeGenFunction &CGF, bool isNoReturn) {
     CGF.EmitRuntimeCallOrInvoke(Fn, Args);
 }
 
+static std::optional<CharUnits>
+getMaxGuaranteedWinEHCatchObjAlign(const llvm::Triple &TT) {
+  // On Win64 (x86-64/ARM64/ARM64EC) and Windows ARM32, C++ EH catch objects
+  // are placed at fixed offsets from the unrealigned EstablisherFrame
+  // (guaranteed 16-byte aligned on Win64/ARM64, 8-byte aligned on ARM32).
+  // x86-32 places EHRegistrationNode inside the dynamically realigned frame.
+  if (TT.isX86_64() || TT.isAArch64())
+    return CharUnits::fromQuantity(16);
+  if (TT.isARM() || TT.isThumb())
+    return CharUnits::fromQuantity(8);
+  return std::nullopt;
+}
+
+static void emitCopyIntoCatchParam(CodeGenFunction &CGF, Address DstAddr,
+                                   Address SrcAddr, QualType UnqualCatchType,
+                                   SourceLocation Loc) {
+  LValue DstLV = CGF.MakeAddrLValue(DstAddr, UnqualCatchType);
+  LValue SrcLV = CGF.MakeAddrLValue(SrcAddr, UnqualCatchType);
+  switch (CGF.getEvaluationKind(UnqualCatchType)) {
+  case TEK_Scalar:
+    CGF.EmitStoreOfScalar(CGF.EmitLoadOfScalar(SrcLV, Loc), DstLV,
+                          /*isInit=*/true);
+    break;
+  case TEK_Complex:
+    CGF.EmitStoreOfComplex(CGF.EmitLoadOfComplex(SrcLV, Loc), DstLV,
+                           /*isInit=*/true);
+    break;
+  case TEK_Aggregate:
+    CGF.EmitAggregateCopy(DstLV, SrcLV, UnqualCatchType,
+                          AggValueSlot::DoesNotOverlap);
+    break;
+  }
+}
+
 void MicrosoftCXXABI::emitBeginCatch(CodeGenFunction &CGF,
                                      const CXXCatchStmt *S) {
   // In the MS ABI, the runtime handles the copy, and the catch handler is
@@ -972,6 +1006,77 @@ void MicrosoftCXXABI::emitBeginCatch(CodeGenFunction &CGF,
   // emit an alloca to the object.
   if (!CatchParam || !CatchParam->getDeclName()) {
     CGF.EHStack.pushCleanup<CatchRetScope>(NormalCleanup, CPI);
+    return;
+  }
+
+  QualType CatchType = CatchParam->getType();
+  std::optional<CharUnits> MaxCatchAlign =
+      getMaxGuaranteedWinEHCatchObjAlign(CGM.getTarget().getTriple());
+  if (MaxCatchAlign && !CatchType->isReferenceType() &&
+      getContext().getDeclAlign(CatchParam) > *MaxCatchAlign) {
+    // WinEH fixed catch slots live off the unrealigned EstablisherFrame, so an
+    // overaligned catch-by-value object cannot be placed there directly without
+    // violating alignment (faulting aligned SIMD accesses/copy-ctors and lying
+    // to IR alignment analyses).
+    CodeGenFunction::AutoVarEmission var = CGF.EmitAutoVarAlloca(*CatchParam);
+    Address ParamAddr = var.getObjectAddress(CGF);
+    QualType UnqualCatchType = CatchType.getUnqualifiedType();
+    llvm::Type *LLVMCatchTy = CGF.ConvertTypeForMem(UnqualCatchType);
+    if (!CatchType->getPointeeType().isNull() && !CatchParam->getInit()) {
+      // For pointer and member-pointer types, HandlerType::adjectives encodes
+      // the *pointee* cv-qualifiers (HT_IsConst/HT_IsVolatile), so ORing them
+      // would illegally match const/volatile pointees. Catch by value into a
+      // naturally-aligned temp slot with unmodified flags, then copy into the
+      // overaligned local.
+      Address CatchTempAddr = CGF.CreateTempAlloca(
+          LLVMCatchTy, *MaxCatchAlign, "catch.temp");
+      CPI->setArgOperand(2, CatchTempAddr.emitRawPointer(CGF));
+      CGF.EHStack.pushCleanup<CatchRetScope>(NormalCleanup, CPI);
+      emitCopyIntoCatchParam(CGF, ParamAddr, CatchTempAddr, UnqualCatchType,
+                             S->getBeginLoc());
+      CGF.EmitAutoVarCleanups(var);
+      return;
+    }
+
+    // Catch non-pointer overaligned values by const volatile reference into a
+    // pointer-sized fixed slot, then copy/construct into the overaligned local
+    // inside the catch handler.
+    Address CatchPtrAddr = CGF.CreateTempAlloca(
+        CGF.DefaultPtrTy, CGF.getPointerAlign(), "catch.ptr");
+    uint32_t Flags =
+        cast<llvm::ConstantInt>(CPI->getArgOperand(1))->getZExtValue();
+    // HT_IsConst (1) | HT_IsVolatile (2) | HT_IsReference (8) preserves exact
+    // by-value exception matching while receiving a pointer to the matched
+    // subobject in CatchPtrAddr.
+    CPI->setArgOperand(1, CGF.Builder.getInt32(Flags | 1u | 2u | 8u));
+    CPI->setArgOperand(2, CatchPtrAddr.emitRawPointer(CGF));
+    CGF.EHStack.pushCleanup<CatchRetScope>(NormalCleanup, CPI);
+
+    llvm::Value *ThrownPtr =
+        CGF.Builder.CreateLoad(CatchPtrAddr, "catch.obj.ptr");
+    CharUnits SrcAlign =
+        std::min(getContext().getTypeAlignInChars(CatchType), *MaxCatchAlign);
+    if (const Expr *CopyExpr = CatchParam->getInit()) {
+      Address AdjustedExn(ThrownPtr, LLVMCatchTy, SrcAlign);
+      CodeGenFunction::OpaqueValueMapping Opaque(
+          CGF, OpaqueValueExpr::findInCopyConstruct(CopyExpr),
+          CGF.MakeAddrLValue(AdjustedExn, CatchType));
+      CGF.EHStack.pushTerminate();
+      CGF.EmitAggExpr(
+          CopyExpr,
+          AggValueSlot::forAddr(ParamAddr, Qualifiers(),
+                                AggValueSlot::IsNotDestructed,
+                                AggValueSlot::DoesNotNeedGCBarriers,
+                                AggValueSlot::IsNotAliased,
+                                AggValueSlot::DoesNotOverlap));
+      CGF.EHStack.popTerminate();
+      Opaque.pop();
+    } else {
+      Address SrcAddr(ThrownPtr, LLVMCatchTy, SrcAlign);
+      emitCopyIntoCatchParam(CGF, ParamAddr, SrcAddr, UnqualCatchType,
+                             S->getBeginLoc());
+    }
+    CGF.EmitAutoVarCleanups(var);
     return;
   }
 
