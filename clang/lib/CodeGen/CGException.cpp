@@ -65,7 +65,11 @@ llvm::FunctionCallee CodeGenModule::getTerminateFn() {
     name = "_ZSt9terminatev";
   } else if (getLangOpts().CPlusPlus &&
              getTarget().getCXXABI().isMicrosoft()) {
-    if (getLangOpts().isCompatibleWithMSVC(LangOptions::MSVC2015))
+    const llvm::Triple &T = getTarget().getTriple();
+    bool HasVCRuntime140 =
+        T.isX86() || T.isAArch64() || T.isARM() || T.isThumb();
+    if (HasVCRuntime140 &&
+        getLangOpts().isCompatibleWithMSVC(LangOptions::MSVC2015))
       name = "__std_terminate";
     else
       name = "?terminate@@YAXXZ";
@@ -2613,6 +2617,18 @@ static void emitSEHExceptionCodeSave(CodeGenFunction &CGF,
                                      SEHFrameChain *Chain,
                                      llvm::Value *EntryFP) {
   const llvm::Triple &Triple = CGF.CGM.getTarget().getTriple();
+  if (Triple.isOSWindows() && Triple.isIA64()) {
+    // Windows IA-64 __C_specific_handler passes ExceptionCode directly in arg 2
+    // (r34) and ExceptionPointers in arg 3 (r35).
+    CGF.SEHInfo = CGF.CurFn->getArg(3);
+    CGF.SEHCodeSlotStack.push_back(
+        CGF.CreateMemTempWithoutCast(CGF.getContext().IntTy, "__exception_code"));
+    llvm::Value *Code = CGF.CurFn->getArg(2);
+    if (Code->getType() != CGF.Int32Ty)
+      Code = CGF.Builder.CreateIntCast(Code, CGF.Int32Ty, /*isSigned=*/false);
+    CGF.Builder.CreateStore(Code, CGF.SEHCodeSlotStack.back());
+    return;
+  }
   if (Triple.getArch() != llvm::Triple::x86) {
     // On Win64, the info is passed as the first parameter to the filter.
     CGF.SEHInfo = &*CGF.CurFn->arg_begin();
@@ -2698,6 +2714,8 @@ CodeGenFunction::emitSEHFilterEntryFP(CGBuilderTy &EntryBuilder) {
         CGM.getIntrinsic(llvm::Intrinsic::frameaddress, AllocaInt8PtrTy),
         {EntryBuilder.getInt32(1)});
   }
+  if (Triple.isOSWindows() && Triple.isIA64())
+    return CurFn->getArg(0);
   if (Triple.isOSWindows() && Triple.isPPC32()) {
     assert(SEHHelper && SEHHelper->PPCFilterEntryFP &&
            "expected saved r2 entry FP in PPC32 SEH filter");
@@ -3177,7 +3195,24 @@ void CodeGenFunction::startOutlinedSEHHelper(CodeGenFunction &ParentCGF,
   const ImplicitParamDecl *AbnTermDecl = nullptr;
   const ImplicitParamDecl *FramePtrDecl = nullptr;
   const llvm::Triple &Triple = CGM.getTarget().getTriple();
-  if (Triple.getArch() != llvm::Triple::x86 || !IsFilter) {
+  if (IsFilter && Triple.isOSWindows() && Triple.isIA64()) {
+    Args.push_back(ImplicitParamDecl::Create(
+        getContext(), /*DC=*/nullptr, StartLoc,
+        &getContext().Idents.get("frame_pointer"), getContext().VoidPtrTy,
+        ImplicitParamKind::Other));
+    Args.push_back(ImplicitParamDecl::Create(
+        getContext(), /*DC=*/nullptr, StartLoc,
+        &getContext().Idents.get("bsp_frame_pointer"), getContext().VoidPtrTy,
+        ImplicitParamKind::Other));
+    Args.push_back(ImplicitParamDecl::Create(
+        getContext(), /*DC=*/nullptr, StartLoc,
+        &getContext().Idents.get("exception_code"),
+        getContext().UnsignedLongTy, ImplicitParamKind::Other));
+    Args.push_back(ImplicitParamDecl::Create(
+        getContext(), /*DC=*/nullptr, StartLoc,
+        &getContext().Idents.get("exception_pointers"), getContext().VoidPtrTy,
+        ImplicitParamKind::Other));
+  } else if (Triple.getArch() != llvm::Triple::x86 || !IsFilter) {
     if (IsFilter) {
       Args.push_back(ImplicitParamDecl::Create(
           getContext(), /*DC=*/nullptr, StartLoc,

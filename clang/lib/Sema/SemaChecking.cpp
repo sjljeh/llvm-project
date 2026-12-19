@@ -43,6 +43,7 @@
 #include "clang/Basic/AddressSpaces.h"
 #include "clang/Basic/BuiltinTraits.h"
 #include "clang/Basic/Diagnostic.h"
+#include "clang/Basic/TargetBuiltins.h"
 #include "clang/Basic/DiagnosticSema.h"
 #include "clang/Basic/IdentifierTable.h"
 #include "clang/Basic/LLVM.h"
@@ -2476,6 +2477,70 @@ CheckBuiltinTargetInSupported(Sema &S, CallExpr *TheCall,
 static void CheckNonNullArgument(Sema &S, const Expr *ArgExpr,
                                  SourceLocation CallSiteLoc);
 
+static bool CheckIA64BuiltinFunctionCall(Sema &S, unsigned BuiltinID,
+                                         CallExpr *TheCall) {
+  switch (BuiltinID) {
+  default:
+    return false;
+  case IA64::BI__getReg:
+  case IA64::BI__setReg: {
+    if (TheCall->getNumArgs() < 1)
+      return false;
+    llvm::APSInt Result;
+    return S.BuiltinConstantArg(TheCall, 0, Result);
+  }
+  case IA64::BI__break:
+    if (TheCall->getNumArgs() < 1)
+      return false;
+    return S.BuiltinConstantArgRange(TheCall, 0, 0, 0x1FFFFF);
+  case IA64::BI__rsm:
+  case IA64::BI__ssm:
+  case IA64::BI__rum:
+  case IA64::BI__sum:
+    if (TheCall->getNumArgs() < 1)
+      return false;
+    return S.BuiltinConstantArgRange(TheCall, 0, 0, 0xFFFFFF);
+  case IA64::BI__lfetch:
+  case IA64::BI__lfetchfault:
+  case IA64::BI__lfetch_excl:
+  case IA64::BI__lfetchfault_excl:
+    if (TheCall->getNumArgs() < 1)
+      return false;
+    return S.BuiltinConstantArgRange(TheCall, 0, 0, 3);
+  case IA64::BI__builtin_ia64_fetchadd4_acq:
+  case IA64::BI__builtin_ia64_fetchadd4_rel:
+  case IA64::BI__builtin_ia64_fetchadd8_acq:
+  case IA64::BI__builtin_ia64_fetchadd8_rel: {
+    if (TheCall->getNumArgs() < 2)
+      return false;
+    Expr *Arg = TheCall->getArg(1);
+    if (S.isConstantEvaluatedContext() || Arg->isTypeDependent() ||
+        Arg->isValueDependent())
+      return false;
+    llvm::APSInt Result;
+    if (S.BuiltinConstantArg(TheCall, 1, Result))
+      return true;
+    int64_t Val = Result.getSExtValue();
+    switch (Val) {
+    case -16:
+    case -8:
+    case -4:
+    case -1:
+    case 1:
+    case 4:
+    case 8:
+    case 16:
+      return false;
+    default:
+      S.Diag(Arg->getBeginLoc(), diag::err_argument_invalid_range)
+          << llvm::toString(Result, 10) << "-16" << "16"
+          << Arg->getSourceRange();
+      return true;
+    }
+  }
+  }
+}
+
 bool Sema::CheckTSBuiltinFunctionCall(const TargetInfo &TI, unsigned BuiltinID,
                                       CallExpr *TheCall) {
   switch (TI.getTriple().getArch()) {
@@ -2499,6 +2564,8 @@ bool Sema::CheckTSBuiltinFunctionCall(const TargetInfo &TI, unsigned BuiltinID,
     return DirectX().CheckDirectXBuiltinFunctionCall(BuiltinID, TheCall);
   case llvm::Triple::hexagon:
     return Hexagon().CheckHexagonBuiltinFunctionCall(BuiltinID, TheCall);
+  case llvm::Triple::ia64:
+    return CheckIA64BuiltinFunctionCall(*this, BuiltinID, TheCall);
   case llvm::Triple::mips:
   case llvm::Triple::mipsel:
   case llvm::Triple::mips64:
@@ -3406,6 +3473,19 @@ Sema::CheckBuiltinFunctionCall(FunctionDecl *FDecl, unsigned BuiltinID,
     case llvm::Triple::thumb:
       if (BuiltinVAStartARMMicrosoft(TheCall))
         return ExprError();
+      break;
+    case llvm::Triple::ia64:
+      if (TheCall->isTypeDependent() || TheCall->isValueDependent() ||
+          llvm::any_of(TheCall->arguments(), [](const Expr *Arg) {
+            return Arg->isTypeDependent() || Arg->isValueDependent();
+          }))
+        break;
+      if (TheCall->getNumArgs() >= 3) {
+        if (BuiltinVAStartARMMicrosoft(TheCall))
+          return ExprError();
+      } else if (BuiltinVAStart(BuiltinID, TheCall)) {
+        return ExprError();
+      }
       break;
     default:
       if (BuiltinVAStart(BuiltinID, TheCall))
