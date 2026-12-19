@@ -1105,7 +1105,8 @@ bool BranchFolder::TailMergeBlocks(MachineFunction &MF) {
   for (MachineBasicBlock &MBB : MF) {
     if (MergePotentials.size() == Opts->tail_merge_threshold)
       break;
-    if (!TriedMerging.count(&MBB) && MBB.succ_empty())
+    if ((TriedMerging.empty() || !TriedMerging.count(&MBB)) &&
+        MBB.succ_empty())
       MergePotentials.push_back(MergePotentialsElt(HashEndOfMBB(MBB), &MBB,
                                                    MBB.findBranchDebugLoc()));
   }
@@ -1139,10 +1140,11 @@ bool BranchFolder::TailMergeBlocks(MachineFunction &MF) {
   // a compile-time infinite loop repeatedly doing and undoing the same
   // transformations.)
 
+  SmallPtrSet<MachineBasicBlock *, 8> UniquePreds;
   for (MachineFunction::iterator I = std::next(MF.begin()), E = MF.end();
        I != E; ++I) {
     if (I->pred_size() < 2) continue;
-    SmallPtrSet<MachineBasicBlock *, 8> UniquePreds;
+    UniquePreds.clear();
     MachineBasicBlock *IBB = &*I;
     MachineBasicBlock *PredBB = &*std::prev(I);
     MergePotentials.clear();
@@ -1168,7 +1170,7 @@ bool BranchFolder::TailMergeBlocks(MachineFunction &MF) {
       if (MergePotentials.size() == Opts->tail_merge_threshold)
         break;
 
-      if (TriedMerging.count(PBB))
+      if (!TriedMerging.empty() && TriedMerging.count(PBB))
         continue;
 
       // Skip blocks that loop to themselves, can't tail merge these.
@@ -1411,6 +1413,31 @@ static bool areConditionalsEqual(ArrayRef<MachineOperand> CurCond,
                      });
 }
 
+/// Equivalent to MBB.canFallThrough(), reusing an already-computed
+/// TII->analyzeBranch() result to avoid redundant branch scans.
+static bool canFallThroughFromBranch(MachineBasicBlock &MBB, bool UnAnalyzable,
+                                     const MachineBasicBlock *TBB,
+                                     const MachineBasicBlock *FBB,
+                                     ArrayRef<MachineOperand> Cond,
+                                     const TargetInstrInfo *TII) {
+  MachineFunction::iterator Fallthrough = MBB.getIterator();
+  ++Fallthrough;
+  if (Fallthrough == MBB.getParent()->end())
+    return false;
+  if (!MBB.isSuccessor(&*Fallthrough))
+    return false;
+  if (UnAnalyzable)
+    return MBB.empty() || !MBB.back().isBarrier() ||
+           TII->isPredicated(MBB.back());
+  if (!TBB)
+    return true;
+  if (TBB == &*Fallthrough || FBB == &*Fallthrough)
+    return true;
+  if (Cond.empty())
+    return false;
+  return FBB == nullptr;
+}
+
 bool BranchFolder::OptimizeBlock(MachineBasicBlock *MBB) {
   bool MadeChange = false;
   MachineFunction &MF = *MBB->getParent();
@@ -1575,8 +1602,9 @@ ReoptimizeBlock:
     // instruction that is exactly identical to the terminator in the previous
     // block, we can remove this block.
     if (MBB->getFirstNonDebugInstr() == MBB->getLastNonDebugInstr() &&
-        PrevBB.canFallThrough() && CurTBB == PriorTBB &&
-        areConditionalsEqual(CurCond, PriorCond)) {
+        canFallThroughFromBranch(PrevBB, PriorUnAnalyzable, PriorTBB, PriorFBB,
+                                 PriorCond, TII) &&
+        CurTBB == PriorTBB && areConditionalsEqual(CurCond, PriorCond)) {
       // We remove the branch from the previous basic block rather than this
       // one in case there are other blocks that specifically branch to this
       // one.
@@ -1597,7 +1625,8 @@ ReoptimizeBlock:
     // the assert condition out of the loop body.
     if (EnableBasicBlockReordering && MBB->succ_empty() && !PriorCond.empty() &&
         !PriorFBB && MachineFunction::iterator(PriorTBB) == FallThrough &&
-        !MBB->canFallThrough()) {
+        !canFallThroughFromBranch(*MBB, CurUnAnalyzable, CurTBB, CurFBB,
+                                  CurCond, TII)) {
       bool DoTransform = true;
 
       // We have to be careful that the succs of PredBB aren't both no-successor
@@ -1712,7 +1741,8 @@ ReoptimizeBlock:
       // falls through into MBB and we can't understand the prior block's branch
       // condition.
       if (MBB->empty()) {
-        bool PredHasNoFallThrough = !PrevBB.canFallThrough();
+        bool PredHasNoFallThrough = !canFallThroughFromBranch(
+            PrevBB, PriorUnAnalyzable, PriorTBB, PriorFBB, PriorCond, TII);
         if (PredHasNoFallThrough || !PriorUnAnalyzable ||
             !PrevBB.isSuccessor(MBB)) {
           // If the prior block falls through into us, turn it into an
@@ -1780,6 +1810,11 @@ ReoptimizeBlock:
             ++NumBranchOpts;
             MadeChange = true;
             if (!HasBranchToSelf) return MadeChange;
+            // PrevBB may have been rewritten as one of MBB's predecessors.
+            PriorTBB = PriorFBB = nullptr;
+            PriorCond.clear();
+            PriorUnAnalyzable =
+                TII->analyzeBranch(PrevBB, PriorTBB, PriorFBB, PriorCond, true);
           }
         }
       }
@@ -1792,24 +1827,31 @@ ReoptimizeBlock:
   // If the prior block doesn't fall through into this block, and if this
   // block doesn't fall through into some other block, see if we can find a
   // place to move this block where a fall-through will happen.
-  if (EnableBasicBlockReordering && !PrevBB.canFallThrough()) {
+  if (EnableBasicBlockReordering &&
+      !canFallThroughFromBranch(PrevBB, PriorUnAnalyzable, PriorTBB, PriorFBB,
+                                PriorCond, TII)) {
     // Now we know that there was no fall-through into this block, check to
     // see if it has a fall-through into its successor.
-    bool CurFallsThru = MBB->canFallThrough();
+    bool CurFallsThru = canFallThroughFromBranch(*MBB, CurUnAnalyzable, CurTBB,
+                                                 CurFBB, CurCond, TII);
 
-    if (!MBB->isEHPad()) {
+    if (!MBB->isEHPad() && (!CurFallsThru || !CurTBB || !CurFBB)) {
       // Check all the predecessors of this block.  If one of them has no fall
       // throughs, and analyzeBranch thinks it _could_ fallthrough to this
       // block, move this block right after it.
       for (MachineBasicBlock *PredBB : MBB->predecessors()) {
-        // Analyze the branch at the end of the pred.
+        if (PredBB == MBB)
+          continue;
+        if (CurFallsThru && MBB->getNumber() < PredBB->getNumber())
+          continue;
+        // Analyze the branch at the end of the pred once and derive
+        // fall-through from the analyzed branch.
         MachineBasicBlock *PredTBB = nullptr, *PredFBB = nullptr;
         SmallVector<MachineOperand, 4> PredCond;
-        if (PredBB != MBB && !PredBB->canFallThrough() &&
-            !TII->analyzeBranch(*PredBB, PredTBB, PredFBB, PredCond, true) &&
+        if (!TII->analyzeBranch(*PredBB, PredTBB, PredFBB, PredCond, true) &&
             (PredTBB == MBB || PredFBB == MBB) &&
-            (!CurFallsThru || !CurTBB || !CurFBB) &&
-            (!CurFallsThru || MBB->getNumber() >= PredBB->getNumber())) {
+            !canFallThroughFromBranch(*PredBB, /*UnAnalyzable=*/false, PredTBB,
+                                      PredFBB, PredCond, TII)) {
           // If the current block doesn't fall through, just move it.
           // If the current block can fall through and does not end with a
           // conditional branch, we need to append an unconditional jump to
@@ -1875,12 +1917,8 @@ ReoptimizeBlock:
       // FallThrough->isInlineAsmBrIndirectTarget().
       // NOTE: Checking if PrevBB contains callbr is more precise, but much
       // more expensive.
-      MachineBasicBlock *PrevTBB = nullptr, *PrevFBB = nullptr;
-      SmallVector<MachineOperand, 4> PrevCond;
-
       if (FallThrough != MF.end() && !FallThrough->isEHPad() &&
-          !FallThrough->isInlineAsmBrIndirectTarget() &&
-          !TII->analyzeBranch(PrevBB, PrevTBB, PrevFBB, PrevCond, true) &&
+          !FallThrough->isInlineAsmBrIndirectTarget() && !PriorUnAnalyzable &&
           PrevBB.isSuccessor(&*FallThrough)) {
         MBB->moveAfter(&MF.back());
         MadeChange = true;

@@ -3510,6 +3510,10 @@ bool MachineBlockPlacement::run(MachineFunction &MF) {
     const unsigned TailMergeSize = TailDupSize + 1;
     BranchFolder BF(/*DefaultEnableTailMerge=*/true, /*CommonHoist=*/false,
                     *MBFI, *MBPI, PSI, TailMergeSize);
+    // Block placement rebuilds the block layout immediately after if tail
+    // merging makes any changes, so skip BranchFolder's own block reordering
+    // heuristics and avoid extra full-function fixed-point iterations.
+    BF.setBasicBlockReordering(false);
 
     if (BF.OptimizeFunction(MF, TII, MF.getSubtarget().getRegisterInfo(), MLI,
                             /*AfterPlacement=*/true)) {
