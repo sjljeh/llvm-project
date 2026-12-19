@@ -63,6 +63,8 @@ static const EHPersonality &getCPersonality(const TargetInfo &Target,
                                             const LangOptions &LangOpts) {
   const llvm::Triple &T = Target.getTriple();
   if (T.isWindowsMSVCEnvironment()) {
+    if (T.isMIPS())
+      return EHPersonality::MSVC_CxxFrameHandler;
     if (T.getArch() == llvm::Triple::x86 && LangOpts.isCompatibleWithMSVC() &&
         !LangOpts.isCompatibleWithMSVC(LangOptions::MSVC2005))
       return EHPersonality::MSVC_CxxFrameHandler;

@@ -125,6 +125,14 @@ public:
   WindowsMIPSTargetCodeGenInfo(CodeGenTypes &CGT, bool IsO32)
       : MIPSTargetCodeGenInfo(CGT, IsO32) {}
 
+  void setTargetAttributes(const Decl *D, llvm::GlobalValue *GV,
+                           CodeGen::CodeGenModule &CGM) const override {
+    MIPSTargetCodeGenInfo::setTargetAttributes(D, GV, CGM);
+    if (GV->isDeclaration())
+      return;
+    addStackProbeTargetAttributes(D, GV, CGM);
+  }
+
   void getDependentLibraryOption(llvm::StringRef Lib,
                                  llvm::SmallString<24> &Opt) const override {
     Opt = "/DEFAULTLIB:";

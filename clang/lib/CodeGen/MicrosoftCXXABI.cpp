@@ -964,9 +964,9 @@ getMaxGuaranteedWinEHCatchObjAlign(const llvm::Triple &TT) {
   // are placed at fixed offsets from the unrealigned EstablisherFrame
   // (guaranteed 16-byte aligned on Win64/ARM64, 8-byte aligned on ARM32).
   // x86-32 places EHRegistrationNode inside the dynamically realigned frame.
-  if (TT.isX86_64() || TT.isAArch64())
+  if (TT.isX86_64() || TT.isAArch64() || TT.isMIPS64())
     return CharUnits::fromQuantity(16);
-  if (TT.isARM() || TT.isThumb())
+  if (TT.isARM() || TT.isThumb() || TT.isMIPS32())
     return CharUnits::fromQuantity(8);
   return std::nullopt;
 }

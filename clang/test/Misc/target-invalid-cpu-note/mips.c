@@ -30,6 +30,7 @@
 // CHECK-SAME: {{^}}, r3000
 // CHECK-SAME: {{^}}, r6000
 // CHECK-SAME: {{^}}, r4000
+// CHECK-SAME: {{^}}, r4200
 // CHECK-SAME: {{^}}, r4400
 // CHECK-SAME: {{^}}, r4600
 // CHECK-SAME: {{^}}, orion
@@ -37,4 +38,5 @@
 // CHECK-SAME: {{^}}, vr4300
 // CHECK-SAME: {{^}}, loongson2e
 // CHECK-SAME: {{^}}, loongson2f
+// CHECK-SAME: {{^}}, r10000
 // CHECK-SAME: {{$}}

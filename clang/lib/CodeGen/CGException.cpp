@@ -2682,6 +2682,13 @@ Address CodeGenFunction::getOrCreateSEHVAListSlot() {
   return Slot;
 }
 
+/// Windows NT MIPS enters an SEH filter via a runtime helper whose
+/// registers hold (ExceptionPointers, FilterAddress, EstablisherFrame) in the
+/// first three argument registers.
+static bool sehFilterFrameIsThirdArg(const llvm::Triple &T) {
+  return T.isOSWindows() && T.isMIPS32();
+}
+
 llvm::Value *
 CodeGenFunction::emitSEHFilterEntryFP(CGBuilderTy &EntryBuilder) {
   const llvm::Triple &Triple = CGM.getTarget().getTriple();
@@ -2691,6 +2698,8 @@ CodeGenFunction::emitSEHFilterEntryFP(CGBuilderTy &EntryBuilder) {
         CGM.getIntrinsic(llvm::Intrinsic::frameaddress, AllocaInt8PtrTy),
         {EntryBuilder.getInt32(1)});
   }
+  if (sehFilterFrameIsThirdArg(Triple))
+    return CurFn->getArg(2);
   auto AI = CurFn->arg_begin();
   ++AI;
   return &*AI;
@@ -3147,6 +3156,11 @@ void CodeGenFunction::startOutlinedSEHHelper(CodeGenFunction &ParentCGF,
           getContext(), /*DC=*/nullptr, StartLoc,
           &getContext().Idents.get("exception_pointers"),
           getContext().VoidPtrTy, ImplicitParamKind::Other));
+      if (sehFilterFrameIsThirdArg(Triple))
+        Args.push_back(ImplicitParamDecl::Create(
+            getContext(), /*DC=*/nullptr, StartLoc,
+            &getContext().Idents.get("filter_address"), getContext().VoidPtrTy,
+            ImplicitParamKind::Other));
     } else {
       auto *AT = ImplicitParamDecl::Create(
           getContext(), /*DC=*/nullptr, StartLoc,
@@ -3323,6 +3337,11 @@ llvm::Function *CodeGenFunction::GenerateSEHLocalUnwindFunction() {
         getContext(), /*DC=*/nullptr, SourceLocation(),
         &getContext().Idents.get("exception_pointers"),
         getContext().VoidPtrTy, ImplicitParamKind::Other));
+    if (sehFilterFrameIsThirdArg(Triple))
+      Args.push_back(ImplicitParamDecl::Create(
+          getContext(), /*DC=*/nullptr, SourceLocation(),
+          &getContext().Idents.get("filter_address"), getContext().VoidPtrTy,
+          ImplicitParamKind::Other));
     Args.push_back(ImplicitParamDecl::Create(
         getContext(), /*DC=*/nullptr, SourceLocation(),
         &getContext().Idents.get("frame_pointer"), getContext().VoidPtrTy,
@@ -3530,7 +3549,8 @@ void CodeGenFunction::EnterSEHTryStmt(const SEHTryStmt &S) {
   llvm::Constant *C = ConstantEmitter(*this).tryEmitAbstract(
       Except->getFilterExpr(), getContext().IntTy);
   const llvm::Triple &Triple = CGM.getTarget().getTriple();
-  if (Triple.getArch() != llvm::Triple::x86 && C && C->isOneValue()) {
+  if (Triple.getArch() != llvm::Triple::x86 && !Triple.isMIPS() && C &&
+      C->isOneValue()) {
     CatchScope->setCatchAllHandler(0, createBasicBlock("__except"));
   } else {
     HelperCGF.SEHHelper =

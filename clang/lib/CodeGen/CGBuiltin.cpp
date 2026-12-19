@@ -1780,6 +1780,7 @@ static llvm::Value *EmitBitTestIntrinsic(CodeGenFunction &CGF,
 
 namespace {
 enum class MSVCSetJmpKind {
+  plain_setjmp,
   _setjmpex,
   _setjmp3,
   _setjmp
@@ -1788,16 +1789,18 @@ enum class MSVCSetJmpKind {
 
 /// MSVC handles setjmp a bit differently on different platforms. On 32-bit x86
 /// extra parameters can be passed as variadic arguments, but we always pass
-/// none. Everywhere else a frame value is passed: the stack pointer as it was
-/// on entry to the function for AArch64 and 32-bit Arm, and the frame address
-/// for the rest.
+/// none. On Windows MIPS, setjmp takes a single jmp_buf argument. Everywhere
+/// else a frame value is passed: the stack pointer as it was on entry to the
+/// function for AArch64 and 32-bit Arm, and the frame address for the rest.
 static RValue EmitMSVCRTSetJmp(CodeGenFunction &CGF, MSVCSetJmpKind SJKind,
                                const CallExpr *E) {
   llvm::Value *Arg1 = nullptr;
   llvm::Type *Arg1Ty = nullptr;
   StringRef Name;
   bool IsVarArg = false;
-  if (SJKind == MSVCSetJmpKind::_setjmp3) {
+  if (SJKind == MSVCSetJmpKind::plain_setjmp) {
+    Name = "setjmp";
+  } else if (SJKind == MSVCSetJmpKind::_setjmp3) {
     Name = "_setjmp3";
     Arg1Ty = CGF.Int32Ty;
     Arg1 = llvm::ConstantInt::get(CGF.IntTy, 0);
@@ -1821,7 +1824,9 @@ static RValue EmitMSVCRTSetJmp(CodeGenFunction &CGF, MSVCSetJmpKind SJKind,
   }
 
   // Mark the call site and declaration with ReturnsTwice.
-  llvm::Type *ArgTypes[2] = {CGF.Int8PtrTy, Arg1Ty};
+  SmallVector<llvm::Type *, 2> ArgTypes = {CGF.Int8PtrTy};
+  if (Arg1Ty)
+    ArgTypes.push_back(Arg1Ty);
   llvm::AttributeList ReturnsTwiceAttr = llvm::AttributeList::get(
       CGF.getLLVMContext(), llvm::AttributeList::FunctionIndex,
       llvm::Attribute::ReturnsTwice);
@@ -1831,7 +1836,9 @@ static RValue EmitMSVCRTSetJmp(CodeGenFunction &CGF, MSVCSetJmpKind SJKind,
 
   llvm::Value *Buf = CGF.Builder.CreateBitOrPointerCast(
       CGF.EmitScalarExpr(E->getArg(0)), CGF.Int8PtrTy);
-  llvm::Value *Args[] = {Buf, Arg1};
+  SmallVector<llvm::Value *, 2> Args = {Buf};
+  if (Arg1)
+    Args.push_back(Arg1);
   llvm::CallBase *CB = CGF.EmitRuntimeCallOrInvoke(SetJmpFn, Args);
   CB->setAttributes(ReturnsTwiceAttr);
   return RValue::get(CB);
@@ -6733,10 +6740,13 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
   case Builtin::BI_setjmp:
     if (getTarget().getTriple().isOSMSVCRT() && E->getNumArgs() == 1 &&
         E->getArg(0)->getType()->isPointerType()) {
-      if (getTarget().getTriple().getArch() == llvm::Triple::x86)
+      const llvm::Triple &T = getTarget().getTriple();
+      if (T.getArch() == llvm::Triple::x86)
         return EmitMSVCRTSetJmp(*this, MSVCSetJmpKind::_setjmp3, E);
-      else if (getTarget().getTriple().getArch() == llvm::Triple::aarch64)
+      else if (T.getArch() == llvm::Triple::aarch64)
         return EmitMSVCRTSetJmp(*this, MSVCSetJmpKind::_setjmpex, E);
+      else if (T.getArch() == llvm::Triple::mipsel)
+        return EmitMSVCRTSetJmp(*this, MSVCSetJmpKind::plain_setjmp, E);
       return EmitMSVCRTSetJmp(*this, MSVCSetJmpKind::_setjmp, E);
     }
     break;
