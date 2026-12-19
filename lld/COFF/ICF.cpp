@@ -303,11 +303,34 @@ void ICF::run() {
   llvm::TimeTraceScope timeScope("ICF");
   ScopedTimer t(ctx.icfTimer);
 
+  // Exclude COMDAT code chunks referenced by non-associative .pdata entries
+  // from ICF so two distinct non-associative RUNTIME_FUNCTION records cannot
+  // collapse onto the same StartAddress with conflicting unwind info.
+  DenseSet<const SectionChunk *> nonAssocPdataTargets;
+  for (Chunk *c : ctx.driver.getChunks()) {
+    auto *sc = dyn_cast<SectionChunk>(c);
+    if (!sc || !sc->live ||
+        sc->selection == llvm::COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE)
+      continue;
+    if (sc->getSectionName().split('$').first != ".pdata")
+      continue;
+    for (const coff_relocation &r : sc->getRelocs()) {
+      if (auto *d = dyn_cast_or_null<DefinedRegular>(
+              sc->file->getSymbol(r.SymbolTableIndex))) {
+        if (SectionChunk *target = d->getChunk()) {
+          if (target->getOutputCharacteristics() &
+              llvm::COFF::IMAGE_SCN_MEM_EXECUTE)
+            nonAssocPdataTargets.insert(target);
+        }
+      }
+    }
+  }
+
   // Collect only mergeable sections and group by hash value.
   uint32_t nextId = 1;
   for (Chunk *c : ctx.driver.getChunks()) {
     if (auto *sc = dyn_cast<SectionChunk>(c)) {
-      if (isEligible(sc)) {
+      if (isEligible(sc) && !nonAssocPdataTargets.contains(sc)) {
         // Candidates hold their index, tagged with the MSB, until hashing
         // completes.
         sc->eqClass[0] = chunks.size() | (1U << 31);
