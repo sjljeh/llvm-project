@@ -12555,7 +12555,13 @@ bool ARMAsmParser::parseDirectiveSEHAllocStack(SMLoc L, bool Wide) {
   int64_t Size;
   if (parseImmExpr(Size))
     return true;
-  getTargetStreamer().emitARMWinCFIAllocStack(Size, Wide);
+  if (Size < 0 || (Size & 3) != 0)
+    return Error(L,
+                 "stack allocation size must be a non-negative multiple of 4");
+  if (Size / 4 > 0xffffff)
+    return Error(L, "stack allocation size exceeds ARMNT 24-bit unwind limit");
+  getTargetStreamer().emitARMWinCFIAllocStack(static_cast<unsigned>(Size),
+                                              Wide);
   return false;
 }
 

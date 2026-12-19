@@ -1104,11 +1104,17 @@ void MCStreamer::emitWinCFISetFrame(MCRegister Register, unsigned Offset,
     if (CurFrame->Version < 3)
       return getContext().reportError(
           Loc, ".seh_setframe inside epilog requires unwind v3");
+    if (Inst.Register > 15)
+      return getContext().reportError(
+          Loc, "frame register must fit in 4 bits (r16-r31 unsupported)");
     CurrentWinEpilog->Instructions.push_back(Inst);
   } else {
     if (checkUnwindV3ExtendedReg(getContext(), Inst, CurFrame->Version, Loc,
                                  ".seh_setframe"))
       return;
+    if (Inst.Register > 15)
+      return getContext().reportError(
+          Loc, "frame register must fit in 4 bits (r16-r31 unsupported)");
     CurFrame->LastFrameInst = CurFrame->Instructions.size();
     CurFrame->Instructions.push_back(Inst);
   }
@@ -1181,11 +1187,17 @@ void MCStreamer::emitWinCFISaveXMM(MCRegister Register, unsigned Offset,
     if (CurFrame->Version < 3)
       return getContext().reportError(
           Loc, ".seh_savexmm inside epilog requires unwind v3");
+    if (Inst.Register > 15)
+      return getContext().reportError(
+          Loc, "saved XMM register must fit in 4 bits (xmm16-xmm31 unsupported)");
     CurrentWinEpilog->Instructions.push_back(Inst);
   } else {
     if (checkUnwindV3ExtendedReg(getContext(), Inst, CurFrame->Version, Loc,
                                  ".seh_savexmm"))
       return;
+    if (Inst.Register > 15)
+      return getContext().reportError(
+          Loc, "saved XMM register must fit in 4 bits (xmm16-xmm31 unsupported)");
     CurFrame->Instructions.push_back(Inst);
   }
 }

@@ -39,8 +39,8 @@ void ARMWinCOFFStreamer::emitWinEHHandlerData(SMLoc Loc) {
 
   // We have to emit the unwind info now, because this directive
   // actually switches to the .xdata section!
-  EHStreamer.EmitUnwindInfo(*this, getCurrentWinFrameInfo(),
-                            /* HandlerData = */ true);
+  if (WinEH::FrameInfo *CurFrame = getCurrentWinFrameInfo())
+    EHStreamer.EmitUnwindInfo(*this, CurFrame, /* HandlerData = */ true);
 }
 
 void ARMWinCOFFStreamer::emitWindowsUnwindTables(WinEH::FrameInfo *Frame) {
@@ -119,6 +119,16 @@ void ARMTargetWinCOFFStreamer::emitARMWinUnwindCode(unsigned UnwindCode,
 
 void ARMTargetWinCOFFStreamer::emitARMWinCFIAllocStack(unsigned Size,
                                                        bool Wide) {
+  if ((Size & 3) != 0) {
+    getStreamer().getContext().reportError(
+        SMLoc(), "stack allocation size must be a non-negative multiple of 4");
+    return;
+  }
+  if (Size / 4 > 0xffffff) {
+    getStreamer().getContext().reportError(
+        SMLoc(), "stack allocation size exceeds ARMNT 24-bit unwind limit");
+    return;
+  }
   unsigned Op = Win64EH::UOP_AllocSmall;
   if (!Wide) {
     if (Size / 4 > 0xffff)

@@ -1119,6 +1119,13 @@ public:
   uint8_t getDefaultWinCFIUnwindVersion() const {
     return DefaultWinCFIUnwindVersion;
   }
+
+  /// Returns the active WinCFI unwind version for the current frame, or the
+  /// module default when outside a frame.
+  uint8_t getCurrentWinCFIUnwindVersion() const {
+    return CurrentWinFrameInfo ? CurrentWinFrameInfo->Version
+                               : DefaultWinCFIUnwindVersion;
+  }
   virtual void emitWinEHHandler(const MCSymbol *Sym, bool Unwind, bool Except,
                                 SMLoc Loc = SMLoc());
   virtual void emitWinEHHandlerData(SMLoc Loc = SMLoc());

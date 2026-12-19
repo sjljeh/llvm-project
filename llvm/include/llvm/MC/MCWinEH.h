@@ -10,6 +10,7 @@
 #define LLVM_MC_MCWINEH_H
 
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/SMLoc.h"
 #include <vector>
@@ -71,25 +72,45 @@ struct FrameInfo {
     unsigned Condition;
     const MCSymbol *Start = nullptr;
     const MCSymbol *End = nullptr;
+    const MCSymbol *AfterTerminator = nullptr;
     const MCSymbol *UnwindV2Start = nullptr;
     SMLoc Loc;
   };
   MapVector<MCSymbol *, Epilog> EpilogMap;
 
-  // For splitting unwind info of large functions
-  struct Segment {
-    int64_t Offset;
-    int64_t Length;
-    bool HasProlog;
-    MCSymbol *Symbol = nullptr;
-    // Map an Epilog's symbol to its offset within the function.
-    MapVector<MCSymbol *, int64_t> Epilogs;
+  /// Position in a code section represented as Base + Offset.
+  struct CodePos {
+    const MCSymbol *Base = nullptr;
+    int64_t Offset = 0;
 
-    Segment(int64_t Offset, int64_t Length, bool HasProlog = false)
-        : Offset(Offset), Length(Length), HasProlog(HasProlog) {}
+    CodePos() = default;
+    CodePos(const MCSymbol *Base, int64_t Offset = 0)
+        : Base(Base), Offset(Offset) {}
+  };
+
+  /// A single emitted .pdata/.xdata fragment of a (possibly split) function.
+  struct Segment {
+    CodePos Begin;
+    CodePos End;
+    bool HasProlog = false;
+    MCSymbol *Symbol = nullptr;
+    SmallVector<MCSymbol *, 4> Epilogs;
+
+    Segment(CodePos Begin, CodePos End, bool HasProlog = false)
+        : Begin(Begin), End(End), HasProlog(HasProlog) {}
   };
 
   std::vector<Segment> Segments;
+
+  /// For multi-segment ARM64/ARMNT functions with .seh_handlerdata, marks the
+  /// start of handlerdata emitted after Segments[0] so it can be replayed for
+  /// Segments[1..N-1] at .seh_endproc.
+  const MCSymbol *PendingHandlerDataStart = nullptr;
+
+  /// For X64 Unwind V3 frames whose first fragment was emitted eagerly on
+  /// .seh_handlerdata, tracks how many epilogs were already emitted into
+  /// Segments[0].
+  size_t V3EmittedEpilogs = 0;
 
   FrameInfo() = default;
   FrameInfo(const MCSymbol *Function, const MCSymbol *BeginFuncEHLabel)

@@ -5324,10 +5324,15 @@ bool X86AsmParser::parseDirectiveSEHPush2Regs(SMLoc Loc, bool SwapRegs) {
 }
 
 bool X86AsmParser::parseDirectiveSEHSetFrame(SMLoc Loc) {
+  SMLoc RegLoc = getLexer().getLoc();
   MCRegister Reg;
   int64_t Off;
   if (parseSEHRegisterNumber(X86::GR64RegClassID, Reg))
     return true;
+  if (getStreamer().getCurrentWinCFIUnwindVersion() >= 3 &&
+      getContext().getRegisterInfo()->getSEHRegNum(Reg) > 15)
+    return Error(RegLoc,
+                 "frame register must fit in 4 bits (r16-r31 unsupported)");
   if (getLexer().isNot(AsmToken::Comma))
     return TokError("you must specify a stack pointer offset");
 
@@ -5364,10 +5369,15 @@ bool X86AsmParser::parseDirectiveSEHSaveReg(SMLoc Loc) {
 }
 
 bool X86AsmParser::parseDirectiveSEHSaveXMM(SMLoc Loc) {
+  SMLoc RegLoc = getLexer().getLoc();
   MCRegister Reg;
   int64_t Off;
   if (parseSEHRegisterNumber(X86::VR128XRegClassID, Reg))
     return true;
+  if (getStreamer().getCurrentWinCFIUnwindVersion() >= 3 &&
+      getContext().getRegisterInfo()->getSEHRegNum(Reg) > 15)
+    return Error(RegLoc,
+                 "saved XMM register must fit in 4 bits (xmm16-xmm31 unsupported)");
   if (getLexer().isNot(AsmToken::Comma))
     return TokError("you must specify an offset on the stack");
 

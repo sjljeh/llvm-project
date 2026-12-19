@@ -12,6 +12,7 @@
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCObjectStreamer.h"
+#include "llvm/MC/MCSection.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/MCValue.h"
@@ -79,20 +80,23 @@ class MCUnwindV3EpilogOffsetTargetExpr final : public MCTargetExpr {
   const WinEH::FrameInfo &FrameInfo;
   const MCSymbol *EpilogStart;
   const MCSymbol *PrevEpilogStart;
+  const MCSymbol *FragEnd;
   SMLoc Loc;
 
   MCUnwindV3EpilogOffsetTargetExpr(const WinEH::FrameInfo &FrameInfo,
                                    const MCSymbol *EpilogStart,
-                                   const MCSymbol *PrevEpilogStart, SMLoc Loc)
+                                   const MCSymbol *PrevEpilogStart,
+                                   const MCSymbol *FragEnd, SMLoc Loc)
       : FrameInfo(FrameInfo), EpilogStart(EpilogStart),
-        PrevEpilogStart(PrevEpilogStart), Loc(Loc) {}
+        PrevEpilogStart(PrevEpilogStart), FragEnd(FragEnd), Loc(Loc) {}
 
 public:
   static MCUnwindV3EpilogOffsetTargetExpr *
   create(const WinEH::FrameInfo &FrameInfo, const MCSymbol *EpilogStart,
-         const MCSymbol *PrevEpilogStart, SMLoc Loc, MCContext &Ctx) {
-    return new (Ctx) MCUnwindV3EpilogOffsetTargetExpr(FrameInfo, EpilogStart,
-                                                      PrevEpilogStart, Loc);
+         const MCSymbol *PrevEpilogStart, const MCSymbol *FragEnd, SMLoc Loc,
+         MCContext &Ctx) {
+    return new (Ctx) MCUnwindV3EpilogOffsetTargetExpr(
+        FrameInfo, EpilogStart, PrevEpilogStart, FragEnd, Loc);
   }
 
   void printImpl(raw_ostream &OS, const MCAsmInfo *MAI) const override {
@@ -111,12 +115,50 @@ public:
     return EpilogStart->getFragment();
   }
 };
+
+/// Target expression that evaluates ((End - Start) / Div) | Flags for
+/// ARM64/ARM32 .xdata 18-bit scaled length/offset fields after MC layout and
+/// diagnoses overflow instead of silently OR-ing high bits into header flags.
+class MCScaledWinEHWordExpr final : public MCTargetExpr {
+  WinEH::FrameInfo::CodePos Start;
+  WinEH::FrameInfo::CodePos End;
+  int Div;
+  uint32_t Flags;
+  SMLoc Loc;
+
+  MCScaledWinEHWordExpr(const WinEH::FrameInfo::CodePos &Start,
+                        const WinEH::FrameInfo::CodePos &End, int Div,
+                        uint32_t Flags, SMLoc Loc)
+      : Start(Start), End(End), Div(Div), Flags(Flags), Loc(Loc) {}
+
+public:
+  static MCScaledWinEHWordExpr *create(const WinEH::FrameInfo::CodePos &Start,
+                                       const WinEH::FrameInfo::CodePos &End,
+                                       int Div, uint32_t Flags, SMLoc Loc,
+                                       MCContext &Ctx) {
+    return new (Ctx) MCScaledWinEHWordExpr(Start, End, Div, Flags, Loc);
+  }
+
+  void printImpl(raw_ostream &OS, const MCAsmInfo *MAI) const override {
+    OS << ":sehscaledword:";
+    Start.Base->print(OS, MAI);
+  }
+
+  bool evaluateAsRelocatableImpl(MCValue &Res,
+                                 const MCAssembler *Asm) const override;
+
+  void visitUsedExpr(MCStreamer &Streamer) const override {}
+
+  MCFragment *findAssociatedFragment() const override {
+    return Start.Base->getFragment();
+  }
+};
 } // namespace
 
 // NOTE: All relocations generated here are 4-byte image-relative.
 
-static uint8_t CountOfUnwindCodes(std::vector<WinEH::Instruction> &Insns) {
-  uint8_t Count = 0;
+static size_t CountOfUnwindCodes(const std::vector<WinEH::Instruction> &Insns) {
+  size_t Count = 0;
   for (const auto &I : Insns) {
     switch (static_cast<Win64EH::UnwindOpcodes>(I.Operation)) {
     default:
@@ -175,7 +217,7 @@ static void EmitAbsDifference16(MCStreamer &Streamer, const MCSymbol *LHS,
 }
 
 static void EmitUnwindCode(MCStreamer &streamer, const MCSymbol *begin,
-                           WinEH::Instruction &inst) {
+                           const WinEH::Instruction &inst) {
   uint8_t b2;
   uint16_t w;
   b2 = (inst.Operation & 0x0F);
@@ -224,9 +266,8 @@ static void EmitUnwindCode(MCStreamer &streamer, const MCSymbol *begin,
     b2 |= (inst.Register & 0x0F) << 4;
     EmitAbsDifference(streamer, inst.Label, begin);
     streamer.emitInt8(b2);
-    w = inst.Offset >> 3;
-    if (inst.Operation == Win64EH::UOP_SaveXMM128)
-      w >>= 1;
+    w = (inst.Operation == Win64EH::UOP_SaveXMM128) ? (inst.Offset >> 4)
+                                                    : (inst.Offset >> 3);
     streamer.emitInt16(w);
     break;
   case Win64EH::UOP_SaveNonVolBig:
@@ -275,8 +316,48 @@ static void EmitSymbolRefWithOfs(MCStreamer &streamer,
   streamer.emitValue(MCBinaryExpr::createAdd(BaseRefRel, Ofs, Context), 4);
 }
 
+static void EmitSymbolRefWithCodePos(MCStreamer &Streamer,
+                                     const MCSymbol *Anchor,
+                                     const WinEH::FrameInfo::CodePos &Pos) {
+  if (Pos.Base == Anchor) {
+    EmitSymbolRefWithOfs(Streamer, Anchor, Pos.Offset);
+    return;
+  }
+  MCContext &Context = Streamer.getContext();
+  const MCExpr *Ofs = MCBinaryExpr::createSub(
+      MCSymbolRefExpr::create(Pos.Base, Context),
+      MCSymbolRefExpr::create(Anchor, Context), Context);
+  if (Pos.Offset > 0)
+    Ofs = MCBinaryExpr::createAdd(
+        Ofs, MCConstantExpr::create(Pos.Offset, Context), Context);
+  else if (Pos.Offset < 0)
+    Ofs = MCBinaryExpr::createSub(
+        Ofs, MCConstantExpr::create(-Pos.Offset, Context), Context);
+  const MCSymbolRefExpr *AnchorRel = MCSymbolRefExpr::create(
+      Anchor, MCSymbolRefExpr::VK_COFF_IMGREL32, Context);
+  Streamer.emitValue(MCBinaryExpr::createAdd(AnchorRel, Ofs, Context), 4);
+}
+
+static void EmitRuntimeFunction(MCStreamer &streamer,
+                                const WinEH::FrameInfo *info,
+                                const WinEH::FrameInfo::Segment &Seg) {
+  MCContext &context = streamer.getContext();
+  streamer.emitValueToAlignment(Align(4));
+  EmitSymbolRefWithCodePos(streamer, info->Begin, Seg.Begin);
+  EmitSymbolRefWithCodePos(streamer, info->Begin, Seg.End);
+  streamer.emitValue(
+      MCSymbolRefExpr::create(Seg.Symbol, MCSymbolRefExpr::VK_COFF_IMGREL32,
+                              context),
+      4);
+}
+
 static void EmitRuntimeFunction(MCStreamer &streamer,
                                 const WinEH::FrameInfo *info) {
+  if (!info->Segments.empty()) {
+    for (const auto &Seg : info->Segments)
+      EmitRuntimeFunction(streamer, info, Seg);
+    return;
+  }
   MCContext &context = streamer.getContext();
 
   streamer.emitValueToAlignment(Align(4));
@@ -284,7 +365,16 @@ static void EmitRuntimeFunction(MCStreamer &streamer,
   EmitSymbolRefWithOfs(streamer, info->Begin, info->End);
   streamer.emitValue(MCSymbolRefExpr::create(info->Symbol,
                                              MCSymbolRefExpr::VK_COFF_IMGREL32,
-                                             context), 4);
+                                             context),
+                     4);
+}
+
+static void EmitChainedParentRuntimeFunction(MCStreamer &Streamer,
+                                             const WinEH::FrameInfo *Parent) {
+  if (!Parent->Segments.empty())
+    EmitRuntimeFunction(Streamer, Parent, Parent->Segments.front());
+  else
+    EmitRuntimeFunction(Streamer, Parent);
 }
 
 static std::optional<int64_t>
@@ -301,6 +391,261 @@ GetOptionalAbsDifference(const MCAssembler &Assembler, const MCSymbol *LHS,
   if (!Diff->evaluateAsAbsolute(value, Assembler))
     return std::nullopt;
   return value;
+}
+
+static std::optional<int64_t>
+tryGetExactDistance(const MCAssembler &Asm,
+                    const WinEH::FrameInfo::CodePos &Start,
+                    const WinEH::FrameInfo::CodePos &End) {
+  if (Start.Base == End.Base)
+    return End.Offset - Start.Offset;
+  auto Diff = GetOptionalAbsDifference(Asm, End.Base, Start.Base);
+  if (!Diff)
+    return std::nullopt;
+  return *Diff + (End.Offset - Start.Offset);
+}
+
+bool MCScaledWinEHWordExpr::evaluateAsRelocatableImpl(
+    MCValue &Res, const MCAssembler *Asm) const {
+  if (!Asm)
+    return false;
+  auto Diff = tryGetExactDistance(*Asm, Start, End);
+  if (!Diff) {
+    Asm->getContext().reportError(
+        Loc, "Failed to evaluate SEH unwind scaled offset");
+    return false;
+  }
+  int64_t Scaled = *Diff / Div;
+  if (*Diff < 0 || Scaled > 0x3FFFF) {
+    Asm->getContext().reportError(
+        Loc, "SEH unwind segment length exceeds 18-bit scaled limit");
+    return false;
+  }
+  Res = MCValue::get((static_cast<uint32_t>(Scaled) & 0x3FFFF) | Flags);
+  return true;
+}
+
+static void emitScaledWordWithFlags(MCStreamer &Streamer,
+                                    const WinEH::FrameInfo::CodePos &Start,
+                                    const WinEH::FrameInfo::CodePos &End,
+                                    int Div, uint32_t Flags,
+                                    SMLoc Loc = SMLoc()) {
+  MCContext &Context = Streamer.getContext();
+  auto *OS = static_cast<MCObjectStreamer *>(&Streamer);
+  const MCAssembler &Asm = OS->getAssembler();
+  if (auto Exact = tryGetExactDistance(Asm, Start, End)) {
+    int64_t ScaledVal = *Exact / Div;
+    if (*Exact < 0 || ScaledVal > 0x3FFFF) {
+      Context.reportError(
+          Loc, "SEH unwind segment length exceeds 18-bit scaled limit");
+      Streamer.emitInt32(Flags);
+      return;
+    }
+    uint32_t Val = (static_cast<uint32_t>(ScaledVal) & 0x3FFFF) | Flags;
+    Streamer.emitInt32(Val);
+    return;
+  }
+  const MCExpr *Expr =
+      MCScaledWinEHWordExpr::create(Start, End, Div, Flags, Loc, Context);
+  OS->ensureHeadroom(4);
+  OS->addFixup(Expr, FK_Data_4);
+  OS->appendContents(4, 0);
+}
+
+namespace {
+constexpr int64_t UnboundedDistance = INT64_MAX / 4;
+
+struct FragBound {
+  int64_t MaxBytes;
+  bool IsUnboundedFill;
+  bool IsUnknown;
+};
+
+struct XDataFragRange {
+  SmallVector<const MCFragment *, 8> Frags;
+  size_t StartOff = 0;
+  size_t EndOff = 0;
+};
+} // namespace
+
+static FragBound estimateFragmentBound(const MCAssembler &Asm,
+                                       const MCFragment &F,
+                                       size_t MaxRelaxableInstBytes) {
+  switch (F.getKind()) {
+  case MCFragment::FT_Data:
+    return {static_cast<int64_t>(F.getSize()), false, false};
+  case MCFragment::FT_Relaxable:
+    return {static_cast<int64_t>(F.getFixedSize()) +
+                static_cast<int64_t>(
+                    std::max<size_t>(F.getVarSize(), MaxRelaxableInstBytes)),
+            false, false};
+  case MCFragment::FT_Align:
+    return {static_cast<int64_t>(F.getFixedSize()) +
+                static_cast<int64_t>(F.getAlignment().value()),
+            false, false};
+  case MCFragment::FT_PrefAlign:
+    return {static_cast<int64_t>(F.getFixedSize()) +
+                static_cast<int64_t>(F.getPrefAlignPreferred().value()),
+            false, false};
+  case MCFragment::FT_BoundaryAlign:
+    return {static_cast<int64_t>(F.getFixedSize()) +
+                static_cast<int64_t>(
+                    cast<MCBoundaryAlignFragment>(F).getAlignment().value()),
+            false, false};
+  case MCFragment::FT_Fill: {
+    const auto &FF = cast<MCFillFragment>(F);
+    int64_t Count = 0;
+    if (!FF.getNumValues().evaluateAsAbsolute(Count, Asm) || Count < 0)
+      return {UnboundedDistance, /*IsUnboundedFill=*/true, false};
+    int64_t ValSize = static_cast<int64_t>(FF.getValueSize());
+    if (ValSize > 0 && Count > UnboundedDistance / ValSize)
+      return {UnboundedDistance, /*IsUnboundedFill=*/true, false};
+    return {static_cast<int64_t>(FF.getFixedSize()) + Count * ValSize, false,
+            false};
+  }
+  case MCFragment::FT_Nops: {
+    const auto &NF = cast<MCNopsFragment>(F);
+    return {static_cast<int64_t>(NF.getFixedSize()) + NF.getNumBytes(), false,
+            false};
+  }
+  case MCFragment::FT_LEB:
+    return {static_cast<int64_t>(F.getFixedSize()) + 10, false, false};
+  case MCFragment::FT_WinEH4:
+    return {static_cast<int64_t>(F.getFixedSize()) + 5, false, false};
+  default:
+    return {UnboundedDistance, false, /*IsUnknown=*/true};
+  }
+}
+
+/// Estimate an upper bound on `EndSym - StartSym` prior to MCAssembler layout.
+static int64_t estimateUpperBoundDistance(const MCAssembler &Asm,
+                                          const MCSymbol *StartSym,
+                                          const MCSymbol *EndSym,
+                                          size_t MaxRelaxableInstBytes) {
+  if (auto Exact = GetOptionalAbsDifference(Asm, EndSym, StartSym))
+    return *Exact;
+
+  const MCFragment *StartFrag = StartSym ? StartSym->getFragment() : nullptr;
+  const MCFragment *EndFrag = EndSym ? EndSym->getFragment() : nullptr;
+  if (!StartFrag || !EndFrag || StartFrag->getParent() != EndFrag->getParent())
+    return UnboundedDistance;
+
+  int64_t Bound = -static_cast<int64_t>(StartSym->getOffset());
+  for (const MCFragment *F = StartFrag; F; F = F->getNext()) {
+    if (F == EndFrag) {
+      Bound += static_cast<int64_t>(EndSym->getOffset());
+      return Bound;
+    }
+    FragBound FB = estimateFragmentBound(Asm, *F, MaxRelaxableInstBytes);
+    if (FB.IsUnboundedFill || FB.IsUnknown ||
+        Bound > UnboundedDistance - FB.MaxBytes)
+      return UnboundedDistance;
+    Bound += FB.MaxBytes;
+  }
+  return UnboundedDistance;
+}
+
+static XDataFragRange captureXDataFragRange(MCObjectStreamer &OS,
+                                            const MCSymbol *StartSym) {
+  XDataFragRange Range;
+  if (!StartSym)
+    return Range;
+  MCFragment *StartFrag = StartSym->getFragment();
+  MCFragment *EndFrag = OS.getCurrentFragment();
+  if (!StartFrag || !EndFrag || StartFrag->getParent() != EndFrag->getParent())
+    return Range;
+  Range.StartOff = StartSym->getOffset();
+  Range.EndOff = EndFrag->getContents().size();
+  for (MCFragment *F = StartFrag; F; F = F->getNext()) {
+    Range.Frags.push_back(F);
+    if (F == EndFrag)
+      break;
+  }
+  // Freeze EndFrag so subsequent emits append to fresh fragments without
+  // aliasing EndFrag's inline content storage.
+  OS.newFragment();
+  return Range;
+}
+
+static void replayXDataFragRange(MCObjectStreamer &OS,
+                                 const XDataFragRange &Range) {
+  for (size_t I = 0, E = Range.Frags.size(); I != E; ++I) {
+    const MCFragment *F = Range.Frags[I];
+    size_t Begin = (I == 0) ? Range.StartOff : 0;
+    ArrayRef<char> Contents = F->getContents();
+    size_t End = (I + 1 == E) ? Range.EndOff : Contents.size();
+    if (End > Begin) {
+      // Snapshot matching fixups before DestFrag->addFixup can grow
+      // MCSection::FixupStorage.
+      SmallVector<MCFixup, 8> Fixups;
+      for (const MCFixup &Fix : F->getFixups()) {
+        if (Fix.getOffset() >= Begin && Fix.getOffset() < End) {
+          MCFixup Copy = Fix;
+          Copy.setOffset(Fix.getOffset() - Begin);
+          Fixups.push_back(Copy);
+        }
+      }
+      OS.ensureHeadroom(End - Begin);
+      MCFragment *DestFrag = OS.getCurrentFragment();
+      size_t BaseOff = DestFrag->getContents().size();
+      OS.appendContents(Contents.slice(Begin, End - Begin));
+      for (MCFixup Fix : Fixups) {
+        Fix.setOffset(BaseOff + Fix.getOffset());
+        DestFrag->addFixup(Fix);
+      }
+    }
+    switch (F->getKind()) {
+    case MCFragment::FT_Data:
+      break;
+    case MCFragment::FT_Fill: {
+      const auto &FF = cast<MCFillFragment>(*F);
+      OS.emitFill(FF.getNumValues(), FF.getValueSize(),
+                  static_cast<int64_t>(FF.getValue()), FF.getLoc());
+      break;
+    }
+    case MCFragment::FT_Align:
+      if (F->hasAlignEmitNops() && F->getSubtargetInfo())
+        OS.emitCodeAlignment(F->getAlignment(), *F->getSubtargetInfo(),
+                             F->getAlignMaxBytesToEmit());
+      else
+        OS.emitValueToAlignment(F->getAlignment(), F->getAlignFill(),
+                                F->getAlignFillLen(),
+                                F->getAlignMaxBytesToEmit());
+      break;
+    case MCFragment::FT_PrefAlign:
+      if (F->getSubtargetInfo())
+        OS.emitPrefAlign(F->getPrefAlignPreferred(), F->getPrefAlignEnd(),
+                         F->getPrefAlignEmitNops(), F->getPrefAlignFill(),
+                         *F->getSubtargetInfo());
+      else
+        OS.getContext().reportError(
+            SMLoc(), "unsupported fragment kind in replicated .seh_handlerdata");
+      break;
+    case MCFragment::FT_Nops: {
+      const auto &NF = cast<MCNopsFragment>(*F);
+      if (NF.getSubtargetInfo())
+        OS.emitNops(NF.getNumBytes(), NF.getControlledNopLength(), NF.getLoc(),
+                    *NF.getSubtargetInfo());
+      else
+        OS.getContext().reportError(
+            SMLoc(), "unsupported fragment kind in replicated .seh_handlerdata");
+      break;
+    }
+    case MCFragment::FT_LEB:
+      if (F->isLEBSigned())
+        OS.emitSLEB128Value(&F->getLEBValue());
+      else
+        OS.emitULEB128Value(&F->getLEBValue());
+      break;
+    case MCFragment::FT_WinEH4:
+      OS.emitWinEH4Value(&F->getWinEH4Value());
+      break;
+    default:
+      OS.getContext().reportError(
+          SMLoc(), "unsupported fragment kind in replicated .seh_handlerdata");
+      break;
+    }
+  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -454,11 +799,41 @@ static std::optional<uint16_t> FindInPool(ArrayRef<uint8_t> Haystack,
   return static_cast<uint16_t>(std::distance(Haystack.begin(), It));
 }
 
-/// Compare the relative IP offset arrays of two epilogs.
+/// Validate that a WinEH::Instruction can be encoded in V3 WOD format,
+/// emitting a recoverable diagnostic instead of crashing inside EncodeWOD.
+static bool ValidateV3Instruction(MCContext &Context, SMLoc Loc,
+                                  const WinEH::Instruction &Inst) {
+  auto Op = static_cast<Win64EH::UnwindOpcodes>(Inst.Operation);
+  if (Op == Win64EH::UOP_SetFPReg && Inst.Register > 0x0F) {
+    Context.reportError(
+        Loc, "frame register must fit in 4 bits (r16-r31 unsupported)");
+    return false;
+  }
+  if ((Op == Win64EH::UOP_SaveXMM128 || Op == Win64EH::UOP_SaveXMM128Big) &&
+      Inst.Register > 0x0F) {
+    Context.reportError(
+        Loc, "saved XMM register must fit in 4 bits (xmm16-xmm31 unsupported)");
+    return false;
+  }
+  if (Op == Win64EH::UOP_AllocSmall &&
+      (Inst.Offset < 8 || Inst.Offset > 128 || Inst.Offset % 8 != 0)) {
+    Context.reportError(Loc,
+                        "UOP_AllocSmall outside expected range or alignment");
+    return false;
+  }
+  return true;
+}
+
+/// Compare the relative IP offset arrays and IpOffsetOfLastInstruction of two
+/// epilogs.
 static bool EpilogIpOffsetsMatch(const WinEH::FrameInfo::Epilog &A,
                                  const WinEH::FrameInfo::Epilog &B,
                                  const MCAssembler &Asm) {
   if (A.Instructions.size() != B.Instructions.size())
+    return false;
+  auto LastA = GetOptionalAbsDifference(Asm, A.End, A.Start);
+  auto LastB = GetOptionalAbsDifference(Asm, B.End, B.Start);
+  if (!LastA || !LastB || *LastA != *LastB)
     return false;
   for (unsigned I = 0; I < A.Instructions.size(); ++I) {
     auto OffA = GetOptionalAbsDifference(Asm, A.Instructions[I].Label, A.Start);
@@ -469,110 +844,91 @@ static bool EpilogIpOffsetsMatch(const WinEH::FrameInfo::Epilog &A,
   return true;
 }
 
-/// Emit V3 UNWIND_INFO for a single frame.
-static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
-  // Should have been checked by our caller.
-  assert(!Info->Symbol && "UNWIND_INFO already has a symbol");
+namespace {
+struct V3EpilogEmitInfo {
+  const WinEH::FrameInfo::Epilog *Epilog = nullptr;
+  SmallVector<uint8_t, 32> WODBytes;
+  uint16_t FirstOp = 0;
+  uint8_t NumberOfOps = 0;
+  bool Inherited = false;
+  bool NeedsLarge = false; // EPILOG_INFO_LARGE needed for this epilog
+};
 
-  MCContext &Context = Streamer.getContext();
-  MCObjectStreamer *OS = static_cast<MCObjectStreamer *>(&Streamer);
-  const MCAssembler &Asm = OS->getAssembler();
-
-  MCSymbol *Label = Context.createTempSymbol();
-  Streamer.emitValueToAlignment(Align(4));
-  Streamer.emitLabel(Label);
-  Info->Symbol = Label;
-
-  // ===================================================================
-  // Phase 1: Data preparation — compute all metadata before emitting.
-  // ===================================================================
-
-  // --- Build prolog WOD pool (body-to-entry order) ---
+struct V3PreparedFragment {
   SmallVector<uint8_t, 64> WODPool;
-  for (auto It = Info->Instructions.rbegin(); It != Info->Instructions.rend();
-       ++It)
-    Win64EH::EncodeWOD(*It, WODPool);
-
-  // --- Build prolog IP offset label pairs (body-to-entry order) ---
   SmallVector<std::pair<const MCSymbol *, const MCSymbol *>, 16> PrologIpLabels;
-  unsigned PrologOpCount = Info->Instructions.size();
-  if (PrologOpCount > 31) {
-    reportFatalUsageError(
-        "Too many prolog unwind codes for V3 encoding. Maximum "
-        "is 31. This function has " +
-        Twine(PrologOpCount));
-  }
-  for (auto It = Info->Instructions.rbegin(); It != Info->Instructions.rend();
-       ++It)
-    PrologIpLabels.push_back({It->Label, Info->Begin});
-
-  // --- Determine if UNW_FLAG_LARGE is needed for the prolog ---
-  // Conservative: if we KNOW a value exceeds 255 or can't measure, use LARGE.
-  // Reject evaluatable values that are negative or exceed the 16-bit unsigned
-  // range supported by LARGE, since those would be silently truncated.
+  SmallVector<V3EpilogEmitInfo, 8> EpilogInfos;
+  unsigned PrologOpCount = 0;
   bool NeedsLargeProlog = false;
-  if (Info->PrologEnd) {
-    auto MaybePrologSize =
-        GetOptionalAbsDifference(Asm, Info->PrologEnd, Info->Begin);
-    if (MaybePrologSize) {
-      if (*MaybePrologSize < 0)
-        reportFatalUsageError("Negative SizeOfProlog in V3 unwind info");
-      if (*MaybePrologSize > UINT16_MAX)
-        reportFatalUsageError(
-            "SizeOfProlog exceeds 16-bit range for V3 unwind info");
-      NeedsLargeProlog = (*MaybePrologSize > 255);
-    } else {
-      NeedsLargeProlog = true; // Can't measure -> be conservative
+  unsigned TotalPayloadBytes = 0;
+};
+} // namespace
+
+/// Prepare all V3 UNWIND_INFO metadata (WOD pool, prolog/epilog IP offsets,
+/// inheritance, and payload size) for one fragment without emitting bytes.
+static V3PreparedFragment PrepareV3FragmentPayload(
+    const WinEH::FrameInfo *Info, const MCAssembler &Asm, bool HasProlog,
+    ArrayRef<const WinEH::FrameInfo::Epilog *> Epilogs) {
+  V3PreparedFragment Prep;
+
+  if (HasProlog) {
+    for (const WinEH::Instruction &Inst : llvm::reverse(Info->Instructions))
+      Win64EH::EncodeWOD(Inst, Prep.WODPool);
+
+    Prep.PrologOpCount = Info->Instructions.size();
+    if (Prep.PrologOpCount > 31)
+      reportFatalUsageError(
+          "Too many prolog unwind codes for V3 encoding. Maximum "
+          "is 31. This function has " +
+          Twine(Prep.PrologOpCount));
+
+    for (const WinEH::Instruction &Inst : llvm::reverse(Info->Instructions))
+      Prep.PrologIpLabels.push_back({Inst.Label, Info->Begin});
+
+    // Conservative: if we KNOW a value exceeds 255 or can't measure, use LARGE.
+    if (Info->PrologEnd) {
+      if (auto MaybePrologSize =
+              GetOptionalAbsDifference(Asm, Info->PrologEnd, Info->Begin)) {
+        if (*MaybePrologSize < 0)
+          reportFatalUsageError("Negative SizeOfProlog in V3 unwind info");
+        if (*MaybePrologSize > UINT16_MAX)
+          reportFatalUsageError(
+              "SizeOfProlog exceeds 16-bit range for V3 unwind info");
+        Prep.NeedsLargeProlog = (*MaybePrologSize > 255);
+      } else {
+        Prep.NeedsLargeProlog = true;
+      }
+    }
+    for (auto &[InstLabel, BeginLabel] : Prep.PrologIpLabels) {
+      if (Prep.NeedsLargeProlog)
+        break;
+      if (auto MaybeOffset =
+              GetOptionalAbsDifference(Asm, InstLabel, BeginLabel)) {
+        if (*MaybeOffset < 0)
+          reportFatalUsageError("Negative prolog IP offset in V3 unwind info");
+        if (*MaybeOffset > UINT16_MAX)
+          reportFatalUsageError(
+              "Prolog IP offset exceeds 16-bit range for V3 unwind info");
+        Prep.NeedsLargeProlog = (*MaybeOffset > 255);
+      } else {
+        Prep.NeedsLargeProlog = true;
+      }
     }
   }
-  for (auto &[InstLabel, BeginLabel] : PrologIpLabels) {
-    if (NeedsLargeProlog)
-      break;
-    auto MaybeOffset = GetOptionalAbsDifference(Asm, InstLabel, BeginLabel);
-    if (MaybeOffset) {
-      if (*MaybeOffset < 0)
-        reportFatalUsageError("Negative prolog IP offset in V3 unwind info");
-      if (*MaybeOffset > UINT16_MAX)
-        reportFatalUsageError(
-            "Prolog IP offset exceeds 16-bit range for V3 unwind info");
-      NeedsLargeProlog = (*MaybeOffset > 255);
-    } else {
-      NeedsLargeProlog = true; // Can't measure -> be conservative
-    }
-  }
 
-  // --- Per-epilog data preparation ---
-  struct EpilogEmitInfo {
-    const WinEH::FrameInfo::Epilog *Epilog;
-    SmallVector<uint8_t, 32> WODBytes;
-    uint16_t FirstOp;
-    uint8_t NumberOfOps;
-    bool Inherited;
-    bool NeedsLarge; // EPILOG_INFO_LARGE needed for this epilog
-  };
-
-  SmallVector<EpilogEmitInfo, 8> EpilogInfos;
-  for (const auto &[EpilogSym, Epilog] : Info->EpilogMap) {
-    if (Epilog.Instructions.empty())
-      continue;
-
-    EpilogEmitInfo EI;
-    EI.Epilog = &Epilog;
+  for (const WinEH::FrameInfo::Epilog *EpilogPtr : Epilogs) {
+    const auto &Epilog = *EpilogPtr;
+    V3EpilogEmitInfo EI;
+    EI.Epilog = EpilogPtr;
     EI.NumberOfOps = Epilog.Instructions.size();
     if (EI.NumberOfOps > 31)
       reportFatalUsageError(
           "Too many epilog unwind codes for V3 encoding. Maximum "
           "is 31. This epilog has " +
           Twine(EI.NumberOfOps));
-    EI.Inherited = false;
-    EI.NeedsLarge = false;
 
-    // Determine if EPILOG_INFO_LARGE is needed.
-    // Check IpOffsetOfLastInstruction (EpilogEnd - EpilogStart).
-    // Reject negative or out-of-range evaluatable values.
-    auto MaybeLastInstOfs =
-        GetOptionalAbsDifference(Asm, Epilog.End, Epilog.Start);
-    if (MaybeLastInstOfs) {
+    if (auto MaybeLastInstOfs =
+            GetOptionalAbsDifference(Asm, Epilog.End, Epilog.Start)) {
       if (*MaybeLastInstOfs < 0)
         reportFatalUsageError(
             "Negative IpOffsetOfLastInstruction in V3 unwind info");
@@ -582,16 +938,14 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
             "V3 unwind info");
       EI.NeedsLarge = (*MaybeLastInstOfs > 255);
     } else {
-      EI.NeedsLarge = true; // Can't measure -> be conservative
+      EI.NeedsLarge = true;
     }
 
-    // Check each epilog IP offset.
     for (const auto &EpiInst : Epilog.Instructions) {
       if (EI.NeedsLarge)
         break;
-      auto MaybeOffset =
-          GetOptionalAbsDifference(Asm, EpiInst.Label, Epilog.Start);
-      if (MaybeOffset) {
+      if (auto MaybeOffset =
+              GetOptionalAbsDifference(Asm, EpiInst.Label, Epilog.Start)) {
         if (*MaybeOffset < 0)
           reportFatalUsageError("Negative epilog IP offset in V3 unwind info");
         if (*MaybeOffset > UINT16_MAX)
@@ -599,128 +953,115 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
               "Epilog IP offset exceeds 16-bit range for V3 unwind info");
         EI.NeedsLarge = (*MaybeOffset > 255);
       } else {
-        EI.NeedsLarge = true; // Can't measure -> be conservative
+        EI.NeedsLarge = true;
       }
     }
 
-    // Encode this epilog's WODs (forward order: body-to-terminator).
     for (const auto &Inst : Epilog.Instructions)
       Win64EH::EncodeWOD(Inst, EI.WODBytes);
 
-    // Pool sharing: try to re-use existing bytes in the pool rather than
-    // appending.
-    if (auto Offset = FindInPool(WODPool, EI.WODBytes)) {
+    if (auto Offset = FindInPool(Prep.WODPool, EI.WODBytes)) {
       EI.FirstOp = *Offset;
     } else {
-      EI.FirstOp = WODPool.size();
-      WODPool.append(EI.WODBytes.begin(), EI.WODBytes.end());
+      EI.FirstOp = Prep.WODPool.size();
+      Prep.WODPool.append(EI.WODBytes.begin(), EI.WODBytes.end());
     }
 
-    EpilogInfos.push_back(std::move(EI));
+    Prep.EpilogInfos.push_back(std::move(EI));
   }
-  if (EpilogInfos.size() > 7)
-    reportFatalUsageError("Too many epilogs for V3 encoding. Maximum is 7."
-                          " This function has " +
-                          Twine(EpilogInfos.size()));
 
-  // V3 epilog offsets are always encoded tail-relative: the first descriptor
-  // holds a negative byte offset from the fragment end, and each subsequent
-  // descriptor a (negative) delta from the previous epilog's start. The spec
-  // requires every descriptor in a fragment to use the same sign, so the
-  // descriptors must be listed in descending address order ("descending from
-  // tail"). EpilogMap is in ascending address order, so reverse it here before
-  // computing inheritance and emitting descriptors.
-  std::reverse(EpilogInfos.begin(), EpilogInfos.end());
+  // V3 epilog offsets are encoded tail-relative in descending address order.
+  std::reverse(Prep.EpilogInfos.begin(), Prep.EpilogInfos.end());
 
-  // --- Inheritance decisions ---
-  // Per the V3 spec, an epilog descriptor with NumberOfOps == 0 inherits its
-  // effective NumberOfOps, FirstOp, IpOffsetOfLastInstruction, and IP offset
-  // array from the first preceding descriptor with NumberOfOps != 0 (the
-  // "base"), not necessarily the immediately preceding descriptor. An epilog
-  // can therefore use the inherited (3-byte) descriptor when FirstOp,
-  // NumberOfOps, and relative IP offsets all match that base. NeedsLarge is a
-  // deterministic function of those fields (it is set when an IP offset exceeds
-  // the 1-byte range), so a matching FirstOp/NumberOfOps and IP offsets imply a
-  // matching NeedsLarge; we assert that invariant rather than test it.
-  for (unsigned I = 1, Base = 0; I < EpilogInfos.size(); ++I) {
-    auto &BaseEI = EpilogInfos[Base];
-    auto &Curr = EpilogInfos[I];
+  // Inheritance decisions: an epilog with NumberOfOps == 0 inherits from the
+  // nearest preceding non-inherited base descriptor.
+  for (unsigned I = 1, Base = 0; I < Prep.EpilogInfos.size(); ++I) {
+    auto &BaseEI = Prep.EpilogInfos[Base];
+    auto &Curr = Prep.EpilogInfos[I];
     if (Curr.FirstOp == BaseEI.FirstOp &&
         Curr.NumberOfOps == BaseEI.NumberOfOps &&
-        EpilogIpOffsetsMatch(*Curr.Epilog, *BaseEI.Epilog,
-                             OS->getAssembler())) {
+        EpilogIpOffsetsMatch(*Curr.Epilog, *BaseEI.Epilog, Asm)) {
       assert(Curr.NeedsLarge == BaseEI.NeedsLarge &&
-             "NeedsLarge must follow from matching FirstOp, NumberOfOps, and "
-             "IP offsets");
+             "NeedsLarge must follow from matching FirstOp, NumberOfOps, "
+             "IpOffsetOfLastInstruction, and IP offsets");
       Curr.Inherited = true;
-    } else
-      Base = I; // Curr is a full descriptor; it becomes the new base.
-  }
-
-  // --- Compute payload sizes ---
-  unsigned PrologIpEntrySize = NeedsLargeProlog ? 2 : 1;
-  unsigned EpilogDescBytes = 0;
-  for (const auto &EI : EpilogInfos) {
-    if (EI.Inherited) {
-      EpilogDescBytes += 3;
-    } else if (EI.NeedsLarge) {
-      // EPILOG_INFO_V3 (3) + EPILOG_INFO_LARGE_EX_V3 (4) + IP offsets (N*2)
-      EpilogDescBytes += 7 + EI.NumberOfOps * 2;
     } else {
-      // EPILOG_INFO_V3 (3) + EPILOG_INFO_EX_V3 (3) + IP offsets (N*1)
-      EpilogDescBytes += 6 + EI.NumberOfOps;
+      Base = I;
     }
   }
 
-  unsigned PrologIpBytes = PrologOpCount * PrologIpEntrySize;
-  unsigned WODPoolBytes = WODPool.size();
-  // When UNW_FLAG_LARGE is set, the SizeOfPrologHighByte sits at the start
-  // of the payload (immediately after the 4-byte fixed header) and is
-  // counted in PayloadWords. See decodeUnwindInfoV3 / the V3 spec:
-  //   handler_offset = ALIGN_UP(sizeof(UNWIND_INFO_V3) + PayloadWords * 2, 4)
-  unsigned LargeHeaderBytes = NeedsLargeProlog ? 1 : 0;
-  unsigned TotalPayloadBytes =
-      LargeHeaderBytes + PrologIpBytes + EpilogDescBytes + WODPoolBytes;
-  if (TotalPayloadBytes > 255 * 2) {
+  unsigned PrologIpEntrySize = Prep.NeedsLargeProlog ? 2 : 1;
+  unsigned EpilogDescBytes = 0;
+  for (const auto &EI : Prep.EpilogInfos) {
+    if (EI.Inherited)
+      EpilogDescBytes += 3;
+    else if (EI.NeedsLarge)
+      EpilogDescBytes += 7 + EI.NumberOfOps * 2;
+    else
+      EpilogDescBytes += 6 + EI.NumberOfOps;
+  }
+
+  unsigned LargeHeaderBytes = Prep.NeedsLargeProlog ? 1 : 0;
+  Prep.TotalPayloadBytes = LargeHeaderBytes +
+                           Prep.PrologOpCount * PrologIpEntrySize +
+                           EpilogDescBytes + Prep.WODPool.size();
+  return Prep;
+}
+
+/// Emit one prepared V3 UNWIND_INFO fragment and return its .xdata symbol.
+static MCSymbol *
+EmitUnwindInfoV3Fragment(MCStreamer &Streamer, const WinEH::FrameInfo *Info,
+                         const V3PreparedFragment &Prep, bool HasProlog,
+                         const MCSymbol *FragEndSym,
+                         const WinEH::FrameInfo::Segment *ChainedFrag) {
+  MCContext &Context = Streamer.getContext();
+  MCObjectStreamer *OS = static_cast<MCObjectStreamer *>(&Streamer);
+  const MCAssembler &Asm = OS->getAssembler();
+
+  if (Prep.EpilogInfos.size() > 7)
+    reportFatalUsageError("Too many epilogs for V3 encoding. Maximum is 7."
+                          " This function has " +
+                          Twine(Prep.EpilogInfos.size()));
+  if (Prep.TotalPayloadBytes > 255 * 2)
     reportFatalUsageError("Too much unwind info for V3 encoding. Maximum is "
                           "510 bytes. This function has " +
-                          Twine(TotalPayloadBytes));
-  }
-  uint8_t PayloadWords = (TotalPayloadBytes + 1) / 2;
+                          Twine(Prep.TotalPayloadBytes));
+  uint8_t PayloadWords = (Prep.TotalPayloadBytes + 1) / 2;
 
-  // ===================================================================
-  // Phase 2: Emission — emit header, payload, and trailer.
-  // ===================================================================
+  MCSymbol *Label = Context.createTempSymbol();
+  Streamer.emitValueToAlignment(Align(4));
+  Streamer.emitLabel(Label);
 
-  // --- Emit header (4 bytes, or 5 when UNW_FLAG_LARGE) ---
   uint8_t Flags = 0;
-  if (Info->ChainedParent)
+  bool HasChained =
+      (ChainedFrag != nullptr) || (HasProlog && Info->ChainedParent != nullptr);
+  if (HasChained) {
     Flags |= Win64EH::UNW_ChainInfo;
-  else {
+  } else if (HasProlog) {
     if (Info->HandlesUnwind)
       Flags |= Win64EH::UNW_TerminateHandler;
     if (Info->HandlesExceptions)
       Flags |= Win64EH::UNW_ExceptionHandler;
   }
-  if (NeedsLargeProlog)
+  if (Prep.NeedsLargeProlog)
     Flags |= Win64EH::UNW_FlagLarge;
 
   // Byte 0: (Flags << 3) | Version(3)
   Streamer.emitInt8((Flags << 3) | 3);
 
-  // Byte 1: SizeOfProlog (low byte, or full 8-bit value when not LARGE)
-  if (Info->PrologEnd) {
-    if (NeedsLargeProlog) {
-      // Emit low byte as a fixup; we'll emit the high byte after Byte 3.
-      // Use a 2-byte value at a temp symbol and extract bytes, OR just emit
-      // the known value if evaluable.
-      auto MaybePrologSize =
-          GetOptionalAbsDifference(Asm, Info->PrologEnd, Info->Begin);
-      if (MaybePrologSize) {
+  // Byte 1: SizeOfProlog (low byte when LARGE)
+  if (HasProlog && Info->PrologEnd) {
+    if (Prep.NeedsLargeProlog) {
+      if (auto MaybePrologSize =
+              GetOptionalAbsDifference(Asm, Info->PrologEnd, Info->Begin)) {
         Streamer.emitInt8(*MaybePrologSize & 0xFF);
       } else {
-        // Emit as 1-byte fixup for the low byte.
-        EmitAbsDifference(Streamer, Info->PrologEnd, Info->Begin);
+        const MCExpr *Diff = MCBinaryExpr::createSub(
+            MCSymbolRefExpr::create(Info->PrologEnd, Context),
+            MCSymbolRefExpr::create(Info->Begin, Context), Context);
+        const MCExpr *LowByte = MCBinaryExpr::createAnd(
+            Diff, MCConstantExpr::create(0xFF, Context), Context);
+        Streamer.emitValue(LowByte, 1);
       }
     } else {
       EmitAbsDifference(Streamer, Info->PrologEnd, Info->Begin);
@@ -733,19 +1074,16 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
   Streamer.emitInt8(PayloadWords);
 
   // Byte 3: (NumberOfEpilogs << 5) | NumberOfPrologOps
-  uint8_t NumberOfEpilogs = EpilogInfos.size();
-  Streamer.emitInt8((NumberOfEpilogs << 5) | (PrologOpCount & 0x1F));
+  uint8_t NumberOfEpilogs = Prep.EpilogInfos.size();
+  Streamer.emitInt8((NumberOfEpilogs << 5) | (Prep.PrologOpCount & 0x1F));
 
   // Byte 4 (LARGE only): SizeOfPrologHighByte
-  if (NeedsLargeProlog) {
-    if (Info->PrologEnd) {
-      auto MaybePrologSize =
-          GetOptionalAbsDifference(Asm, Info->PrologEnd, Info->Begin);
-      if (MaybePrologSize) {
+  if (Prep.NeedsLargeProlog) {
+    if (HasProlog && Info->PrologEnd) {
+      if (auto MaybePrologSize =
+              GetOptionalAbsDifference(Asm, Info->PrologEnd, Info->Begin)) {
         Streamer.emitInt8((*MaybePrologSize >> 8) & 0xFF);
       } else {
-        // Can't evaluate at this point — emit a fixup that shifts the
-        // difference right by 8 to extract the high byte.
         const MCExpr *Diff = MCBinaryExpr::createSub(
             MCSymbolRefExpr::create(Info->PrologEnd, Context),
             MCSymbolRefExpr::create(Info->Begin, Context), Context);
@@ -758,33 +1096,20 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
     }
   }
 
-  // --- Emit prolog IP offsets (8-bit or 16-bit) ---
-  for (auto &[InstLabel, BeginLabel] : PrologIpLabels) {
-    if (NeedsLargeProlog)
+  // Prolog IP offsets (8-bit or 16-bit)
+  for (auto &[InstLabel, BeginLabel] : Prep.PrologIpLabels) {
+    if (Prep.NeedsLargeProlog)
       EmitAbsDifference16(Streamer, InstLabel, BeginLabel);
     else
       EmitAbsDifference(Streamer, InstLabel, BeginLabel);
   }
 
-  // --- Emit epilog descriptors ---
+  // Epilog descriptors
   const MCSymbol *PrevEpilogStart = nullptr;
   [[maybe_unused]] uint8_t BaseEpiFlags = 0;
-  for (const auto &EI : EpilogInfos) {
+  for (const auto &EI : Prep.EpilogInfos) {
     const auto &Epilog = *EI.Epilog;
-
-    // FlagsAndNumOps: bits [2:0] = flags, bits [7:3] = NumberOfOps.
-    // For inherited descriptors, NumberOfOps = 0.
-    //
-    // Per the V3 spec, Flags bits 0 and 1 are NOT inherited by a descriptor
-    // with NumberOfOps == 0; the producer must replicate them so they have the
-    // same value as the base descriptor's. Since inheritance requires a
-    // matching NeedsLarge value, EI.NeedsLarge already equals the base's, so we
-    // emit EPILOG_INFO_LARGE for inherited descriptors too.
-    uint8_t EpiFlags = 0;
-    if (EI.NeedsLarge)
-      EpiFlags |= Win64EH::EPILOG_INFO_LARGE;
-    // An inherited descriptor must replicate the base descriptor's flags bits
-    // 0 and 1; verify we are about to emit a byte consistent with the base.
+    uint8_t EpiFlags = EI.NeedsLarge ? Win64EH::EPILOG_INFO_LARGE : 0;
     assert((!EI.Inherited || (EpiFlags & 0x03) == (BaseEpiFlags & 0x03)) &&
            "inherited epilog must replicate base descriptor's flags bits 0-1");
     if (!EI.Inherited)
@@ -792,29 +1117,20 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
     uint8_t EpiNumOps = EI.Inherited ? 0 : EI.NumberOfOps;
     Streamer.emitInt8((EpiNumOps << 3) | EpiFlags);
 
-    // EpilogOffset: signed 16-bit, always tail-relative (see
-    // MCUnwindV3EpilogOffsetTargetExpr). The first descriptor holds the
-    // negative byte offset from the fragment end; each subsequent descriptor
-    // holds the delta from the previous epilog's start. Emitted in descending
-    // address order, every offset is non-positive, satisfying the V3
-    // "all epilogs use the same sign" rule.
     {
       const MCExpr *EpilogOffsetExpr = MCUnwindV3EpilogOffsetTargetExpr::create(
-          *Info, Epilog.Start, PrevEpilogStart, Epilog.Loc, Context);
+          *Info, Epilog.Start, PrevEpilogStart, FragEndSym, Epilog.Loc,
+          Context);
       OS->ensureHeadroom(2);
       OS->addFixup(EpilogOffsetExpr, FK_Data_2);
       OS->appendContents(2, 0);
     }
     PrevEpilogStart = Epilog.Start;
 
-    // Full descriptor fields (only for non-inherited epilogs).
     if (!EI.Inherited) {
-      // FirstOp: byte offset into WOD pool (2 bytes LE).
       Streamer.emitInt8(EI.FirstOp & 0xFF);
       Streamer.emitInt8((EI.FirstOp >> 8) & 0xFF);
 
-      // IpOffsetOfLastInstruction: 8-bit or 16-bit depending on
-      // EPILOG_INFO_LARGE.
       {
         const MCExpr *LastInstOffsetExpr = MCBinaryExpr::createSub(
             MCSymbolRefExpr::create(Epilog.End, Context),
@@ -825,7 +1141,6 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
         OS->appendContents(FixupSize, 0);
       }
 
-      // Epilog IP offsets (forward order: body-to-terminator).
       for (const auto &EpiInst : Epilog.Instructions) {
         if (EI.NeedsLarge)
           EmitAbsDifference16(Streamer, EpiInst.Label, Epilog.Start);
@@ -835,36 +1150,261 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
     }
   }
 
-  // --- Emit WOD pool ---
-  for (uint8_t B : WODPool)
+  for (uint8_t B : Prep.WODPool)
     Streamer.emitInt8(B);
 
-  // --- Pad to PayloadWords * 2 bytes ---
-  // PayloadWords = (TotalPayloadBytes + 1) / 2, so at most 1 byte of padding.
-  if (TotalPayloadBytes % 2 != 0)
+  if (Prep.TotalPayloadBytes % 2 != 0)
     Streamer.emitInt8(0);
-
-  // --- Pad to 4-byte boundary before handler/chain info ---
-  // Per the V3 spec, the handler RVA / chained RUNTIME_FUNCTION begins at
-  //   handler_offset = ALIGN_UP(sizeof(UNWIND_INFO_V3) + PayloadWords * 2, 4)
-  // The unwind info structure itself is 4-byte aligned, so when PayloadWords
-  // is odd, the natural end of the payload sits at +2 mod 4 and requires 2
-  // additional zero bytes of padding before the handler/chain.
   if (PayloadWords % 2 != 0)
     Streamer.emitInt16(0);
 
-  // --- Emit handler/chained info (same position as V1/V2) ---
-  if (Flags & Win64EH::UNW_ChainInfo)
-    EmitRuntimeFunction(Streamer, Info->ChainedParent);
+  if (ChainedFrag)
+    EmitRuntimeFunction(Streamer, Info, *ChainedFrag);
+  else if (Flags & Win64EH::UNW_ChainInfo)
+    EmitChainedParentRuntimeFunction(Streamer, Info->ChainedParent);
   else if (Flags &
            (Win64EH::UNW_TerminateHandler | Win64EH::UNW_ExceptionHandler))
     Streamer.emitValue(
         MCSymbolRefExpr::create(Info->ExceptionHandler,
                                 MCSymbolRefExpr::VK_COFF_IMGREL32, Context),
         4);
-  else if (PayloadWords == 0) {
-    // Minimum size: pad to 8 bytes total.
+  else if (PayloadWords == 0)
     Streamer.emitInt32(0);
+
+  return Label;
+}
+
+/// FrameHandler4 encodes IP-to-state deltas relative to each .pdata fragment's
+/// StartAddress, so an MC-only chained split without SeparatedIPToStateMap
+/// would corrupt EH state lookup at runtime. Diagnose on all split paths.
+static bool checkV3FH4AutosplitError(MCContext &Context,
+                                     const WinEH::FrameInfo *Info) {
+  const WinEH::FrameInfo *RootInfo = Info;
+  while (RootInfo->ChainedParent)
+    RootInfo = RootInfo->ChainedParent;
+  if (!RootInfo->ExceptionHandler)
+    return false;
+  StringRef HandlerName = RootInfo->ExceptionHandler->getName();
+  if (HandlerName != "__CxxFrameHandler4" &&
+      HandlerName != "__GSHandlerCheck_EH4")
+    return false;
+  Context.reportError(Info->FunctionLoc,
+                      "Unwind v3 MC-level chained split is incompatible with "
+                      "__CxxFrameHandler4 metadata in " +
+                          Info->Function->getName());
+  return true;
+}
+
+/// Emit V3 UNWIND_INFO for a single frame, automatically partitioning into
+/// chained RUNTIME_FUNCTION fragments stored in Info->Segments when >7 epilogs,
+/// >32 KB epilog deltas, or >510 B payload exceed single-fragment limits.
+/// When EmitFirstOnly is true (invoked from .seh_handlerdata), emits only
+/// Fragment 0 and records Info->V3EmittedEpilogs so Emit() resumes cleanly.
+static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info,
+                             bool EmitFirstOnly = false) {
+  const bool Resume = (Info->Symbol != nullptr);
+  MCContext &Context = Streamer.getContext();
+  MCObjectStreamer *OS = static_cast<MCObjectStreamer *>(&Streamer);
+  const MCAssembler &Asm = OS->getAssembler();
+
+  bool Valid = true;
+  if (!Resume) {
+    for (const auto &Inst : Info->Instructions)
+      Valid &= ValidateV3Instruction(Context, Info->FunctionLoc, Inst);
+  }
+  SmallVector<const WinEH::FrameInfo::Epilog *, 8> AllEpilogs;
+  for (const auto &[EpilogSym, Epilog] : Info->EpilogMap) {
+    if (Epilog.Instructions.empty())
+      continue;
+    if (!Resume || AllEpilogs.size() >= Info->V3EmittedEpilogs) {
+      for (const auto &Inst : Epilog.Instructions)
+        Valid &= ValidateV3Instruction(Context, Epilog.Loc, Inst);
+    }
+    AllEpilogs.push_back(&Epilog);
+  }
+  if (!Valid) {
+    if (!Info->Symbol) {
+      MCSymbol *Sym = Context.createTempSymbol();
+      Streamer.emitLabel(Sym);
+      Info->Symbol = Sym;
+    }
+    return;
+  }
+
+  constexpr int64_t MaxEpilogDelta = 32768; // -INT16_MIN
+  constexpr unsigned MaxPayloadBytes = 255 * 2;
+  constexpr size_t MaxEpilogsPerFragment = 7;
+  constexpr size_t X64MaxRelaxableInstBytes = 15;
+
+  const MCSymbol *EndSym = Info->End ? Info->End : Info->FuncletOrFuncEnd;
+
+  auto recordSegment = [&](const MCSymbol *BeginSym, const MCSymbol *FragEnd,
+                           bool HasProlog, MCSymbol *XDataSym) {
+    WinEH::FrameInfo::Segment Seg(WinEH::FrameInfo::CodePos(BeginSym),
+                                  WinEH::FrameInfo::CodePos(FragEnd),
+                                  HasProlog);
+    Seg.Symbol = XDataSym;
+    Info->Segments.push_back(std::move(Seg));
+  };
+
+  if (!Resume) {
+    bool FitsSingle = !Info->Begin || !EndSym || AllEpilogs.empty();
+    V3PreparedFragment SinglePrep;
+    if (!FitsSingle && AllEpilogs.size() <= MaxEpilogsPerFragment) {
+      bool InRange =
+          estimateUpperBoundDistance(Asm, AllEpilogs.back()->Start, EndSym,
+                                     X64MaxRelaxableInstBytes) <=
+          MaxEpilogDelta;
+      for (size_t I = 0; InRange && I + 1 < AllEpilogs.size(); ++I) {
+        if (estimateUpperBoundDistance(Asm, AllEpilogs[I]->Start,
+                                       AllEpilogs[I + 1]->Start,
+                                       X64MaxRelaxableInstBytes) >
+            MaxEpilogDelta)
+          InRange = false;
+      }
+      if (InRange) {
+        SinglePrep = PrepareV3FragmentPayload(Info, Asm, /*HasProlog=*/true,
+                                              AllEpilogs);
+        FitsSingle = (SinglePrep.TotalPayloadBytes <= MaxPayloadBytes);
+      }
+    } else if (FitsSingle) {
+      SinglePrep =
+          PrepareV3FragmentPayload(Info, Asm, /*HasProlog=*/true, AllEpilogs);
+    }
+
+    if (FitsSingle) {
+      const MCSymbol *SingleFragEnd =
+          (EmitFirstOnly && !Info->End && EndSym) ? EndSym : nullptr;
+      MCSymbol *XDataSym = EmitUnwindInfoV3Fragment(
+          Streamer, Info, SinglePrep, /*HasProlog=*/true, SingleFragEnd,
+          /*ChainedFrag=*/nullptr);
+      Info->Symbol = XDataSym;
+      if (SingleFragEnd) {
+        recordSegment(Info->Begin, SingleFragEnd, /*HasProlog=*/true, XDataSym);
+        Info->V3EmittedEpilogs = AllEpilogs.size();
+      }
+      return;
+    }
+  }
+
+  const MCSymbol *CurBeginSym = Info->Begin;
+  size_t Idx = 0;
+
+  if (Resume) {
+    assert(!Info->Segments.empty() && "missing deferred Fragment 0 state");
+    CurBeginSym = Info->Segments.front().End.Base;
+    Idx = Info->V3EmittedEpilogs;
+    // If .seh_handlerdata was immediately followed by .seh_endproc with no
+    // intervening code or epilogs, no continuation fragment is needed.
+    if (Idx == AllEpilogs.size() &&
+        GetOptionalAbsDifference(Asm, EndSym, CurBeginSym) == 0)
+      return;
+  }
+
+  // Splitting is definitely required (either initial split or post-handlerdata
+  // continuation): reject unannounced MC splits on FH4 functions.
+  if (checkV3FH4AutosplitError(Context, Info)) {
+    if (!Info->Symbol) {
+      MCSymbol *Sym = Context.createTempSymbol();
+      Streamer.emitLabel(Sym);
+      Info->Symbol = Sym;
+    }
+    return;
+  }
+
+  while (Idx < AllEpilogs.size()) {
+    const bool IsFirst = Info->Segments.empty();
+    const size_t MaxTake =
+        std::min(AllEpilogs.size() - Idx, MaxEpilogsPerFragment);
+    size_t Take = 0;
+    V3PreparedFragment BestPrep;
+
+    for (size_t Count = 1; Count <= MaxTake; ++Count) {
+      if (Count > 1) {
+        const auto *PrevEp = AllEpilogs[Idx + Count - 2];
+        const auto *CurrEp = AllEpilogs[Idx + Count - 1];
+        if (estimateUpperBoundDistance(Asm, PrevEp->Start, CurrEp->Start,
+                                       X64MaxRelaxableInstBytes) >
+            MaxEpilogDelta)
+          break;
+      }
+      ArrayRef<const WinEH::FrameInfo::Epilog *> Slice(AllEpilogs.data() + Idx,
+                                                       Count);
+      V3PreparedFragment Cand =
+          PrepareV3FragmentPayload(Info, Asm, /*HasProlog=*/IsFirst, Slice);
+      if (Cand.TotalPayloadBytes > MaxPayloadBytes)
+        break;
+      BestPrep = std::move(Cand);
+      Take = Count;
+    }
+
+    const WinEH::FrameInfo::Segment *ChainFrag =
+        IsFirst ? nullptr : &Info->Segments.front();
+
+    if (Take == 0) {
+      if (!IsFirst)
+        reportFatalUsageError("Too much unwind info for V3 encoding. Maximum "
+                              "is 510 bytes.");
+      // Prolog + first epilog exceeded 510 bytes: emit prolog-only Fragment 0.
+      V3PreparedFragment PrologOnly =
+          PrepareV3FragmentPayload(Info, Asm, /*HasProlog=*/true, {});
+      const MCSymbol *FragEndSym = AllEpilogs[0]->Start;
+      MCSymbol *XDataSym = EmitUnwindInfoV3Fragment(
+          Streamer, Info, PrologOnly, /*HasProlog=*/true, FragEndSym,
+          /*ChainedFrag=*/nullptr);
+      Info->Symbol = XDataSym;
+      recordSegment(CurBeginSym, FragEndSym, /*HasProlog=*/true, XDataSym);
+      if (EmitFirstOnly) {
+        Info->V3EmittedEpilogs = 0;
+        return;
+      }
+      CurBeginSym = FragEndSym;
+      continue;
+    }
+
+    const size_t EndIdx = Idx + Take;
+    const WinEH::FrameInfo::Epilog *LastEp = AllEpilogs[EndIdx - 1];
+    const MCSymbol *NextBound =
+        EndIdx < AllEpilogs.size() ? AllEpilogs[EndIdx]->Start : EndSym;
+    const MCSymbol *FragEndSym = nullptr;
+    if (estimateUpperBoundDistance(Asm, LastEp->Start, NextBound,
+                                   X64MaxRelaxableInstBytes) <= MaxEpilogDelta)
+      FragEndSym = NextBound;
+    else if (LastEp->AfterTerminator &&
+             estimateUpperBoundDistance(Asm, LastEp->Start,
+                                        LastEp->AfterTerminator,
+                                        X64MaxRelaxableInstBytes) <=
+                 MaxEpilogDelta)
+      FragEndSym = LastEp->AfterTerminator;
+    else
+      FragEndSym = LastEp->End;
+
+    MCSymbol *XDataSym = EmitUnwindInfoV3Fragment(
+        Streamer, Info, BestPrep, /*HasProlog=*/IsFirst, FragEndSym, ChainFrag);
+    if (IsFirst)
+      Info->Symbol = XDataSym;
+    recordSegment(CurBeginSym, FragEndSym, /*HasProlog=*/IsFirst, XDataSym);
+    if (EmitFirstOnly) {
+      Info->V3EmittedEpilogs = EndIdx;
+      return;
+    }
+
+    CurBeginSym = FragEndSym;
+    Idx = EndIdx;
+  }
+
+  // Emit a final 0-epilog chained fragment for any trailing code past the last
+  // epilog (e.g. >32 KB after the last epilog or code after .seh_handlerdata).
+  if (CurBeginSym != EndSym) {
+    V3PreparedFragment EmptyPrep =
+        PrepareV3FragmentPayload(Info, Asm, /*HasProlog=*/false, {});
+    const WinEH::FrameInfo::Segment *ChainFrag =
+        Info->Segments.empty() ? nullptr : &Info->Segments.front();
+    MCSymbol *XDataSym = EmitUnwindInfoV3Fragment(
+        Streamer, Info, EmptyPrep, /*HasProlog=*/false, EndSym, ChainFrag);
+    recordSegment(CurBeginSym, EndSym, /*HasProlog=*/false, XDataSym);
+    if (!Info->Symbol)
+      Info->Symbol = XDataSym;
   }
 }
 
@@ -903,7 +1443,7 @@ static void EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info) {
   streamer.emitLabel(Label);
   info->Symbol = Label;
 
-  uint8_t numCodes = CountOfUnwindCodes(info->Instructions);
+  size_t numCodes = CountOfUnwindCodes(info->Instructions);
   bool LastEpilogIsAtEnd = false;
   bool AddPaddingEpilogCode = false;
   uint8_t EpilogSize = 0;
@@ -959,7 +1499,7 @@ static void EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info) {
     }
 
     // Too many epilogs to handle.
-    if ((size_t)numCodes + numEpilogCodes > UINT8_MAX) {
+    if (numCodes + numEpilogCodes > UINT8_MAX) {
       context.reportError(info->FunctionLoc,
                           "Too many unwind codes with Unwind v2 enabled in " +
                               info->Function->getName());
@@ -967,6 +1507,12 @@ static void EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info) {
     }
 
     numCodes += numEpilogCodes;
+  }
+
+  if (numCodes > UINT8_MAX) {
+    context.reportError(info->FunctionLoc,
+                        "Too many unwind codes in " + info->Function->getName());
+    return;
   }
 
   // Upper 3 bits are the version number.
@@ -988,9 +1534,17 @@ static void EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info) {
 
   streamer.emitInt8(numCodes);
 
+  // Windows ntdll!RtlVirtualUnwind and CRT __GSHandlerCheckCommon read
+  // FrameRegister and FrameOffset directly from the leaf (chained) UNWIND_INFO
+  // header without walking UNW_FLAG_CHAININFO. Propagate any active frame
+  // pointer definition from the chained ancestor chain.
+  const WinEH::FrameInfo *FrameSource = info;
+  while (FrameSource && FrameSource->LastFrameInst < 0)
+    FrameSource = FrameSource->ChainedParent;
   uint8_t frame = 0;
-  if (info->LastFrameInst >= 0) {
-    WinEH::Instruction &frameInst = info->Instructions[info->LastFrameInst];
+  if (FrameSource) {
+    const WinEH::Instruction &frameInst =
+        FrameSource->Instructions[FrameSource->LastFrameInst];
     assert(frameInst.Operation == Win64EH::UOP_SetFPReg);
     frame = (frameInst.Register & 0x0F) | (frameInst.Offset & 0xF0);
   }
@@ -1026,13 +1580,10 @@ static void EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info) {
   if (AddPaddingEpilogCode)
     streamer.emitInt16(Win64EH::UOP_Epilog << 8);
 
-  // Emit unwind instructions (in reverse order).
-  uint8_t numInst = info->Instructions.size();
-  for (uint8_t c = 0; c < numInst; ++c) {
-    WinEH::Instruction inst = info->Instructions.back();
-    info->Instructions.pop_back();
+  // Emit unwind instructions (in reverse order), keeping info->Instructions
+  // intact so chained child fragments can inspect ChainedParent's LastFrameInst.
+  for (const WinEH::Instruction &inst : llvm::reverse(info->Instructions))
     EmitUnwindCode(streamer, info->Begin, inst);
-  }
 
   // For alignment purposes, the instruction array will always have an even
   // number of entries, with the final entry potentially unused (in which case
@@ -1043,7 +1594,7 @@ static void EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info) {
   }
 
   if (flags & (Win64EH::UNW_ChainInfo << 3))
-    EmitRuntimeFunction(streamer, info->ChainedParent);
+    EmitChainedParentRuntimeFunction(streamer, info->ChainedParent);
   else if (flags &
            ((Win64EH::UNW_TerminateHandler|Win64EH::UNW_ExceptionHandler) << 3))
     streamer.emitValue(MCSymbolRefExpr::create(info->ExceptionHandler,
@@ -1098,7 +1649,9 @@ bool MCUnwindV3EpilogOffsetTargetExpr::evaluateAsRelocatableImpl(
   // first byte past the end of the fragment); subsequent descriptors are
   // encoded relative to the previous epilog's start. Both bases yield a
   // non-positive offset, as required by the V3 "same sign" rule.
-  const MCSymbol *Base = PrevEpilogStart ? PrevEpilogStart : FrameInfo.End;
+  const MCSymbol *Base = PrevEpilogStart
+                             ? PrevEpilogStart
+                             : (FragEnd ? FragEnd : FrameInfo.End);
   if (!Base) {
     Asm->getContext().reportError(
         Loc, "Missing fragment end for V3 epilog offset in " +
@@ -1130,7 +1683,10 @@ void llvm::Win64EH::UnwindEmitter::Emit(MCStreamer &Streamer) const {
   for (const auto &CFI : Streamer.getWinFrameInfos()) {
     MCSection *XData = Streamer.getAssociatedXDataSection(CFI->TextSection);
     Streamer.switchSection(XData);
-    ::EmitUnwindInfo(Streamer, CFI.get());
+    if (CFI->Version == 3 && (!CFI->Symbol || !CFI->Segments.empty()))
+      EmitUnwindInfoV3(Streamer, CFI.get(), /*EmitFirstOnly=*/false);
+    else
+      ::EmitUnwindInfo(Streamer, CFI.get());
   }
 
   // Now emit RUNTIME_FUNCTION entries.
@@ -1144,6 +1700,22 @@ void llvm::Win64EH::UnwindEmitter::Emit(MCStreamer &Streamer) const {
 void llvm::Win64EH::UnwindEmitter::EmitUnwindInfo(MCStreamer &Streamer,
                                                   WinEH::FrameInfo *info,
                                                   bool HandlerData) const {
+  // Defer V3 emission without handler data to Emit() so frames exceeding
+  // single-fragment limits can be auto-split once Info->End is known.
+  if (info->Version == 3 && !HandlerData)
+    return;
+
+  if (info->Version == 3 && HandlerData && !info->Symbol) {
+    if (!info->End && !info->FuncletOrFuncEnd) {
+      Streamer.switchSection(info->TextSection);
+      info->FuncletOrFuncEnd = Streamer.emitCFILabel();
+    }
+    MCSection *XData = Streamer.getAssociatedXDataSection(info->TextSection);
+    Streamer.switchSection(XData);
+    EmitUnwindInfoV3(Streamer, info, /*EmitFirstOnly=*/true);
+    return;
+  }
+
   // Switch sections (the static function above is meant to be called from
   // here and from Emit().
   MCSection *XData = Streamer.getAssociatedXDataSection(info->TextSection);
@@ -1681,48 +2253,395 @@ static int getARM64OffsetInProlog(ArrayRef<WinEH::Instruction> Prolog,
   return ARM64CountOfUnwindCodes(Prolog.drop_front(Epilog.size()));
 }
 
-static int checkARM64PackedEpilog(MCStreamer &streamer, WinEH::FrameInfo *info,
-                                  WinEH::FrameInfo::Segment *Seg,
-                                  ArrayRef<WinEH::Instruction> Prolog,
-                                  int PrologCodeBytes) {
-  // Can only pack if there's one single epilog
-  if (Seg->Epilogs.size() != 1)
-    return -1;
+namespace {
+struct LengthPartitionPolicy {
+  int64_t ExactSegLimit;        // 0xFFFFC (ARM64), 0x7FFFC (ARMNT)
+  int64_t ConservativeSegLimit; // 0xFC000 (ARM64), 0x7F000 (ARMNT)
+  int64_t MaxSingleSegBytes;    // 0xFFFFC (ARM64), 0x7FFFE (ARMNT)
+  int64_t EpilogTailPadBytes;   // 4 (ARM64 trailing ret), 0 (ARMNT)
+  size_t MaxRelaxableInstBytes; // 4 (ARM64 & Thumb-2)
+};
 
-  MCSymbol *Sym = Seg->Epilogs.begin()->first;
+struct PackedEpilogResult {
+  int Offset = -1;
+  bool SharedWithProlog = false;
+};
+} // namespace
+
+/// Partition a function into one or more .pdata/.xdata segments whose lengths
+/// respect Policy limits, ensuring no epilogue crosses a segment boundary.
+/// Handles both exact (pre-layout evaluatable) lengths and non-evaluable
+/// fragments (.align, .fill, relaxable branches), including slicing >SegLimit
+/// FT_Data fragments around embedded epilogues.
+static void partitionSegmentsByLength(
+    MCStreamer &Streamer, WinEH::FrameInfo *Info,
+    const LengthPartitionPolicy &Policy,
+    function_ref<int64_t(const WinEH::FrameInfo::Epilog &)> GetExactEpilogLen) {
+  auto *OS = static_cast<MCObjectStreamer *>(&Streamer);
+  MCAssembler &Asm = OS->getAssembler();
+  MCContext &Context = Streamer.getContext();
+
+  if (auto RawFuncLength = GetOptionalAbsDifference(Asm, Info->FuncletOrFuncEnd,
+                                                    Info->Begin)) {
+    if (*RawFuncLength <= Policy.MaxSingleSegBytes) {
+      WinEH::FrameInfo::Segment Seg(
+          WinEH::FrameInfo::CodePos(Info->Begin, 0),
+          WinEH::FrameInfo::CodePos(Info->Begin, *RawFuncLength),
+          /*HasProlog=*/true);
+      for (const auto &I : Info->EpilogMap)
+        Seg.Epilogs.push_back(I.first);
+      Info->Segments.push_back(std::move(Seg));
+      return;
+    }
+
+    struct EpilogRange {
+      MCSymbol *Start;
+      int64_t Offset;
+      int64_t End;
+    };
+    SmallVector<EpilogRange, 4> Epilogs;
+    for (const auto &I : Info->EpilogMap) {
+      int64_t Offset = GetAbsDifference(Streamer, I.first, Info->Begin);
+      int64_t End = std::min(*RawFuncLength, Offset + GetExactEpilogLen(I.second));
+      Epilogs.push_back({I.first, Offset, End});
+    }
+    llvm::stable_sort(Epilogs, [](const EpilogRange &A, const EpilogRange &B) {
+      return A.Offset < B.Offset;
+    });
+
+    int64_t SegOffset = 0;
+    size_t E = 0;
+    while (*RawFuncLength - SegOffset > Policy.ExactSegLimit) {
+      int64_t SegLength = Policy.ExactSegLimit;
+      int64_t SegEnd = SegOffset + SegLength;
+      SmallVector<MCSymbol *, 4> SegEpilogs;
+      while (E < Epilogs.size() && Epilogs[E].End <= SegEnd) {
+        SegEpilogs.push_back(Epilogs[E].Start);
+        ++E;
+      }
+      if (E < Epilogs.size() && Epilogs[E].Offset < SegEnd &&
+          Epilogs[E].Offset > SegOffset)
+        SegLength = Epilogs[E].Offset - SegOffset;
+
+      WinEH::FrameInfo::Segment Seg(
+          WinEH::FrameInfo::CodePos(Info->Begin, SegOffset),
+          WinEH::FrameInfo::CodePos(Info->Begin, SegOffset + SegLength),
+          /*HasProlog=*/SegOffset == 0);
+      Seg.Epilogs = std::move(SegEpilogs);
+      Info->Segments.push_back(std::move(Seg));
+      SegOffset += SegLength;
+    }
+
+    WinEH::FrameInfo::Segment LastSeg(
+        WinEH::FrameInfo::CodePos(Info->Begin, SegOffset),
+        WinEH::FrameInfo::CodePos(Info->Begin, *RawFuncLength),
+        /*HasProlog=*/SegOffset == 0);
+    for (; E < Epilogs.size(); ++E)
+      LastSeg.Epilogs.push_back(Epilogs[E].Start);
+    Info->Segments.push_back(std::move(LastSeg));
+    return;
+  }
+
+  // Non-evaluable function length (.align, .fill, relaxable branches): check
+  // conservative upper bound first to avoid splitting small functions.
+  int64_t UpperBound = estimateUpperBoundDistance(
+      Asm, Info->Begin, Info->FuncletOrFuncEnd, Policy.MaxRelaxableInstBytes);
+  if (UpperBound <= Policy.MaxSingleSegBytes) {
+    WinEH::FrameInfo::Segment Seg(
+        WinEH::FrameInfo::CodePos(Info->Begin, 0),
+        WinEH::FrameInfo::CodePos(Info->FuncletOrFuncEnd, 0),
+        /*HasProlog=*/true);
+    for (const auto &I : Info->EpilogMap)
+      Seg.Epilogs.push_back(I.first);
+    Info->Segments.push_back(std::move(Seg));
+    return;
+  }
+
+  const int64_t SegLimit = Policy.ConservativeSegLimit;
+  auto makeFragSym = [&](MCFragment *F, uint64_t FragOff) -> MCSymbol * {
+    MCSymbol *Sym = Context.createTempSymbol();
+    Sym->setFragment(F);
+    Sym->setOffset(FragOff);
+    Asm.registerSymbol(*Sym);
+    return Sym;
+  };
+
+  MCFragment *StartFrag = Info->Begin->getFragment();
+  MCFragment *EndFrag = Info->FuncletOrFuncEnd->getFragment();
+
+  auto advanceEpilogTail =
+      [&](const MCFragment *EF,
+          int64_t EndOff) -> std::pair<const MCFragment *, int64_t> {
+    int64_t Rem = Policy.EpilogTailPadBytes;
+    if (Rem <= 0)
+      return {EF, EndOff};
+    const MCFragment *CurF = EF;
+    int64_t CurOff = EndOff;
+    const MCFragment *ResF = EF;
+    int64_t ResOff = EndOff;
+    while (CurF && Rem > 0) {
+      if (CurF->getKind() == MCFragment::FT_Data) {
+        int64_t FragEnd =
+            (CurF == EndFrag)
+                ? static_cast<int64_t>(Info->FuncletOrFuncEnd->getOffset())
+                : static_cast<int64_t>(CurF->getSize());
+        int64_t Avail = std::max<int64_t>(0, FragEnd - CurOff);
+        if (Avail > 0) {
+          int64_t Take = std::min(Rem, Avail);
+          CurOff += Take;
+          Rem -= Take;
+          ResF = CurF;
+          ResOff = CurOff;
+          if (Rem == 0)
+            break;
+        }
+      } else if (CurF->getKind() == MCFragment::FT_Align) {
+        // Alignment padding between .seh_endepilogue and the epilogue
+        // terminator does not consume EpilogTailPadBytes; keep scanning.
+      } else {
+        // Non-data fragment (e.g. a relaxable branch terminator) immediately
+        // following .seh_endepilogue: include it in the epilogue span so the
+        // terminator cannot be split into the next segment.
+        FragBound FB =
+            estimateFragmentBound(Asm, *CurF, Policy.MaxRelaxableInstBytes);
+        int64_t FragEnd =
+            (CurF == EndFrag)
+                ? static_cast<int64_t>(Info->FuncletOrFuncEnd->getOffset())
+                : FB.MaxBytes;
+        if (FragEnd > 0) {
+          ResF = CurF;
+          ResOff = (CurF->getKind() == MCFragment::FT_Fill ||
+                    CurF->getKind() == MCFragment::FT_Nops)
+                       ? std::min(Rem, FragEnd)
+                       : FragEnd;
+          break;
+        }
+      }
+      if (CurF == EndFrag)
+        break;
+      CurF = CurF->getNext();
+      CurOff = 0;
+    }
+    return {ResF, ResOff};
+  };
+
+  struct FragEpilogSpan {
+    MCSymbol *StartSym;
+    int64_t StartOff;
+    int64_t EndOff;
+    bool EndsInSameFrag;
+  };
+  DenseMap<const MCFragment *, SmallVector<FragEpilogSpan, 2>> EpSpansByFrag;
+  DenseMap<const MCFragment *, std::pair<unsigned, int64_t>> CrossFragEnds;
+  for (const auto &I : Info->EpilogMap) {
+    MCSymbol *EpStart = I.first;
+    const MCSymbol *EpEnd = I.second.End ? I.second.End : EpStart;
+    const MCFragment *SF = EpStart->getFragment();
+    const MCFragment *EF = EpEnd->getFragment();
+    int64_t StartOff = static_cast<int64_t>(EpStart->getOffset());
+    auto [TailF, TailOff] =
+        advanceEpilogTail(EF, static_cast<int64_t>(EpEnd->getOffset()));
+    if (SF == TailF) {
+      EpSpansByFrag[SF].push_back({EpStart, StartOff, TailOff, true});
+    } else {
+      EpSpansByFrag[SF].push_back({EpStart, StartOff, 0, false});
+      auto &Entry = CrossFragEnds[TailF];
+      Entry.first++;
+      Entry.second = std::max(Entry.second, TailOff);
+    }
+  }
+  for (auto &KV : EpSpansByFrag) {
+    llvm::stable_sort(KV.second,
+                      [](const FragEpilogSpan &A, const FragEpilogSpan &B) {
+                        return A.StartOff < B.StartOff;
+                      });
+  }
+
+  WinEH::FrameInfo::CodePos CurBegin(Info->Begin, 0);
+  int64_t CurBound = 0;
+  SmallVector<MCSymbol *, 4> CurEpilogs;
+  unsigned ActiveEpilogs = 0;
+
+  auto flushSegmentAt = [&](WinEH::FrameInfo::CodePos EndPos) {
+    WinEH::FrameInfo::Segment Seg(CurBegin, EndPos, Info->Segments.empty());
+    Seg.Epilogs = std::move(CurEpilogs);
+    Info->Segments.push_back(std::move(Seg));
+    CurBegin = EndPos;
+    CurBound = 0;
+    CurEpilogs.clear();
+  };
+
+  for (MCFragment *F = StartFrag; F; F = F->getNext()) {
+    int64_t FStart =
+        (F == StartFrag) ? static_cast<int64_t>(Info->Begin->getOffset()) : 0;
+    FragBound FB = estimateFragmentBound(Asm, *F, Policy.MaxRelaxableInstBytes);
+    int64_t FEnd = (F == EndFrag)
+                       ? static_cast<int64_t>(Info->FuncletOrFuncEnd->getOffset())
+                       : FB.MaxBytes;
+    bool IsUnbounded =
+        (F != EndFrag) && (FB.IsUnboundedFill || FB.IsUnknown);
+    int64_t FSize =
+        IsUnbounded ? UnboundedDistance : std::max<int64_t>(0, FEnd - FStart);
+
+    // Flush accumulated bytes before F if adding F would exceed SegLimit.
+    // Guard FSize > 0 so an empty EndFrag after an unbounded fill does not
+    // create a 0-byte trailing segment.
+    if (CurBound > 0 && FSize > 0 &&
+        (IsUnbounded || CurBound > SegLimit - FSize) && ActiveEpilogs == 0) {
+      flushSegmentAt(WinEH::FrameInfo::CodePos(makeFragSym(F, FStart), 0));
+    }
+
+    auto SpansIt = EpSpansByFrag.find(F);
+    auto CrossEndIt = CrossFragEnds.find(F);
+
+    const bool CanSliceFrag =
+        F->getKind() == MCFragment::FT_Data ||
+        ((F->getKind() == MCFragment::FT_Fill ||
+          F->getKind() == MCFragment::FT_Nops) &&
+         !IsUnbounded);
+    if (CanSliceFrag && !IsUnbounded &&
+        (FSize > SegLimit || CurBound > SegLimit - FSize)) {
+      // Slice large data/constant-fill/nops fragments in <=SegLimit chunks
+      // while keeping every embedded epilogue intact inside a single segment.
+      const MCSymbol *FragBase =
+          (F == StartFrag && FStart == 0)
+              ? Info->Begin
+              : ((CurBegin.Base && CurBegin.Base->getFragment() == F &&
+                  CurBegin.Base->getOffset() == static_cast<uint64_t>(FStart) &&
+                  CurBegin.Offset == 0)
+                     ? CurBegin.Base
+                     : makeFragSym(F, FStart));
+
+      int64_t Pos = FStart;
+      if (ActiveEpilogs > 0) {
+        unsigned EndedHere =
+            (CrossEndIt != CrossFragEnds.end()) ? CrossEndIt->second.first : 0;
+        if (EndedHere == ActiveEpilogs) {
+          int64_t ResumeOff = std::clamp(CrossEndIt->second.second, FStart, FEnd);
+          CurBound += (ResumeOff - FStart);
+          Pos = ResumeOff;
+          ActiveEpilogs = 0;
+        } else {
+          // An active epilogue spans completely across F; cannot split in F.
+          if (SpansIt != EpSpansByFrag.end()) {
+            for (const auto &S : SpansIt->second) {
+              CurEpilogs.push_back(S.StartSym);
+              if (!S.EndsInSameFrag)
+                ++ActiveEpilogs;
+            }
+          }
+          assert(ActiveEpilogs >= EndedHere);
+          ActiveEpilogs -= EndedHere;
+          CurBound = (CurBound >= UnboundedDistance - FSize)
+                         ? UnboundedDistance
+                         : CurBound + FSize;
+          if (F == EndFrag)
+            break;
+          continue;
+        }
+      }
+
+      auto advanceGap = [&](int64_t TargetPos) {
+        while (TargetPos > Pos && CurBound + (TargetPos - Pos) > SegLimit) {
+          int64_t Take = (SegLimit - CurBound) & ~int64_t(3);
+          if (Take <= 0) {
+            flushSegmentAt(WinEH::FrameInfo::CodePos(FragBase, Pos - FStart));
+            continue;
+          }
+          Pos += Take;
+          flushSegmentAt(WinEH::FrameInfo::CodePos(FragBase, Pos - FStart));
+        }
+        CurBound += (TargetPos - Pos);
+        Pos = TargetPos;
+      };
+
+      if (SpansIt != EpSpansByFrag.end()) {
+        for (const auto &S : SpansIt->second) {
+          if (ActiveEpilogs > 0) {
+            CurEpilogs.push_back(S.StartSym);
+            if (!S.EndsInSameFrag)
+              ++ActiveEpilogs;
+            continue;
+          }
+          int64_t EpStart = std::clamp(S.StartOff, Pos, FEnd);
+          advanceGap(EpStart);
+          int64_t EpEnd =
+              S.EndsInSameFrag ? std::clamp(S.EndOff, EpStart, FEnd) : FEnd;
+          int64_t EpLen = EpEnd - EpStart;
+          if (CurBound > 0 && CurBound + EpLen > SegLimit)
+            flushSegmentAt(
+                WinEH::FrameInfo::CodePos(FragBase, EpStart - FStart));
+          CurEpilogs.push_back(S.StartSym);
+          if (!S.EndsInSameFrag) {
+            ++ActiveEpilogs;
+            CurBound += (FEnd - EpStart);
+            Pos = FEnd;
+          } else {
+            CurBound += EpLen;
+            Pos = EpEnd;
+          }
+        }
+      }
+      if (ActiveEpilogs == 0)
+        advanceGap(FEnd);
+    } else {
+      if (SpansIt != EpSpansByFrag.end()) {
+        for (const auto &S : SpansIt->second) {
+          CurEpilogs.push_back(S.StartSym);
+          if (!S.EndsInSameFrag)
+            ++ActiveEpilogs;
+        }
+      }
+      if (CrossEndIt != CrossFragEnds.end()) {
+        assert(ActiveEpilogs >= CrossEndIt->second.first);
+        ActiveEpilogs -= CrossEndIt->second.first;
+      }
+      CurBound = (IsUnbounded || CurBound >= UnboundedDistance - FSize)
+                     ? UnboundedDistance
+                     : CurBound + FSize;
+    }
+
+    if (F == EndFrag)
+      break;
+  }
+
+  flushSegmentAt(WinEH::FrameInfo::CodePos(Info->FuncletOrFuncEnd, 0));
+}
+
+static PackedEpilogResult
+checkARM64PackedEpilog(MCStreamer &streamer, const WinEH::FrameInfo *info,
+                       const WinEH::FrameInfo::Segment &Seg,
+                       ArrayRef<WinEH::Instruction> Prolog,
+                       int PrologCodeBytes) {
+  // Can only pack if there's one single epilog.
+  if (Seg.Epilogs.size() != 1)
+    return {};
+
+  MCSymbol *Sym = Seg.Epilogs.front();
   const std::vector<WinEH::Instruction> &Epilog =
-      info->EpilogMap[Sym].Instructions;
+      info->EpilogMap.find(Sym)->second.Instructions;
 
-  // Check that the epilog actually is at the very end of the function,
-  // otherwise it can't be packed.
-  uint32_t DistanceFromEnd =
-      (uint32_t)(Seg->Offset + Seg->Length - Seg->Epilogs.begin()->second);
-  if (DistanceFromEnd / 4 != Epilog.size())
-    return -1;
+  // Check that the epilog actually is at the very end of the segment.
+  const MCAssembler &Asm =
+      static_cast<MCObjectStreamer &>(streamer).getAssembler();
+  auto Dist =
+      tryGetExactDistance(Asm, WinEH::FrameInfo::CodePos(Sym, 0), Seg.End);
+  if (!Dist || *Dist < 0 || static_cast<uint64_t>(*Dist) / 4 != Epilog.size())
+    return {};
 
-  int RetVal = -1;
-  // Even if we don't end up sharing opcodes with the prolog, we can still
-  // write the offset as a packed offset, if the single epilog is located at
-  // the end of the function and the offset (pointing after the prolog) fits
-  // as a packed offset.
+  PackedEpilogResult RetVal;
   if (PrologCodeBytes <= 31 &&
       PrologCodeBytes + ARM64CountOfUnwindCodes(Epilog) <= 124)
-    RetVal = PrologCodeBytes;
+    RetVal = {PrologCodeBytes, /*SharedWithProlog=*/false};
 
   int Offset = getARM64OffsetInProlog(Prolog, Epilog);
   if (Offset < 0)
     return RetVal;
 
-  // Check that the offset and prolog size fits in the first word; it's
-  // unclear whether the epilog count in the extension word can be taken
-  // as packed epilog offset.
   if (Offset > 31 || PrologCodeBytes > 124)
     return RetVal;
 
-  // As we choose to express the epilog as part of the prolog, remove the
-  // epilog from the map, so we don't try to emit its opcodes.
-  info->EpilogMap.erase(Sym);
-  return Offset;
+  return {Offset, /*SharedWithProlog=*/true};
 }
 
 static bool tryARM64PackedUnwind(WinEH::FrameInfo *info, uint32_t FuncLength,
@@ -2047,143 +2966,54 @@ static bool tryARM64PackedUnwind(WinEH::FrameInfo *info, uint32_t FuncLength,
   return true;
 }
 
-static void ARM64ProcessEpilogs(WinEH::FrameInfo *info,
-                                WinEH::FrameInfo::Segment *Seg,
-                                ArrayRef<WinEH::Instruction> Prolog,
-                                uint32_t &TotalCodeBytes,
-                                MapVector<MCSymbol *, uint32_t> &EpilogInfo) {
-
-  std::vector<MCSymbol *> EpilogStarts;
-  for (auto &I : Seg->Epilogs)
-    EpilogStarts.push_back(I.first);
-
-  // Epilogs processed so far.
+static void
+ARM64ProcessEpilogs(const WinEH::FrameInfo *info,
+                    const WinEH::FrameInfo::Segment &Seg,
+                    ArrayRef<WinEH::Instruction> Prolog,
+                    uint32_t &TotalCodeBytes,
+                    MapVector<MCSymbol *, uint32_t> &EpilogInfo,
+                    SmallVectorImpl<MCSymbol *> &UniqueEpilogsToEmit) {
   std::vector<MCSymbol *> AddedEpilogs;
-  for (auto *S : EpilogStarts) {
-    MCSymbol *EpilogStart = S;
-    auto &EpilogInstrs = info->EpilogMap[S].Instructions;
+  for (MCSymbol *EpilogStart : Seg.Epilogs) {
+    const auto &EpilogInstrs =
+        info->EpilogMap.find(EpilogStart)->second.Instructions;
     uint32_t CodeBytes = ARM64CountOfUnwindCodes(EpilogInstrs);
 
-    MCSymbol* MatchingEpilog =
-      FindMatchingEpilog(EpilogInstrs, AddedEpilogs, info);
-    int PrologOffset;
-    if (MatchingEpilog) {
+    if (MCSymbol *MatchingEpilog =
+            FindMatchingEpilog(EpilogInstrs, AddedEpilogs, info)) {
       assert(EpilogInfo.contains(MatchingEpilog) &&
              "Duplicate epilog not found");
       EpilogInfo[EpilogStart] = EpilogInfo.lookup(MatchingEpilog);
-      // Clear the unwind codes in the EpilogMap, so that they don't get output
-      // in ARM64EmitUnwindInfoForSegment().
-      EpilogInstrs.clear();
-    } else if ((PrologOffset = getARM64OffsetInProlog(Prolog, EpilogInstrs)) >=
-               0) {
+    } else if (int PrologOffset = getARM64OffsetInProlog(Prolog, EpilogInstrs);
+               PrologOffset >= 0) {
       EpilogInfo[EpilogStart] = PrologOffset;
-      // Clear the unwind codes in the EpilogMap, so that they don't get output
-      // in ARM64EmitUnwindInfoForSegment().
-      EpilogInstrs.clear();
     } else {
       EpilogInfo[EpilogStart] = TotalCodeBytes;
       TotalCodeBytes += CodeBytes;
       AddedEpilogs.push_back(EpilogStart);
+      UniqueEpilogsToEmit.push_back(EpilogStart);
     }
   }
-}
-
-static void ARM64FindSegmentsInFunction(MCStreamer &streamer,
-                                        WinEH::FrameInfo *info,
-                                        int64_t RawFuncLength) {
-  if (info->PrologEnd)
-    checkARM64Instructions(streamer, info->Instructions, info->Begin,
-                           info->PrologEnd, info->Function->getName(), true);
-  struct EpilogStartEnd {
-    MCSymbol *Start;
-    int64_t Offset;
-    int64_t End;
-  };
-  // Record Start and End of each epilog.
-  SmallVector<struct EpilogStartEnd, 4> Epilogs;
-  for (auto &I : info->EpilogMap) {
-    MCSymbol *Start = I.first;
-    auto &Instrs = I.second.Instructions;
-    int64_t Offset = GetAbsDifference(streamer, Start, info->Begin);
-    checkARM64Instructions(streamer, Instrs, Start, I.second.End,
-                           info->Function->getName(), false);
-    assert((Epilogs.size() == 0 || Offset >= Epilogs.back().End) &&
-           "Epilogs should be monotonically ordered");
-    Epilogs.push_back(
-        {Start, Offset,
-         Offset + (int64_t)ARM64CountOfInstructions(Instrs, false) * 4});
-  }
-
-  unsigned E = 0;
-  int64_t SegLimit = 0xFFFFC;
-  int64_t SegOffset = 0;
-
-  if (RawFuncLength > SegLimit) {
-
-    int64_t RemainingLength = RawFuncLength;
-
-    while (RemainingLength > SegLimit) {
-      // Try divide the function into segments, requirements:
-      // 1. Segment length <= 0xFFFFC;
-      // 2. Each Prologue or Epilogue must be fully within a segment.
-      int64_t SegLength = SegLimit;
-      int64_t SegEnd = SegOffset + SegLength;
-      // Keep record on symbols and offsets of epilogs in this segment.
-      MapVector<MCSymbol *, int64_t> EpilogsInSegment;
-
-      while (E < Epilogs.size() && Epilogs[E].End < SegEnd) {
-        // Epilogs within current segment.
-        EpilogsInSegment[Epilogs[E].Start] = Epilogs[E].Offset;
-        ++E;
-      }
-
-      // At this point, we have:
-      // 1. Put all epilogs in segments already. No action needed here; or
-      // 2. Found an epilog that will cross segments boundry. We need to
-      //    move back current segment's end boundry, so the epilog is entirely
-      //    in the next segment; or
-      // 3. Left at least one epilog that is entirely after this segment.
-      //    It'll be handled by the next iteration, or the last segment.
-      if (E < Epilogs.size() && Epilogs[E].Offset <= SegEnd)
-        // Move back current Segment's end boundry.
-        SegLength = Epilogs[E].Offset - SegOffset;
-
-      auto Seg = WinEH::FrameInfo::Segment(
-          SegOffset, SegLength, /* HasProlog */!SegOffset);
-      Seg.Epilogs = std::move(EpilogsInSegment);
-      info->Segments.push_back(Seg);
-
-      SegOffset += SegLength;
-      RemainingLength -= SegLength;
-    }
-  }
-
-  // Add the last segment when RawFuncLength > 0xFFFFC,
-  // or the only segment otherwise.
-  auto LastSeg =
-      WinEH::FrameInfo::Segment(SegOffset, RawFuncLength - SegOffset,
-                                /* HasProlog */!SegOffset);
-  for (; E < Epilogs.size(); ++E)
-    LastSeg.Epilogs[Epilogs[E].Start] = Epilogs[E].Offset;
-  info->Segments.push_back(LastSeg);
 }
 
 static void ARM64EmitUnwindInfoForSegment(MCStreamer &streamer,
                                           WinEH::FrameInfo *info,
                                           WinEH::FrameInfo::Segment &Seg,
+                                          bool IsFirstSegment,
                                           bool TryPacked = true) {
   MCContext &context = streamer.getContext();
+  const MCAssembler &Asm =
+      static_cast<MCObjectStreamer &>(streamer).getAssembler();
   MCSymbol *Label = context.createTempSymbol();
 
   streamer.emitValueToAlignment(Align(4));
   streamer.emitLabel(Label);
   Seg.Symbol = Label;
-  // Use the 1st segemnt's label as function's.
-  if (Seg.Offset == 0)
+  if (IsFirstSegment)
     info->Symbol = Label;
 
   bool HasProlog = Seg.HasProlog;
-  bool HasEpilogs = (Seg.Epilogs.size() != 0);
+  bool HasEpilogs = !Seg.Epilogs.empty();
   SmallVector<WinEH::Instruction> PhantomProlog;
   ArrayRef<WinEH::Instruction> Prolog = info->Instructions;
   if (!HasProlog) {
@@ -2194,113 +3024,76 @@ static void ARM64EmitUnwindInfoForSegment(MCStreamer &streamer,
     Prolog = PhantomProlog;
   }
 
-  uint32_t SegLength = (uint32_t)Seg.Length / 4;
+  auto ExactSegBytes = tryGetExactDistance(Asm, Seg.Begin, Seg.End);
   uint32_t PrologCodeBytes = ARM64CountOfUnwindCodes(Prolog);
 
-  int PackedEpilogOffset = HasEpilogs
-                               ? checkARM64PackedEpilog(streamer, info, &Seg,
-                                                        Prolog, PrologCodeBytes)
-                               : -1;
+  PackedEpilogResult Packed =
+      HasEpilogs
+          ? checkARM64PackedEpilog(streamer, info, Seg, Prolog, PrologCodeBytes)
+          : PackedEpilogResult{};
 
-  // TODO:
-  // 1. Enable packed unwind info (.pdata only) for multi-segment functions.
-  // 2. Emit packed unwind info (.pdata only) for segments that have neithor
-  //    prolog nor epilog.
-  if (info->Segments.size() == 1 && PackedEpilogOffset >= 0 &&
-      uint32_t(PackedEpilogOffset) < PrologCodeBytes &&
-      !info->HandlesExceptions && SegLength <= 0x7ff && TryPacked) {
-    // Matching prolog/epilog and no exception handlers; check if the
-    // prolog matches the patterns that can be described by the packed
-    // format.
-
-    // info->Symbol was already set even if we didn't actually write any
-    // unwind info there. Keep using that as indicator that this unwind
-    // info has been generated already.
-    if (tryARM64PackedUnwind(info, SegLength, PackedEpilogOffset))
+  if (info->Segments.size() == 1 && Packed.SharedWithProlog &&
+      !info->ExceptionHandler && ExactSegBytes &&
+      static_cast<uint64_t>(*ExactSegBytes / 4) <= 0x7ff && TryPacked) {
+    if (tryARM64PackedUnwind(info, static_cast<uint32_t>(*ExactSegBytes / 4),
+                             Packed.Offset))
       return;
   }
 
-  if (!HasProlog && !HasEpilogs) {
-    // If a segment has neither prolog nor epilog, "With full .xdata record,
-    // Epilog Count = 1. Epilog Start Index points to end_c."
-    // https://docs.microsoft.com/en-us/cpp/build/arm64-exception-handling#function-fragments
-    // TODO: We can remove this if testing shows zero epilog scope is ok with
-    //       MS unwinder.
-    // Pack the fake epilog into phantom prolog.
-    PackedEpilogOffset = 0;
-  }
-
   uint32_t TotalCodeBytes = PrologCodeBytes;
-
-  // Process epilogs.
   MapVector<MCSymbol *, uint32_t> EpilogInfo;
-  ARM64ProcessEpilogs(info, &Seg, Prolog, TotalCodeBytes, EpilogInfo);
+  SmallVector<MCSymbol *, 4> UniqueEpilogsToEmit;
+  if (!Packed.SharedWithProlog)
+    ARM64ProcessEpilogs(info, Seg, Prolog, TotalCodeBytes, EpilogInfo,
+                        UniqueEpilogsToEmit);
 
   // Code Words, Epilog count, E, X, Vers, Function Length
-  uint32_t row1 = 0x0;
-  uint32_t CodeWords = TotalCodeBytes / 4;
-  uint32_t CodeWordsMod = TotalCodeBytes % 4;
-  if (CodeWordsMod)
-    CodeWords++;
+  uint32_t Row1Flags = 0;
+  uint32_t CodeWords = (TotalCodeBytes + 3) / 4;
   uint32_t EpilogCount =
-      PackedEpilogOffset >= 0 ? PackedEpilogOffset : Seg.Epilogs.size();
+      Packed.Offset >= 0 ? static_cast<uint32_t>(Packed.Offset)
+                         : static_cast<uint32_t>(Seg.Epilogs.size());
   bool ExtensionWord = EpilogCount > 31 || TotalCodeBytes > 124;
   if (!ExtensionWord) {
-    row1 |= (EpilogCount & 0x1F) << 22;
-    row1 |= (CodeWords & 0x1F) << 27;
+    Row1Flags |= (EpilogCount & 0x1F) << 22;
+    Row1Flags |= (CodeWords & 0x1F) << 27;
   }
-  if (info->HandlesExceptions) // X
-    row1 |= 1 << 20;
-  if (PackedEpilogOffset >= 0) // E
-    row1 |= 1 << 21;
-  row1 |= SegLength & 0x3FFFF;
-  streamer.emitInt32(row1);
+  if (info->ExceptionHandler) // X
+    Row1Flags |= 1 << 20;
+  if (Packed.Offset >= 0) // E
+    Row1Flags |= 1 << 21;
+  emitScaledWordWithFlags(streamer, Seg.Begin, Seg.End, /*Div=*/4, Row1Flags);
 
   // Extended Code Words, Extended Epilog Count
   if (ExtensionWord) {
-    // FIXME: We should be able to split unwind info into multiple sections.
     if (CodeWords > 0xFF || EpilogCount > 0xFFFF)
       report_fatal_error(
           "SEH unwind data splitting is only implemented for large functions, "
           "cases of too many code words or too many epilogs will be done "
           "later");
-    uint32_t row2 = 0x0;
-    row2 |= (CodeWords & 0xFF) << 16;
-    row2 |= (EpilogCount & 0xFFFF);
-    streamer.emitInt32(row2);
+    uint32_t Row2 = ((CodeWords & 0xFF) << 16) | (EpilogCount & 0xFFFF);
+    streamer.emitInt32(Row2);
   }
 
-  if (PackedEpilogOffset < 0) {
-    // Epilog Start Index, Epilog Start Offset
-    for (auto &I : EpilogInfo) {
+  if (Packed.Offset < 0) {
+    for (const auto &I : EpilogInfo) {
       MCSymbol *EpilogStart = I.first;
       uint32_t EpilogIndex = I.second;
-      // Epilog offset within the Segment.
-      uint32_t EpilogOffset = (uint32_t)(Seg.Epilogs[EpilogStart] - Seg.Offset);
-      if (EpilogOffset)
-        EpilogOffset /= 4;
-      uint32_t row3 = EpilogOffset;
-      row3 |= (EpilogIndex & 0x3FF) << 22;
-      streamer.emitInt32(row3);
+      emitScaledWordWithFlags(streamer, Seg.Begin,
+                              WinEH::FrameInfo::CodePos(EpilogStart, 0),
+                              /*Div=*/4, (EpilogIndex & 0x3FF) << 22);
     }
   }
 
-  // Note that even for segments that have no prolog, we still need to emit
-  // prolog unwinding opcodes so that the unwinder knows how to unwind from
-  // such a segment.
-  // The end_c opcode at the start indicates to the unwinder that the actual
-  // prolog is outside of the current segment, and the unwinder shouldn't try
-  // to check for unwinding from a partial prolog.
-
   // Emit prolog unwind instructions (in reverse order).
-  for (auto Inst : llvm::reverse(Prolog))
+  for (const WinEH::Instruction &Inst : llvm::reverse(Prolog))
     ARM64EmitUnwindCode(streamer, Inst);
 
-  // Emit epilog unwind instructions
-  for (auto &I : Seg.Epilogs) {
-    auto &EpilogInstrs = info->EpilogMap[I.first].Instructions;
-    for (const WinEH::Instruction &inst : EpilogInstrs)
-      ARM64EmitUnwindCode(streamer, inst);
+  // Emit unique epilog unwind instructions.
+  for (MCSymbol *EpSym : UniqueEpilogsToEmit) {
+    for (const WinEH::Instruction &Inst :
+         info->EpilogMap.find(EpSym)->second.Instructions)
+      ARM64EmitUnwindCode(streamer, Inst);
   }
 
   int32_t BytesMod = CodeWords * 4 - TotalCodeBytes;
@@ -2308,7 +3101,7 @@ static void ARM64EmitUnwindInfoForSegment(MCStreamer &streamer,
   for (int i = 0; i < BytesMod; i++)
     streamer.emitInt8(0xE3);
 
-  if (info->HandlesExceptions)
+  if (info->ExceptionHandler)
     streamer.emitValue(
         MCSymbolRefExpr::create(info->ExceptionHandler,
                                 MCSymbolRefExpr::VK_COFF_IMGREL32, context),
@@ -2318,24 +3111,30 @@ static void ARM64EmitUnwindInfoForSegment(MCStreamer &streamer,
 // Populate the .xdata section.  The format of .xdata on ARM64 is documented at
 // https://docs.microsoft.com/en-us/cpp/build/arm64-exception-handling
 static void ARM64EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
-                                bool TryPacked = true) {
-  // If this UNWIND_INFO already has a symbol, it's already been emitted.
+                                bool TryPacked = true,
+                                bool HandlerData = false) {
+  // Complete any pending continuation segments after .seh_handlerdata payload.
+  if (info->PendingHandlerDataStart) {
+    auto *OS = static_cast<MCObjectStreamer *>(&streamer);
+    XDataFragRange HD =
+        captureXDataFragRange(*OS, info->PendingHandlerDataStart);
+    info->PendingHandlerDataStart = nullptr;
+    for (size_t SI = 1; SI < info->Segments.size(); ++SI) {
+      ARM64EmitUnwindInfoForSegment(streamer, info, info->Segments[SI],
+                                    /*IsFirstSegment=*/false,
+                                    /*TryPacked=*/false);
+      replayXDataFragRange(*OS, HD);
+    }
+    return;
+  }
+
   if (info->Symbol)
     return;
-  // If there's no unwind info here (not even a terminating UOP_End), the
-  // unwind info is considered bogus and skipped. If this was done in
-  // response to an explicit .seh_handlerdata, the associated trailing
-  // handler data is left orphaned in the xdata section.
   if (info->empty()) {
     info->EmitAttempted = true;
     return;
   }
   if (info->EmitAttempted) {
-    // If we tried to emit unwind info before (due to an explicit
-    // .seh_handlerdata directive), but skipped it (because there was no
-    // valid information to emit at the time), and it later got valid unwind
-    // opcodes, we can't emit it here, because the trailing handler data
-    // was already emitted elsewhere in the xdata section.
     streamer.getContext().reportError(
         SMLoc(), "Earlier .seh_handlerdata for " + info->Function->getName() +
                      " skipped due to no unwind info at the time "
@@ -2348,51 +3147,42 @@ static void ARM64EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
   for (auto &I : info->EpilogMap)
     simplifyARM64Opcodes(I.second.Instructions, true);
 
-  int64_t RawFuncLength;
-  if (!info->FuncletOrFuncEnd) {
+  if (!info->FuncletOrFuncEnd)
     report_fatal_error("FuncletOrFuncEnd not set");
-  } else {
-    // FIXME: GetAbsDifference tries to compute the length of the function
-    // immediately, before the whole file is emitted, but in general
-    // that's impossible: the size in bytes of certain assembler directives
-    // like .align and .fill is not known until the whole file is parsed and
-    // relaxations are applied. Currently, GetAbsDifference fails with a fatal
-    // error in that case. (We mostly don't hit this because inline assembly
-    // specifying those directives is rare, and we don't normally try to
-    // align loops on AArch64.)
-    //
-    // There are two potential approaches to delaying the computation. One,
-    // we could emit something like ".word (endfunc-beginfunc)/4+0x10800000",
-    // as long as we have some conservative estimate we could use to prove
-    // that we don't need to split the unwind data. Emitting the constant
-    // is straightforward, but there's no existing code for estimating the
-    // size of the function.
-    //
-    // The other approach would be to use a dedicated, relaxable fragment,
-    // which could grow to accommodate splitting the unwind data if
-    // necessary. This is more straightforward, since it automatically works
-    // without any new infrastructure, and it's consistent with how we handle
-    // relaxation in other contexts.  But it would require some refactoring
-    // to move parts of the pdata/xdata emission into the implementation of
-    // a fragment. We could probably continue to encode the unwind codes
-    // here, but we'd have to emit the pdata, the xdata header, and the
-    // epilogue scopes later, since they depend on whether the we need to
-    // split the unwind data.
-    //
-    // If this is fixed, remove code in AArch64ISelLowering.cpp that
-    // disables loop alignment on Windows.
-    RawFuncLength = GetAbsDifference(streamer, info->FuncletOrFuncEnd,
-                                     info->Begin);
-  }
 
-  ARM64FindSegmentsInFunction(streamer, info, RawFuncLength);
+  if (info->PrologEnd)
+    checkARM64Instructions(streamer, info->Instructions, info->Begin,
+                           info->PrologEnd, info->Function->getName(), true);
+  for (const auto &I : info->EpilogMap)
+    checkARM64Instructions(streamer, I.second.Instructions, I.first,
+                           I.second.End, info->Function->getName(), false);
+
+  constexpr LengthPartitionPolicy ARM64Policy{/*ExactSegLimit=*/0xFFFFC,
+                                              /*ConservativeSegLimit=*/0xFC000,
+                                              /*MaxSingleSegBytes=*/0xFFFFC,
+                                              /*EpilogTailPadBytes=*/4,
+                                              /*MaxRelaxableInstBytes=*/4};
+  partitionSegmentsByLength(
+      streamer, info, ARM64Policy, [](const WinEH::FrameInfo::Epilog &Ep) {
+        return static_cast<int64_t>(
+                   ARM64CountOfInstructions(Ep.Instructions, false)) *
+                   4 +
+               4;
+      });
 
   info->PrologCodeBytes = ARM64CountOfUnwindCodes(info->Instructions);
-  for (auto &S : info->Segments)
-    ARM64EmitUnwindInfoForSegment(streamer, info, S, TryPacked);
+  if (info->ExceptionHandler && HandlerData && info->Segments.size() > 1) {
+    ARM64EmitUnwindInfoForSegment(streamer, info, info->Segments[0],
+                                  /*IsFirstSegment=*/true, TryPacked);
+    MCSymbol *HDStart = streamer.getContext().createTempSymbol();
+    streamer.emitLabel(HDStart);
+    info->PendingHandlerDataStart = HDStart;
+    return;
+  }
 
-  // Clear prolog instructions after unwind info is emitted for all segments.
-  info->Instructions.clear();
+  for (size_t SI = 0; SI < info->Segments.size(); ++SI)
+    ARM64EmitUnwindInfoForSegment(streamer, info, info->Segments[SI],
+                                  /*IsFirstSegment=*/SI == 0, TryPacked);
 }
 
 static uint32_t ARMCountOfUnwindCodes(ArrayRef<WinEH::Instruction> Insns) {
@@ -2644,7 +3434,11 @@ static void ARMEmitUnwindCode(MCStreamer &streamer,
     break;
   case Win64EH::UOP_AllocHuge:
     assert((inst.Offset & 3) == 0);
-    assert(inst.Offset / 4 <= 0xffffff);
+    if (inst.Offset / 4 > 0xffffff) {
+      streamer.getContext().reportError(
+          SMLoc(), "stack allocation size exceeds ARMNT 24-bit unwind limit");
+      return;
+    }
     w = inst.Offset / 4;
     streamer.emitInt8(0xf8);
     streamer.emitInt8((w >> 16) & 0xff);
@@ -2661,7 +3455,11 @@ static void ARMEmitUnwindCode(MCStreamer &streamer,
     break;
   case Win64EH::UOP_WideAllocHuge:
     assert((inst.Offset & 3) == 0);
-    assert(inst.Offset / 4 <= 0xffffff);
+    if (inst.Offset / 4 > 0xffffff) {
+      streamer.getContext().reportError(
+          SMLoc(), "stack allocation size exceeds ARMNT 24-bit unwind limit");
+      return;
+    }
     w = inst.Offset / 4;
     streamer.emitInt8(0xfa);
     streamer.emitInt8((w >> 16) & 0xff);
@@ -2735,61 +3533,55 @@ static int getARMOffsetInProlog(const std::vector<WinEH::Instruction> &Prolog,
       &Prolog[Epilog.size()], Prolog.size() - Epilog.size()));
 }
 
-static int checkARMPackedEpilog(MCStreamer &streamer, WinEH::FrameInfo *info,
-                                int PrologCodeBytes) {
-  // Can only pack if there's one single epilog
-  if (info->EpilogMap.size() != 1)
-    return -1;
+static PackedEpilogResult
+checkARMPackedEpilog(MCStreamer &streamer, const WinEH::FrameInfo *info,
+                     const WinEH::FrameInfo::Segment &Seg,
+                     std::vector<WinEH::Instruction> &SegProlog,
+                     int PrologCodeBytes) {
+  // Can only pack if there's one single epilog.
+  if (Seg.Epilogs.size() != 1)
+    return {};
 
-  const WinEH::FrameInfo::Epilog &EpilogInfo = info->EpilogMap.begin()->second;
-  // Can only pack if the epilog is unconditional
+  MCSymbol *EpSym = Seg.Epilogs.front();
+  const WinEH::FrameInfo::Epilog &EpilogInfo =
+      info->EpilogMap.find(EpSym)->second;
   if (EpilogInfo.Condition != 0xe) // ARMCC::AL
-    return -1;
+    return {};
 
   const std::vector<WinEH::Instruction> &Epilog = EpilogInfo.Instructions;
-  // Make sure we have at least the trailing end opcode
-  if (info->Instructions.empty() || Epilog.empty())
-    return -1;
+  if (SegProlog.empty() || Epilog.empty())
+    return {};
 
-  // Check that the epilog actually is at the very end of the function,
-  // otherwise it can't be packed.
-  std::optional<int64_t> MaybeDistance = GetOptionalAbsDifference(
-      streamer, info->FuncletOrFuncEnd, info->EpilogMap.begin()->first);
-  if (!MaybeDistance)
-    return -1;
-  uint32_t DistanceFromEnd = (uint32_t)*MaybeDistance;
-  uint32_t InstructionBytes = ARMCountOfInstructionBytes(Epilog);
-  if (DistanceFromEnd != InstructionBytes)
-    return -1;
+  // Check that the epilog actually is at the very end of the segment.
+  const MCAssembler &Asm =
+      static_cast<MCObjectStreamer &>(streamer).getAssembler();
+  auto MaybeDistance =
+      tryGetExactDistance(Asm, WinEH::FrameInfo::CodePos(EpSym, 0), Seg.End);
+  if (!MaybeDistance || *MaybeDistance < 0)
+    return {};
+  uint32_t DistanceFromEnd = static_cast<uint32_t>(*MaybeDistance);
+  if (DistanceFromEnd != ARMCountOfInstructionBytes(Epilog))
+    return {};
 
-  int RetVal = -1;
-  // Even if we don't end up sharing opcodes with the prolog, we can still
-  // write the offset as a packed offset, if the single epilog is located at
-  // the end of the function and the offset (pointing after the prolog) fits
-  // as a packed offset.
+  // ARM32 .xdata CodeWords is a 4-bit field (max 15 words = 60 bytes).
+  // Packed epilogue (E=1) cannot be combined with an extension header word.
+  PackedEpilogResult RetVal;
   if (PrologCodeBytes <= 31 &&
-      PrologCodeBytes + ARMCountOfUnwindCodes(Epilog) <= 63)
-    RetVal = PrologCodeBytes;
+      PrologCodeBytes + ARMCountOfUnwindCodes(Epilog) <= 60)
+    RetVal = {PrologCodeBytes, /*SharedWithProlog=*/false};
 
   int Offset =
-      getARMOffsetInProlog(info->Instructions, Epilog, /*CanTweakProlog=*/true);
+      getARMOffsetInProlog(SegProlog, Epilog, /*CanTweakProlog=*/true);
   if (Offset < 0)
     return RetVal;
 
-  // Check that the offset and prolog size fits in the first word; it's
-  // unclear whether the epilog count in the extension word can be taken
-  // as packed epilog offset.
-  if (Offset > 31 || PrologCodeBytes > 63)
+  if (Offset > 31 || PrologCodeBytes > 60)
     return RetVal;
 
-  // Replace the regular end opcode of the prolog with the one from the
-  // epilog.
-  info->Instructions.front() = Epilog.back();
-
-  // As we choose to express the epilog as part of the prolog, remove the
-  // epilog from the map, so we don't try to emit its opcodes.
-  info->EpilogMap.clear();
-  return Offset;
+  // Replace the regular end opcode of this segment's prolog copy with the one
+  // from the epilog.
+  SegProlog.front() = Epilog.back();
+  return {Offset, /*SharedWithProlog=*/true};
 }
 
 static bool parseRegMask(unsigned Mask, bool &HasLR, bool &HasR11,
@@ -3232,27 +4024,175 @@ static bool tryARMPackedUnwind(MCStreamer &streamer, WinEH::FrameInfo *info,
   return true;
 }
 
+static void ARMEmitUnwindInfoForSegment(MCStreamer &streamer,
+                                        WinEH::FrameInfo *info,
+                                        WinEH::FrameInfo::Segment &Seg,
+                                        bool IsFirstSegment,
+                                        bool TryPacked = true) {
+  MCContext &context = streamer.getContext();
+  const MCAssembler &Asm =
+      static_cast<MCObjectStreamer &>(streamer).getAssembler();
+  MCSymbol *Label = context.createTempSymbol();
+
+  streamer.emitValueToAlignment(Align(4));
+  streamer.emitLabel(Label);
+  Seg.Symbol = Label;
+  if (IsFirstSegment)
+    info->Symbol = Label;
+
+  const bool IsSingleSegment = (info->Segments.size() == 1);
+  if (IsSingleSegment && !info->ExceptionHandler && TryPacked) {
+    if (auto ExactBytes = tryGetExactDistance(Asm, Seg.Begin, Seg.End);
+        ExactBytes && static_cast<uint64_t>(*ExactBytes / 2) <= 0x7ff) {
+      if (tryARMPackedUnwind(streamer, info,
+                             static_cast<uint32_t>(*ExactBytes / 2)))
+        return;
+    }
+  }
+
+  std::vector<WinEH::Instruction> SegProlog = info->Instructions;
+  uint32_t PrologCodeBytes = ARMCountOfUnwindCodes(SegProlog);
+  uint32_t TotalCodeBytes = PrologCodeBytes;
+
+  // Keep E=0 (unpacked epilog scope entries) on multi-segment ARMNT functions;
+  // pack single-segment tail epilogs into header E=1 when eligible.
+  PackedEpilogResult Packed =
+      IsSingleSegment
+          ? checkARMPackedEpilog(streamer, info, Seg, SegProlog, PrologCodeBytes)
+          : PackedEpilogResult{};
+
+  MapVector<MCSymbol *, uint32_t> SegEpilogIdx;
+  std::vector<MCSymbol *> AddedEpilogs;
+  SmallVector<MCSymbol *, 4> UniqueEpilogsToEmit;
+  bool CanTweakProlog = true;
+
+  if (!Packed.SharedWithProlog) {
+    for (MCSymbol *EpilogStart : Seg.Epilogs) {
+      const auto &EpilogInstrs =
+          info->EpilogMap.find(EpilogStart)->second.Instructions;
+      uint32_t CodeBytes = ARMCountOfUnwindCodes(EpilogInstrs);
+
+      if (MCSymbol *MatchingEpilog =
+              FindMatchingEpilog(EpilogInstrs, AddedEpilogs, info)) {
+        assert(SegEpilogIdx.contains(MatchingEpilog) &&
+               "Duplicate epilog not found");
+        SegEpilogIdx[EpilogStart] = SegEpilogIdx.lookup(MatchingEpilog);
+      } else if (int PrologOffset = getARMOffsetInProlog(
+                     SegProlog, EpilogInstrs, CanTweakProlog);
+                 PrologOffset >= 0) {
+        if (CanTweakProlog) {
+          SegProlog.front() = EpilogInstrs.back();
+          CanTweakProlog = false;
+        }
+        SegEpilogIdx[EpilogStart] = PrologOffset;
+      } else {
+        SegEpilogIdx[EpilogStart] = TotalCodeBytes;
+        TotalCodeBytes += CodeBytes;
+        AddedEpilogs.push_back(EpilogStart);
+        UniqueEpilogsToEmit.push_back(EpilogStart);
+      }
+    }
+  }
+
+  // Code Words, Epilog count, F, E, X, Vers, Function Length
+  uint32_t CodeWords = (TotalCodeBytes + 3) / 4;
+  uint32_t EpilogCount =
+      Packed.Offset >= 0 ? static_cast<uint32_t>(Packed.Offset)
+                         : static_cast<uint32_t>(Seg.Epilogs.size());
+  bool ExtensionWord = EpilogCount > 31 || CodeWords > 15;
+  uint32_t Row1Flags = 0;
+  if (!ExtensionWord) {
+    Row1Flags |= (EpilogCount & 0x1F) << 23;
+    Row1Flags |= (CodeWords & 0x0F) << 28;
+  }
+  if (info->ExceptionHandler) // X
+    Row1Flags |= 1 << 20;
+  if (Packed.Offset >= 0) // E
+    Row1Flags |= 1 << 21;
+  if (info->Fragment || !Seg.HasProlog) // F
+    Row1Flags |= 1 << 22;
+  emitScaledWordWithFlags(streamer, Seg.Begin, Seg.End, /*Div=*/2, Row1Flags);
+
+  // Extended Code Words, Extended Epilog Count
+  if (ExtensionWord) {
+    if (CodeWords > 0xFF || EpilogCount > 0xFFFF) {
+      context.reportError(info->FunctionLoc,
+                          "SEH unwind data exceeds ARMNT .xdata limits in " +
+                              info->Function->getName());
+      return;
+    }
+    uint32_t Row2 = ((CodeWords & 0xFF) << 16) | (EpilogCount & 0xFFFF);
+    streamer.emitInt32(Row2);
+  }
+
+  if (Packed.Offset < 0) {
+    for (const auto &I : SegEpilogIdx) {
+      MCSymbol *EpilogStart = I.first;
+      uint32_t EpilogIndex = I.second;
+      if (EpilogIndex > 0xFF) {
+        context.reportError(
+            info->FunctionLoc,
+            "Epilogue start index exceeds 8-bit ARMNT .xdata limit in " +
+                info->Function->getName());
+        return;
+      }
+      unsigned Condition = info->EpilogMap.find(EpilogStart)->second.Condition;
+      assert(Condition <= 0xf);
+      uint32_t EpFlags = ((Condition & 0xF) << 20) | ((EpilogIndex & 0xFF) << 24);
+      emitScaledWordWithFlags(streamer, Seg.Begin,
+                              WinEH::FrameInfo::CodePos(EpilogStart, 0),
+                              /*Div=*/2, EpFlags);
+    }
+  }
+
+  for (const WinEH::Instruction &Inst : llvm::reverse(SegProlog))
+    ARMEmitUnwindCode(streamer, Inst);
+
+  for (MCSymbol *EpSym : UniqueEpilogsToEmit) {
+    for (const WinEH::Instruction &Inst :
+         info->EpilogMap.find(EpSym)->second.Instructions)
+      ARMEmitUnwindCode(streamer, Inst);
+  }
+
+  int32_t BytesMod = CodeWords * 4 - TotalCodeBytes;
+  assert(BytesMod >= 0);
+  for (int i = 0; i < BytesMod; i++)
+    streamer.emitInt8(0xFB);
+
+  if (info->ExceptionHandler)
+    streamer.emitValue(
+        MCSymbolRefExpr::create(info->ExceptionHandler,
+                                MCSymbolRefExpr::VK_COFF_IMGREL32, context),
+        4);
+}
+
 // Populate the .xdata section.  The format of .xdata on ARM is documented at
 // https://docs.microsoft.com/en-us/cpp/build/arm-exception-handling
 static void ARMEmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
-                              bool TryPacked = true) {
-  // If this UNWIND_INFO already has a symbol, it's already been emitted.
+                              bool TryPacked = true,
+                              bool HandlerData = false) {
+  // Complete any pending continuation segments after .seh_handlerdata payload.
+  if (info->PendingHandlerDataStart) {
+    auto *OS = static_cast<MCObjectStreamer *>(&streamer);
+    XDataFragRange HD =
+        captureXDataFragRange(*OS, info->PendingHandlerDataStart);
+    info->PendingHandlerDataStart = nullptr;
+    for (size_t SI = 1; SI < info->Segments.size(); ++SI) {
+      ARMEmitUnwindInfoForSegment(streamer, info, info->Segments[SI],
+                                  /*IsFirstSegment=*/false,
+                                  /*TryPacked=*/false);
+      replayXDataFragRange(*OS, HD);
+    }
+    return;
+  }
+
   if (info->Symbol)
     return;
-  // If there's no unwind info here (not even a terminating UOP_End), the
-  // unwind info is considered bogus and skipped. If this was done in
-  // response to an explicit .seh_handlerdata, the associated trailing
-  // handler data is left orphaned in the xdata section.
   if (info->empty()) {
     info->EmitAttempted = true;
     return;
   }
   if (info->EmitAttempted) {
-    // If we tried to emit unwind info before (due to an explicit
-    // .seh_handlerdata directive), but skipped it (because there was no
-    // valid information to emit at the time), and it later got valid unwind
-    // opcodes, we can't emit it here, because the trailing handler data
-    // was already emitted elsewhere in the xdata section.
     streamer.getContext().reportError(
         SMLoc(), "Earlier .seh_handlerdata for " + info->Function->getName() +
                      " skipped due to no unwind info at the time "
@@ -3260,13 +4200,6 @@ static void ARMEmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
                      "did get unwind info that can't be emitted");
     return;
   }
-
-  MCContext &context = streamer.getContext();
-  MCSymbol *Label = context.createTempSymbol();
-
-  streamer.emitValueToAlignment(Align(4));
-  streamer.emitLabel(Label);
-  info->Symbol = Label;
 
   if (!info->PrologEnd)
     streamer.getContext().reportError(SMLoc(), "Prologue in " +
@@ -3277,208 +4210,50 @@ static void ARMEmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
     checkARMInstructions(streamer, info->Instructions, info->Begin,
                          info->PrologEnd, info->Function->getName(),
                          "prologue");
-  for (auto &I : info->EpilogMap) {
-    MCSymbol *EpilogStart = I.first;
-    auto &Epilog = I.second;
-    checkARMInstructions(streamer, Epilog.Instructions, EpilogStart, Epilog.End,
+  for (const auto &I : info->EpilogMap) {
+    checkARMInstructions(streamer, I.second.Instructions, I.first, I.second.End,
                          info->Function->getName(), "epilogue");
-    if (Epilog.Instructions.empty() ||
-        !isARMTerminator(Epilog.Instructions.back()))
+    if (I.second.Instructions.empty() ||
+        !isARMTerminator(I.second.Instructions.back()))
       streamer.getContext().reportError(
           SMLoc(), "Epilogue in " + info->Function->getName() +
                        " not correctly terminated");
   }
 
-  std::optional<int64_t> RawFuncLength;
-  const MCExpr *FuncLengthExpr = nullptr;
-  if (!info->FuncletOrFuncEnd) {
+  if (!info->FuncletOrFuncEnd)
     report_fatal_error("FuncletOrFuncEnd not set");
-  } else {
-    // As the size of many thumb2 instructions isn't known until later,
-    // we can't always rely on being able to calculate the absolute
-    // length of the function here. If we can't calculate it, defer it
-    // to a relocation.
-    //
-    // In such a case, we won't know if the function is too long so that
-    // the unwind info would need to be split (but this isn't implemented
-    // anyway).
-    RawFuncLength =
-        GetOptionalAbsDifference(streamer, info->FuncletOrFuncEnd, info->Begin);
-    if (!RawFuncLength)
-      FuncLengthExpr =
-          GetSubDivExpr(streamer, info->FuncletOrFuncEnd, info->Begin, 2);
-  }
-  uint32_t FuncLength = 0;
-  if (RawFuncLength)
-    FuncLength = (uint32_t)*RawFuncLength / 2;
-  if (FuncLength > 0x3FFFF)
-    report_fatal_error("SEH unwind data splitting not yet implemented");
-  uint32_t PrologCodeBytes = ARMCountOfUnwindCodes(info->Instructions);
-  uint32_t TotalCodeBytes = PrologCodeBytes;
 
-  if (!info->HandlesExceptions && RawFuncLength && FuncLength <= 0x7ff &&
-      TryPacked) {
-    // No exception handlers; check if the prolog and epilog matches the
-    // patterns that can be described by the packed format. If we don't
-    // know the exact function length yet, we can't do this.
+  constexpr LengthPartitionPolicy ARMNTPolicy{/*ExactSegLimit=*/0x7FFFC,
+                                              /*ConservativeSegLimit=*/0x7F000,
+                                              /*MaxSingleSegBytes=*/0x7FFFE,
+                                              /*EpilogTailPadBytes=*/0,
+                                              /*MaxRelaxableInstBytes=*/4};
+  partitionSegmentsByLength(
+      streamer, info, ARMNTPolicy, [&](const WinEH::FrameInfo::Epilog &Ep) {
+        return GetAbsDifference(streamer, Ep.End, Ep.Start);
+      });
 
-    // info->Symbol was already set even if we didn't actually write any
-    // unwind info there. Keep using that as indicator that this unwind
-    // info has been generated already.
-
-    if (tryARMPackedUnwind(streamer, info, FuncLength))
-      return;
+  if (info->ExceptionHandler && HandlerData && info->Segments.size() > 1) {
+    ARMEmitUnwindInfoForSegment(streamer, info, info->Segments[0],
+                                /*IsFirstSegment=*/true, TryPacked);
+    MCSymbol *HDStart = streamer.getContext().createTempSymbol();
+    streamer.emitLabel(HDStart);
+    info->PendingHandlerDataStart = HDStart;
+    return;
   }
 
-  int PackedEpilogOffset =
-      checkARMPackedEpilog(streamer, info, PrologCodeBytes);
-
-  // Process epilogs.
-  MapVector<MCSymbol *, uint32_t> EpilogInfo;
-  // Epilogs processed so far.
-  std::vector<MCSymbol *> AddedEpilogs;
-
-  bool CanTweakProlog = true;
-  for (auto &I : info->EpilogMap) {
-    MCSymbol *EpilogStart = I.first;
-    auto &EpilogInstrs = I.second.Instructions;
-    uint32_t CodeBytes = ARMCountOfUnwindCodes(EpilogInstrs);
-
-    MCSymbol *MatchingEpilog =
-        FindMatchingEpilog(EpilogInstrs, AddedEpilogs, info);
-    int PrologOffset;
-    if (MatchingEpilog) {
-      assert(EpilogInfo.contains(MatchingEpilog) &&
-             "Duplicate epilog not found");
-      EpilogInfo[EpilogStart] = EpilogInfo.lookup(MatchingEpilog);
-      // Clear the unwind codes in the EpilogMap, so that they don't get output
-      // in the logic below.
-      EpilogInstrs.clear();
-    } else if ((PrologOffset = getARMOffsetInProlog(
-                    info->Instructions, EpilogInstrs, CanTweakProlog)) >= 0) {
-      if (CanTweakProlog) {
-        // Replace the regular end opcode of the prolog with the one from the
-        // epilog.
-        info->Instructions.front() = EpilogInstrs.back();
-        // Later epilogs need a strict match for the end opcode.
-        CanTweakProlog = false;
-      }
-      EpilogInfo[EpilogStart] = PrologOffset;
-      // Clear the unwind codes in the EpilogMap, so that they don't get output
-      // in the logic below.
-      EpilogInstrs.clear();
-    } else {
-      EpilogInfo[EpilogStart] = TotalCodeBytes;
-      TotalCodeBytes += CodeBytes;
-      AddedEpilogs.push_back(EpilogStart);
-    }
-  }
-
-  // Code Words, Epilog count, F, E, X, Vers, Function Length
-  uint32_t row1 = 0x0;
-  uint32_t CodeWords = TotalCodeBytes / 4;
-  uint32_t CodeWordsMod = TotalCodeBytes % 4;
-  if (CodeWordsMod)
-    CodeWords++;
-  uint32_t EpilogCount =
-      PackedEpilogOffset >= 0 ? PackedEpilogOffset : info->EpilogMap.size();
-  bool ExtensionWord = EpilogCount > 31 || CodeWords > 15;
-  if (!ExtensionWord) {
-    row1 |= (EpilogCount & 0x1F) << 23;
-    row1 |= (CodeWords & 0x0F) << 28;
-  }
-  if (info->HandlesExceptions) // X
-    row1 |= 1 << 20;
-  if (PackedEpilogOffset >= 0) // E
-    row1 |= 1 << 21;
-  if (info->Fragment) // F
-    row1 |= 1 << 22;
-  row1 |= FuncLength & 0x3FFFF;
-  if (RawFuncLength)
-    streamer.emitInt32(row1);
-  else
-    streamer.emitValue(
-        MCBinaryExpr::createOr(FuncLengthExpr,
-                               MCConstantExpr::create(row1, context), context),
-        4);
-
-  // Extended Code Words, Extended Epilog Count
-  if (ExtensionWord) {
-    // FIXME: We should be able to split unwind info into multiple sections.
-    if (CodeWords > 0xFF || EpilogCount > 0xFFFF)
-      report_fatal_error("SEH unwind data splitting not yet implemented");
-    uint32_t row2 = 0x0;
-    row2 |= (CodeWords & 0xFF) << 16;
-    row2 |= (EpilogCount & 0xFFFF);
-    streamer.emitInt32(row2);
-  }
-
-  if (PackedEpilogOffset < 0) {
-    // Epilog Start Index, Epilog Start Offset
-    for (auto &I : EpilogInfo) {
-      MCSymbol *EpilogStart = I.first;
-      uint32_t EpilogIndex = I.second;
-
-      std::optional<int64_t> MaybeEpilogOffset =
-          GetOptionalAbsDifference(streamer, EpilogStart, info->Begin);
-      const MCExpr *OffsetExpr = nullptr;
-      uint32_t EpilogOffset = 0;
-      if (MaybeEpilogOffset)
-        EpilogOffset = *MaybeEpilogOffset / 2;
-      else
-        OffsetExpr = GetSubDivExpr(streamer, EpilogStart, info->Begin, 2);
-
-      assert(info->EpilogMap.contains(EpilogStart));
-      unsigned Condition = info->EpilogMap[EpilogStart].Condition;
-      assert(Condition <= 0xf);
-
-      uint32_t row3 = EpilogOffset;
-      row3 |= Condition << 20;
-      row3 |= (EpilogIndex & 0x3FF) << 24;
-      if (MaybeEpilogOffset)
-        streamer.emitInt32(row3);
-      else
-        streamer.emitValue(
-            MCBinaryExpr::createOr(
-                OffsetExpr, MCConstantExpr::create(row3, context), context),
-            4);
-    }
-  }
-
-  // Emit prolog unwind instructions (in reverse order).
-  uint8_t numInst = info->Instructions.size();
-  for (uint8_t c = 0; c < numInst; ++c) {
-    WinEH::Instruction inst = info->Instructions.back();
-    info->Instructions.pop_back();
-    ARMEmitUnwindCode(streamer, inst);
-  }
-
-  // Emit epilog unwind instructions
-  for (auto &I : info->EpilogMap) {
-    auto &EpilogInstrs = I.second.Instructions;
-    for (const WinEH::Instruction &inst : EpilogInstrs)
-      ARMEmitUnwindCode(streamer, inst);
-  }
-
-  int32_t BytesMod = CodeWords * 4 - TotalCodeBytes;
-  assert(BytesMod >= 0);
-  for (int i = 0; i < BytesMod; i++)
-    streamer.emitInt8(0xFB);
-
-  if (info->HandlesExceptions)
-    streamer.emitValue(
-        MCSymbolRefExpr::create(info->ExceptionHandler,
-                                MCSymbolRefExpr::VK_COFF_IMGREL32, context),
-        4);
+  for (size_t SI = 0; SI < info->Segments.size(); ++SI)
+    ARMEmitUnwindInfoForSegment(streamer, info, info->Segments[SI],
+                                /*IsFirstSegment=*/SI == 0, TryPacked);
 }
 
-static void ARM64EmitRuntimeFunction(MCStreamer &streamer,
-                                     const WinEH::FrameInfo *info) {
+static void EmitARMStyleRuntimeFunction(MCStreamer &streamer,
+                                        const WinEH::FrameInfo *info) {
   MCContext &context = streamer.getContext();
 
   streamer.emitValueToAlignment(Align(4));
   for (const auto &S : info->Segments) {
-    EmitSymbolRefWithOfs(streamer, info->Begin, S.Offset);
+    EmitSymbolRefWithCodePos(streamer, info->Begin, S.Begin);
     if (info->PackedInfo)
       streamer.emitInt32(info->PackedInfo);
     else
@@ -3487,22 +4262,6 @@ static void ARM64EmitRuntimeFunction(MCStreamer &streamer,
                                   context),
           4);
   }
-}
-
-
-static void ARMEmitRuntimeFunction(MCStreamer &streamer,
-                                   const WinEH::FrameInfo *info) {
-  MCContext &context = streamer.getContext();
-
-  streamer.emitValueToAlignment(Align(4));
-  EmitSymbolRefWithOfs(streamer, info->Begin, info->Begin);
-  if (info->PackedInfo)
-    streamer.emitInt32(info->PackedInfo);
-  else
-    streamer.emitValue(
-        MCSymbolRefExpr::create(info->Symbol, MCSymbolRefExpr::VK_COFF_IMGREL32,
-                                context),
-        4);
 }
 
 void llvm::Win64EH::ARM64UnwindEmitter::Emit(MCStreamer &Streamer) const {
@@ -3519,35 +4278,24 @@ void llvm::Win64EH::ARM64UnwindEmitter::Emit(MCStreamer &Streamer) const {
   // Now emit RUNTIME_FUNCTION entries.
   for (const auto &CFI : Streamer.getWinFrameInfos()) {
     WinEH::FrameInfo *Info = CFI.get();
-    // ARM64EmitUnwindInfo above clears the info struct, so we can't check
-    // empty here. But if a Symbol is set, we should create the corresponding
-    // pdata entry.
     if (!Info->Symbol)
       continue;
     MCSection *PData = Streamer.getAssociatedPDataSection(CFI->TextSection);
     Streamer.switchSection(PData);
-    ARM64EmitRuntimeFunction(Streamer, Info);
+    EmitARMStyleRuntimeFunction(Streamer, Info);
   }
 }
 
 void llvm::Win64EH::ARM64UnwindEmitter::EmitUnwindInfo(MCStreamer &Streamer,
                                                        WinEH::FrameInfo *info,
                                                        bool HandlerData) const {
-  // Called if there's an .seh_handlerdata directive before the end of the
-  // function. This forces writing the xdata record already here - and
-  // in this case, the function isn't actually ended already, but the xdata
-  // record needs to know the function length. In these cases, if the funclet
-  // end hasn't been marked yet, the xdata function length won't cover the
-  // whole function, only up to this point.
   if (!info->FuncletOrFuncEnd) {
     Streamer.switchSection(info->TextSection);
     info->FuncletOrFuncEnd = Streamer.emitCFILabel();
   }
-  // Switch sections (the static function above is meant to be called from
-  // here and from Emit().
   MCSection *XData = Streamer.getAssociatedXDataSection(info->TextSection);
   Streamer.switchSection(XData);
-  ARM64EmitUnwindInfo(Streamer, info, /* TryPacked = */ !HandlerData);
+  ARM64EmitUnwindInfo(Streamer, info, /*TryPacked=*/!HandlerData, HandlerData);
 }
 
 void llvm::Win64EH::ARMUnwindEmitter::Emit(MCStreamer &Streamer) const {
@@ -3564,33 +4312,22 @@ void llvm::Win64EH::ARMUnwindEmitter::Emit(MCStreamer &Streamer) const {
   // Now emit RUNTIME_FUNCTION entries.
   for (const auto &CFI : Streamer.getWinFrameInfos()) {
     WinEH::FrameInfo *Info = CFI.get();
-    // ARMEmitUnwindInfo above clears the info struct, so we can't check
-    // empty here. But if a Symbol is set, we should create the corresponding
-    // pdata entry.
     if (!Info->Symbol)
       continue;
     MCSection *PData = Streamer.getAssociatedPDataSection(CFI->TextSection);
     Streamer.switchSection(PData);
-    ARMEmitRuntimeFunction(Streamer, Info);
+    EmitARMStyleRuntimeFunction(Streamer, Info);
   }
 }
 
 void llvm::Win64EH::ARMUnwindEmitter::EmitUnwindInfo(MCStreamer &Streamer,
                                                      WinEH::FrameInfo *info,
                                                      bool HandlerData) const {
-  // Called if there's an .seh_handlerdata directive before the end of the
-  // function. This forces writing the xdata record already here - and
-  // in this case, the function isn't actually ended already, but the xdata
-  // record needs to know the function length. In these cases, if the funclet
-  // end hasn't been marked yet, the xdata function length won't cover the
-  // whole function, only up to this point.
   if (!info->FuncletOrFuncEnd) {
     Streamer.switchSection(info->TextSection);
     info->FuncletOrFuncEnd = Streamer.emitCFILabel();
   }
-  // Switch sections (the static function above is meant to be called from
-  // here and from Emit().
   MCSection *XData = Streamer.getAssociatedXDataSection(info->TextSection);
   Streamer.switchSection(XData);
-  ARMEmitUnwindInfo(Streamer, info, /* TryPacked = */ !HandlerData);
+  ARMEmitUnwindInfo(Streamer, info, /*TryPacked=*/!HandlerData, HandlerData);
 }
