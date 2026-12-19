@@ -811,17 +811,9 @@ void WinCOFFWriter::assignFileOffsets() {
       Offset += COFF::RelocationSize * Sec->Relocations.size();
 
       for (auto &Relocation : Sec->Relocations) {
-        assert(Relocation.Symb->getIndex() != -1);
-        if (!((Header.Machine == COFF::IMAGE_FILE_MACHINE_R4000 &&
-               Relocation.Data.Type == COFF::IMAGE_REL_MIPS_PAIR) ||
-              (Header.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC &&
-               Relocation.Data.Type == COFF::IMAGE_REL_PPC_PAIR) ||
-              ((Header.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA ||
-                Header.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA64) &&
-               (Relocation.Data.Type == COFF::IMAGE_REL_ALPHA_PAIR ||
-                Relocation.Data.Type == COFF::IMAGE_REL_ALPHA_MATCH)) ||
-              (Header.Machine == COFF::IMAGE_FILE_MACHINE_IA64 &&
-               Relocation.Data.Type == COFF::IMAGE_REL_IA64_ADDEND))) {
+        if (!OWriter.TargetObjectWriter->isMetadataRelocation(
+                Relocation.Data.Type)) {
+          assert(Relocation.Symb->getIndex() != -1);
           Relocation.Data.SymbolTableIndex = Relocation.Symb->getIndex();
         }
       }
@@ -1103,55 +1095,14 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
   }
 
   if (OWriter.TargetObjectWriter->recordRelocation(Fixup)) {
-    bool EmitIA64Addend = OWriter.TargetObjectWriter->needsTrailingAddend(
-        Reloc.Data.Type, FixedValue);
-    if (EmitIA64Addend && !isInt<32>(static_cast<int64_t>(FixedValue))) {
-      --Reloc.Symb->Relocations;
-      getContext().reportError(Fixup.getLoc(),
-                               "IA-64 COFF relocation addend out of range");
-      return;
-    }
     Sec->Relocations.push_back(Reloc);
-    if (EmitIA64Addend) {
-      auto RelocAddend = Reloc;
-      RelocAddend.Data.Type = COFF::IMAGE_REL_IA64_ADDEND;
-      RelocAddend.Data.VirtualAddress = static_cast<uint32_t>(FixedValue);
-      RelocAddend.Data.SymbolTableIndex =
-          static_cast<int64_t>(FixedValue) < 0 ? 0xFFFFFFFFU : 0U;
-      Sec->Relocations.push_back(RelocAddend);
-      FixedValue = 0;
-    } else if ((Header.Machine == COFF::IMAGE_FILE_MACHINE_R4000 &&
-                (Reloc.Data.Type == COFF::IMAGE_REL_MIPS_REFHI ||
-                 Reloc.Data.Type == COFF::IMAGE_REL_MIPS_SECRELHI)) ||
-               (Header.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC &&
-                ((Reloc.Data.Type & COFF::IMAGE_REL_PPC_TYPEMASK) ==
-                     COFF::IMAGE_REL_PPC_REFHI ||
-                 (Reloc.Data.Type & COFF::IMAGE_REL_PPC_TYPEMASK) ==
-                     COFF::IMAGE_REL_PPC_SECRELHI)) ||
-               ((Header.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA ||
-                 Header.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA64) &&
-                (Reloc.Data.Type == COFF::IMAGE_REL_ALPHA_REFHI ||
-                 Reloc.Data.Type == COFF::IMAGE_REL_ALPHA_SECRELHI ||
-                 Reloc.Data.Type == COFF::IMAGE_REL_ALPHA_GPRELHI ||
-                 Reloc.Data.Type == COFF::IMAGE_REL_ALPHA_REFQ3 ||
-                 Reloc.Data.Type == COFF::IMAGE_REL_ALPHA_REFQ2))) {
-      // Paired high relocations must be followed by a PAIR record carrying the
-      // low addend in SymbolTableIndex (full low 32 bits for ALPHA REFQ3, low
-      // 16 bits for all other paired high relocations).
-      auto RelocPair = Reloc;
-      if (Header.Machine == COFF::IMAGE_FILE_MACHINE_R4000)
-        RelocPair.Data.Type = COFF::IMAGE_REL_MIPS_PAIR;
-      else if (Header.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC)
-        RelocPair.Data.Type = COFF::IMAGE_REL_PPC_PAIR;
-      else
-        RelocPair.Data.Type = COFF::IMAGE_REL_ALPHA_PAIR;
-      bool IsFull32Addend =
-          Header.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA64 &&
-          Reloc.Data.Type == COFF::IMAGE_REL_ALPHA_REFQ3;
-      RelocPair.Data.SymbolTableIndex =
-          IsFull32Addend ? static_cast<uint32_t>(FixedValue)
-                         : (FixedValue & 0xffff);
-      Sec->Relocations.push_back(RelocPair);
+    if (auto Trailing = OWriter.TargetObjectWriter->getTrailingRelocation(
+            getContext(), *Asm, F, Fixup, Target, Reloc.Data.Type,
+            Reloc.Data.VirtualAddress, FixedValue)) {
+      COFFRelocation TrailingReloc;
+      TrailingReloc.Data = *Trailing;
+      TrailingReloc.Symb = Reloc.Symb;
+      Sec->Relocations.push_back(TrailingReloc);
     }
   }
 }

@@ -24,6 +24,38 @@ public:
   AlphaWinCOFFObjectWriter(unsigned Machine)
       : MCWinCOFFObjectTargetWriter(Machine) {}
 
+  bool isMetadataRelocation(unsigned Type) const override {
+    return Type == COFF::IMAGE_REL_ALPHA_PAIR ||
+           Type == COFF::IMAGE_REL_ALPHA_MATCH;
+  }
+
+  std::optional<COFF::relocation>
+  getTrailingRelocation(MCContext &Ctx, const MCAssembler &Asm,
+                        const MCFragment &F, const MCFixup &Fixup,
+                        const MCValue &Target, unsigned Type, uint32_t RelocVA,
+                        uint64_t &FixedValue) const override {
+    switch (Type) {
+    case COFF::IMAGE_REL_ALPHA_REFHI:
+    case COFF::IMAGE_REL_ALPHA_SECRELHI:
+    case COFF::IMAGE_REL_ALPHA_GPRELHI:
+    case COFF::IMAGE_REL_ALPHA_REFQ3:
+    case COFF::IMAGE_REL_ALPHA_REFQ2:
+      break;
+    default:
+      return std::nullopt;
+    }
+    COFF::relocation PairReloc;
+    PairReloc.VirtualAddress = RelocVA;
+    bool IsFull32Addend =
+        getMachine() == COFF::IMAGE_FILE_MACHINE_ALPHA64 &&
+        Type == COFF::IMAGE_REL_ALPHA_REFQ3;
+    PairReloc.SymbolTableIndex =
+        IsFull32Addend ? static_cast<uint32_t>(FixedValue)
+                       : (FixedValue & 0xffff);
+    PairReloc.Type = COFF::IMAGE_REL_ALPHA_PAIR;
+    return PairReloc;
+  }
+
   unsigned getRelocType(MCContext &Ctx, const MCValue &Target,
                         const MCFixup &Fixup, bool IsCrossSection,
                         const MCAsmBackend &MAB) const override {

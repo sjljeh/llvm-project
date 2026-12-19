@@ -9,14 +9,18 @@
 #ifndef LLVM_MC_MCWINCOFFOBJECTWRITER_H
 #define LLVM_MC_MCWINCOFFOBJECTWRITER_H
 
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/MC/MCObjectWriter.h"
 #include <memory>
+#include <optional>
 
 namespace llvm {
 
 class MCAsmBackend;
+class MCAssembler;
 class MCContext;
 class MCFixup;
+class MCFragment;
 class MCValue;
 class raw_pwrite_stream;
 
@@ -41,11 +45,20 @@ public:
                                 const MCFixup &Fixup, bool IsCrossSection,
                                 const MCAsmBackend &MAB) const = 0;
   virtual bool recordRelocation(const MCFixup &) const { return true; }
-  /// Return true if a relocation of \p Type with addend \p FixedValue should
-  /// emit a trailing IMAGE_REL_IA64_ADDEND relocation record instead of
-  /// folding \p FixedValue into the section contents.
-  virtual bool needsTrailingAddend(unsigned Type, uint64_t FixedValue) const {
-    return false;
+  /// Return true if \p Type is a metadata relocation (such as PAIR, MATCH, or
+  /// ADDEND) whose SymbolTableIndex carries an immediate or offset rather than
+  /// a COFF symbol table index.
+  virtual bool isMetadataRelocation(unsigned Type) const { return false; }
+  /// Optional hook returning a trailing metadata relocation (such as PAIR or
+  /// ADDEND) to emit immediately after a relocation of \p Type at \p RelocVA.
+  /// Implementations may adjust \p FixedValue (for example, zeroing it when
+  /// the addend is carried out-of-band in an ADDEND record).
+  virtual std::optional<COFF::relocation>
+  getTrailingRelocation(MCContext &Ctx, const MCAssembler &Asm,
+                        const MCFragment &F, const MCFixup &Fixup,
+                        const MCValue &Target, unsigned Type, uint32_t RelocVA,
+                        uint64_t &FixedValue) const {
+    return std::nullopt;
   }
 };
 
