@@ -62,6 +62,7 @@ public:
   void emitCOFFSymbolStorageClass(int StorageClass) override {}
   void emitCOFFSymbolType(int Type) override {}
   void endCOFFSymbolDef() override {}
+  void emitCOFFSafeSEH(MCSymbol const *Symbol) override { markUsed(*Symbol); }
 
   /// Record .symver aliases for later processing.
   void emitELFSymverDirective(const MCSymbol *OriginalSym, StringRef Name,
