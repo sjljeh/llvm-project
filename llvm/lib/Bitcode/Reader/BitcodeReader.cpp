@@ -632,8 +632,10 @@ class BitcodeReader : public BitcodeReaderBase, public GVMaterializer {
   /// is thus not represented here.  As such all indices are off by one.
   std::vector<AttributeList> MAttributes;
 
-  /// The set of attribute groups.
-  std::map<unsigned, AttributeList> MAttributeGroups;
+  /// The set of attribute groups, stored as (Index, AttributeSet) pairs.
+  /// Keys are 32-bit group IDs widened to uint64_t so they never collide with
+  /// DenseMap's empty/tombstone sentinels.
+  DenseMap<uint64_t, std::pair<unsigned, AttributeSet>> MAttributeGroups;
 
   /// While parsing a function body, this is a list of the basic blocks for the
   /// function.
@@ -1619,52 +1621,96 @@ Expected<Value *> BitcodeReader::materializeValue(unsigned StartValID,
       !isa<BitcodeConstant>(ValueList[StartValID]))
     return ValueList[StartValID];
 
+  // Only populated when a BitcodeConstant must be expanded to instructions
+  // (InsertBB != nullptr). Resolved constants are cached directly in ValueList.
   SmallDenseMap<unsigned, Value *> MaterializedValues;
-  SmallVector<unsigned> Worklist;
+  SmallVector<unsigned, 8> Worklist;
+  SmallVector<Value *, 8> Ops;
+  SmallVector<Constant *, 8> ConstOps;
   Worklist.push_back(StartValID);
   while (!Worklist.empty()) {
     unsigned ValID = Worklist.back();
-    if (MaterializedValues.count(ValID)) {
-      // Duplicate expression that was already handled.
-      Worklist.pop_back();
-      continue;
-    }
-
     if (ValID >= ValueList.size() || !ValueList[ValID])
       return error("Invalid value ID");
 
     Value *V = ValueList[ValID];
     auto *BC = dyn_cast<BitcodeConstant>(V);
-    if (!BC) {
-      MaterializedValues.insert({ValID, V});
+    if (!BC || (InsertBB && MaterializedValues.count(ValID))) {
+      // Already materialized in ValueList or expanded in MaterializedValues.
       Worklist.pop_back();
       continue;
     }
 
-    // Iterate in reverse, so values will get popped from the worklist in
-    // expected order.
-    SmallVector<Value *> Ops;
-    for (unsigned OpID : reverse(BC->getOperandIDs())) {
-      auto It = MaterializedValues.find(OpID);
-      if (It != MaterializedValues.end())
-        Ops.push_back(It->second);
-      else
-        Worklist.push_back(OpID);
+    ArrayRef<unsigned> OpIDs = BC->getOperandIDs();
+    bool ConstExprSupported = isConstExprSupported(Opts, BC);
+
+    ConstOps.clear();
+    ConstOps.reserve(OpIDs.size());
+    bool AllConstOps = true;
+    if (!InsertBB) {
+      if (!ConstExprSupported)
+        return error(Twine("Value referenced by initializer is an unsupported "
+                           "constant expression of type ") +
+                     BC->getOpcodeName());
+
+      bool HasUnresolved = false;
+      for (size_t I = 0, E = OpIDs.size(); I != E; ++I) {
+        unsigned OpID = OpIDs[I];
+        if (OpID >= ValueList.size() || !ValueList[OpID])
+          return error("Invalid value ID");
+        Value *OpV = ValueList[OpID];
+        if (isa<BitcodeConstant>(OpV)) {
+          // Push remaining unresolved operands in reverse order so they pop in
+          // operand order.
+          for (size_t J = E; J != I; --J) {
+            unsigned UOpID = OpIDs[J - 1];
+            if (UOpID >= ValueList.size() || !ValueList[UOpID])
+              return error("Invalid value ID");
+            if (isa<BitcodeConstant>(ValueList[UOpID]))
+              Worklist.push_back(UOpID);
+          }
+          HasUnresolved = true;
+          break;
+        }
+        if (auto *C = dyn_cast<Constant>(OpV))
+          ConstOps.push_back(C);
+        else
+          AllConstOps = false;
+      }
+      if (HasUnresolved)
+        continue;
+    } else {
+      // Iterate in reverse, so values will get popped from the worklist in
+      // expected order.
+      bool HasUnresolved = false;
+      for (unsigned OpID : reverse(OpIDs)) {
+        if (OpID >= ValueList.size() || !ValueList[OpID])
+          return error("Invalid value ID");
+        Value *OpV = ValueList[OpID];
+        if (isa<BitcodeConstant>(OpV) && !MaterializedValues.count(OpID)) {
+          Worklist.push_back(OpID);
+          HasUnresolved = true;
+        }
+      }
+      if (HasUnresolved)
+        continue;
+
+      Ops.clear();
+      Ops.reserve(OpIDs.size());
+      for (unsigned OpID : OpIDs) {
+        Value *OpV = ValueList[OpID];
+        if (isa<BitcodeConstant>(OpV))
+          OpV = MaterializedValues.lookup(OpID);
+        Ops.push_back(OpV);
+        if (auto *C = dyn_cast<Constant>(OpV))
+          ConstOps.push_back(C);
+        else
+          AllConstOps = false;
+      }
     }
 
-    // Some expressions have not been resolved yet, handle them first and then
-    // revisit this one.
-    if (Ops.size() != BC->getOperandIDs().size())
-      continue;
-    std::reverse(Ops.begin(), Ops.end());
-
-    SmallVector<Constant *> ConstOps;
-    for (Value *Op : Ops)
-      if (auto *C = dyn_cast<Constant>(Op))
-        ConstOps.push_back(C);
-
     // Materialize as constant expression if possible.
-    if (isConstExprSupported(Opts, BC) && ConstOps.size() == Ops.size()) {
+    if (ConstExprSupported && AllConstOps) {
       Constant *C;
       if (Instruction::isCast(BC->Opcode)) {
         C = UpgradeBitCastExpr(BC->Opcode, ConstOps[0], BC->getType());
@@ -1805,9 +1851,8 @@ Expected<Value *> BitcodeReader::materializeValue(unsigned StartValID,
         }
       }
 
-      // Cache resolved constant.
+      // Cache resolved constant directly in ValueList.
       ValueList.replaceValueWithoutRAUW(ValID, C);
-      MaterializedValues.insert({ValID, C});
       Worklist.pop_back();
       continue;
     }
@@ -1894,7 +1939,10 @@ Expected<Value *> BitcodeReader::materializeValue(unsigned StartValID,
     Worklist.pop_back();
   }
 
-  return MaterializedValues[StartValID];
+  Value *Result = ValueList[StartValID];
+  if (isa<BitcodeConstant>(Result))
+    return MaterializedValues.lookup(StartValID);
+  return Result;
 }
 
 Expected<Constant *> BitcodeReader::getValueForInitializer(unsigned ID) {
@@ -2126,13 +2174,33 @@ Error BitcodeReader::parseAttributeBlock() {
       MAttributes.push_back(AttributeList::get(Context, Attrs));
       Attrs.clear();
       break;
-    case bitc::PARAMATTR_CODE_ENTRY: // ENTRY: [attrgrp0, attrgrp1, ...]
-      for (uint64_t Val : Record)
-        Attrs.push_back(MAttributeGroups[Val]);
+    case bitc::PARAMATTR_CODE_ENTRY: { // ENTRY: [attrgrp0, attrgrp1, ...]
+      AttributeSet FnAttrs, RetAttrs;
+      SmallVector<AttributeSet, 8> ArgAttrs;
+      for (uint64_t Val : Record) {
+        auto It = MAttributeGroups.find(static_cast<unsigned>(Val));
+        if (It == MAttributeGroups.end())
+          continue;
+        unsigned Idx = It->second.first;
+        AttributeSet AS = It->second.second;
+        if (!AS.hasAttributes())
+          continue;
+        if (Idx == AttributeList::FunctionIndex) {
+          FnAttrs = FnAttrs.addAttributes(Context, AS);
+        } else if (Idx == AttributeList::ReturnIndex) {
+          RetAttrs = RetAttrs.addAttributes(Context, AS);
+        } else {
+          unsigned ArgNo = Idx - AttributeList::FirstArgIndex;
+          if (ArgAttrs.size() <= ArgNo)
+            ArgAttrs.resize(ArgNo + 1);
+          ArgAttrs[ArgNo] = ArgAttrs[ArgNo].addAttributes(Context, AS);
+        }
+      }
 
-      MAttributes.push_back(AttributeList::get(Context, Attrs));
-      Attrs.clear();
+      MAttributes.push_back(
+          AttributeList::get(Context, FnAttrs, RetAttrs, ArgAttrs));
       break;
+    }
     }
   }
 }
@@ -2632,7 +2700,8 @@ Error BitcodeReader::parseAttributeGroupBlock() {
         B.addMemoryAttr(ME);
 
       UpgradeAttributes(B);
-      MAttributeGroups[GrpID] = AttributeList::get(Context, Idx, B);
+      MAttributeGroups[static_cast<unsigned>(GrpID)] = {
+          static_cast<unsigned>(Idx), AttributeSet::get(Context, B)};
       break;
     }
     }
