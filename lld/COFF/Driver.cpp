@@ -3434,7 +3434,6 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   ctx.forEachActiveSymtab([](SymbolTable &symtab) {
     symtab.initializeECThunks();
-    symtab.initializeLoadConfig();
   });
 
   // Identify unreferenced COMDAT sections.
@@ -3466,6 +3465,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     assert(alias->kind() == Symbol::UndefinedKind);
     alias->resolveWeakAlias();
   }
+
+  ctx.forEachActiveSymtab([](SymbolTable &symtab) {
+    symtab.initializeLoadConfig();
+  });
 
   if (config->mingw) {
     // Make sure the crtend.o object is the last object file. This object
