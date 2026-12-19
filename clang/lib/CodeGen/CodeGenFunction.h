@@ -329,6 +329,9 @@ public:
     /// through this helper).
     llvm::Value *ParentFP = nullptr;
     llvm::AllocaInst *ParentFPSlot = nullptr;
+    /// Saved incoming r2 establisher frame before TOC reload (Win32 PPC32
+    /// SEH filter only).
+    llvm::Value *PPCFilterEntryFP = nullptr;
     /// Direct handles to the implicit parameter allocas in a __finally helper.
     llvm::AllocaInst *FramePtrParamAlloca = nullptr;
     Address AbnormalTerminationSlot = Address::invalid();

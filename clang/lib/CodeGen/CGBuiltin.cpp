@@ -1789,9 +1789,10 @@ enum class MSVCSetJmpKind {
 
 /// MSVC handles setjmp a bit differently on different platforms. On 32-bit x86
 /// extra parameters can be passed as variadic arguments, but we always pass
-/// none. On Windows MIPS, setjmp takes a single jmp_buf argument. Everywhere
-/// else a frame value is passed: the stack pointer as it was on entry to the
-/// function for AArch64 and 32-bit Arm, and the frame address for the rest.
+/// none. On Windows MIPS and PowerPC, setjmp takes a single jmp_buf argument.
+/// Everywhere else a frame value is passed: the stack pointer as it was on
+/// entry to the function for AArch64 and 32-bit Arm, and the frame address
+/// for the rest.
 static RValue EmitMSVCRTSetJmp(CodeGenFunction &CGF, MSVCSetJmpKind SJKind,
                                const CallExpr *E) {
   llvm::Value *Arg1 = nullptr;
@@ -6745,7 +6746,8 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
         return EmitMSVCRTSetJmp(*this, MSVCSetJmpKind::_setjmp3, E);
       else if (T.getArch() == llvm::Triple::aarch64)
         return EmitMSVCRTSetJmp(*this, MSVCSetJmpKind::_setjmpex, E);
-      else if (T.getArch() == llvm::Triple::mipsel)
+      else if (T.getArch() == llvm::Triple::mipsel ||
+               T.getArch() == llvm::Triple::ppcle)
         return EmitMSVCRTSetJmp(*this, MSVCSetJmpKind::plain_setjmp, E);
       return EmitMSVCRTSetJmp(*this, MSVCSetJmpKind::_setjmp, E);
     }

@@ -2698,6 +2698,11 @@ CodeGenFunction::emitSEHFilterEntryFP(CGBuilderTy &EntryBuilder) {
         CGM.getIntrinsic(llvm::Intrinsic::frameaddress, AllocaInt8PtrTy),
         {EntryBuilder.getInt32(1)});
   }
+  if (Triple.isOSWindows() && Triple.isPPC32()) {
+    assert(SEHHelper && SEHHelper->PPCFilterEntryFP &&
+           "expected saved r2 entry FP in PPC32 SEH filter");
+    return SEHHelper->PPCFilterEntryFP;
+  }
   if (sehFilterFrameIsThirdArg(Triple))
     return CurFn->getArg(2);
   auto AI = CurFn->arg_begin();
@@ -2761,7 +2766,27 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
                       NeedsActiveFlag || !FinallyExit->NRVOCandidates.empty());
 
   CGBuilderTy PostBuilder(CGM, getPostAllocaInsertPoint());
+  llvm::Value *PPCEntryFP = nullptr;
   const llvm::Triple &Triple = CGM.getTarget().getTriple();
+  if (IsFilter && Triple.isOSWindows() && Triple.isPPC32()) {
+    llvm::Metadata *RegName = llvm::MDNode::get(
+        getLLVMContext(), llvm::MDString::get(getLLVMContext(), "r2"));
+    llvm::Value *RegNameValue =
+        llvm::MetadataAsValue::get(getLLVMContext(), RegName);
+    llvm::Function *ReadRegister =
+        CGM.getIntrinsic(llvm::Intrinsic::read_register, Int32Ty);
+    llvm::Value *EntryFPInt =
+        PostBuilder.CreateCall(ReadRegister, {RegNameValue}, "seh.entryfp");
+    PPCEntryFP = PostBuilder.CreateIntToPtr(EntryFPInt, Int8PtrTy);
+    if (SEHHelper)
+      SEHHelper->PPCFilterEntryFP = PPCEntryFP;
+
+    llvm::Value *TOC = PostBuilder.CreatePtrToInt(
+        CGM.CreateRuntimeVariable(Int8Ty, ".toc"), Int32Ty);
+    llvm::Function *WriteRegister =
+        CGM.getIntrinsic(llvm::Intrinsic::write_register, Int32Ty);
+    PostBuilder.CreateCall(WriteRegister, {RegNameValue, TOC});
+  }
 
   // We can exit early off x86-32 when there are no captures or bailout slots.
   if (!Collector.foundCaptures() && !HasBailoutSlot && !HasReturnRecovery &&
@@ -2772,7 +2797,9 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
   }
 
   llvm::Value *EntryFP = nullptr;
-  if (IsFilter) {
+  if (PPCEntryFP) {
+    EntryFP = PPCEntryFP;
+  } else if (IsFilter) {
     EntryFP = emitSEHFilterEntryFP(PostBuilder);
   } else {
     auto AI = CurFn->arg_begin();
@@ -3549,8 +3576,8 @@ void CodeGenFunction::EnterSEHTryStmt(const SEHTryStmt &S) {
   llvm::Constant *C = ConstantEmitter(*this).tryEmitAbstract(
       Except->getFilterExpr(), getContext().IntTy);
   const llvm::Triple &Triple = CGM.getTarget().getTriple();
-  if (Triple.getArch() != llvm::Triple::x86 && !Triple.isMIPS() && C &&
-      C->isOneValue()) {
+  if (Triple.getArch() != llvm::Triple::x86 && !Triple.isMIPS() &&
+      !Triple.isPPC32() && C && C->isOneValue()) {
     CatchScope->setCatchAllHandler(0, createBasicBlock("__except"));
   } else {
     HelperCGF.SEHHelper =
