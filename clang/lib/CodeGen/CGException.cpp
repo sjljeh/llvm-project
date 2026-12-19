@@ -2682,11 +2682,11 @@ Address CodeGenFunction::getOrCreateSEHVAListSlot() {
   return Slot;
 }
 
-/// Windows NT MIPS enters an SEH filter via a runtime helper whose
+/// Windows NT Alpha and MIPS enter an SEH filter via a runtime helper whose
 /// registers hold (ExceptionPointers, FilterAddress, EstablisherFrame) in the
 /// first three argument registers.
 static bool sehFilterFrameIsThirdArg(const llvm::Triple &T) {
-  return T.isOSWindows() && T.isMIPS32();
+  return T.isOSWindows() && (T.isAlpha() || T.isMIPS32());
 }
 
 llvm::Value *
@@ -3577,7 +3577,7 @@ void CodeGenFunction::EnterSEHTryStmt(const SEHTryStmt &S) {
       Except->getFilterExpr(), getContext().IntTy);
   const llvm::Triple &Triple = CGM.getTarget().getTriple();
   if (Triple.getArch() != llvm::Triple::x86 && !Triple.isMIPS() &&
-      !Triple.isPPC32() && C && C->isOneValue()) {
+      !Triple.isPPC32() && !Triple.isAlpha() && C && C->isOneValue()) {
     CatchScope->setCatchAllHandler(0, createBasicBlock("__except"));
   } else {
     HelperCGF.SEHHelper =

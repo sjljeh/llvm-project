@@ -49,6 +49,7 @@ struct EHPersonality {
   static const EHPersonality MSVC_C_specific_handler;
   static const EHPersonality MSVC_C_specific_handler_noexcept;
   static const EHPersonality MSVC_CxxFrameHandler;
+  static const EHPersonality MSVC_CxxFrameHandler_Alpha;
   static const EHPersonality MSVC_CxxFrameHandler3;
   static const EHPersonality MSVC_CxxFrameHandler4;
   static const EHPersonality GNU_Wasm_CPlusPlus;
@@ -71,8 +72,9 @@ struct EHPersonality {
   bool isWasmPersonality() const { return this == &GNU_Wasm_CPlusPlus; }
 
   bool isMSVCXXPersonality() const {
-    return this == &MSVC_CxxFrameHandler || this == &MSVC_CxxFrameHandler3 ||
-           this == &MSVC_CxxFrameHandler4;
+    return this == &MSVC_CxxFrameHandler ||
+           this == &MSVC_CxxFrameHandler_Alpha ||
+           this == &MSVC_CxxFrameHandler3 || this == &MSVC_CxxFrameHandler4;
   }
 };
 

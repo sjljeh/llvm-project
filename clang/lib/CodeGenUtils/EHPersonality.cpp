@@ -47,6 +47,8 @@ const EHPersonality EHPersonality::MSVC_C_specific_handler_noexcept = {
     "__C_specific_handler_noexcept", nullptr};
 const EHPersonality EHPersonality::MSVC_CxxFrameHandler = {
     "__CxxFrameHandler", nullptr};
+const EHPersonality EHPersonality::MSVC_CxxFrameHandler_Alpha = {
+    "_CxxFrameHandler", nullptr};
 const EHPersonality EHPersonality::MSVC_CxxFrameHandler3 = {
     "__CxxFrameHandler3", nullptr};
 const EHPersonality EHPersonality::MSVC_CxxFrameHandler4 = {
@@ -63,6 +65,8 @@ static const EHPersonality &getCPersonality(const TargetInfo &Target,
                                             const LangOptions &LangOpts) {
   const llvm::Triple &T = Target.getTriple();
   if (T.isWindowsMSVCEnvironment()) {
+    if (T.isAlpha())
+      return EHPersonality::MSVC_CxxFrameHandler_Alpha;
     if (T.isMIPS() || T.isPPC32())
       return EHPersonality::MSVC_CxxFrameHandler;
     if (T.getArch() == llvm::Triple::x86 && LangOpts.isCompatibleWithMSVC() &&

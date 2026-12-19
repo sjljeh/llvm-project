@@ -5790,6 +5790,26 @@ def mmcu_EQ : Joined<["-"], "mmcu=">, Group<m_Group>;
 def msim : Flag<["-"], "msim">, Group<m_Group>;
 def mfix_and_continue : Flag<["-"], "mfix-and-continue">, Group<clang_ignored_m_Group>;
 def mieee_fp : Flag<["-"], "mieee-fp">, Group<clang_ignored_m_Group>;
+def mbwx : Flag<["-"], "mbwx">, Group<m_Group>,
+  HelpText<"Enable Alpha BWX (byte/word) extension">;
+def mno_bwx : Flag<["-"], "mno-bwx">, Group<m_Group>,
+  HelpText<"Disable Alpha BWX (byte/word) extension">;
+def mfix : Flag<["-"], "mfix">, Group<m_Group>,
+  HelpText<"Enable Alpha FIX (floating-point/square-root) extension">;
+def mno_fix : Flag<["-"], "mno-fix">, Group<m_Group>,
+  HelpText<"Disable Alpha FIX (floating-point/square-root) extension">;
+def mcix : Flag<["-"], "mcix">, Group<m_Group>,
+  HelpText<"Enable Alpha CIX (count) extension">;
+def mno_cix : Flag<["-"], "mno-cix">, Group<m_Group>,
+  HelpText<"Disable Alpha CIX (count) extension">;
+def mmax : Flag<["-"], "mmax">, Group<m_Group>,
+  HelpText<"Enable Alpha MAX/MVI (motion video) extension">;
+def mno_max : Flag<["-"], "mno-max">, Group<m_Group>,
+  HelpText<"Disable Alpha MAX/MVI (motion video) extension">;
+def mmvi : Flag<["-"], "mmvi">, Group<m_Group>, Alias<mmax>,
+  HelpText<"Enable Alpha MVI (motion video) extension">;
+def mno_mvi : Flag<["-"], "mno-mvi">, Group<m_Group>, Alias<mno_max>,
+  HelpText<"Disable Alpha MVI (motion video) extension">;
 def minline_all_stringops : Flag<["-"], "minline-all-stringops">, Group<clang_ignored_m_Group>;
 def mno_inline_all_stringops : Flag<["-"], "mno-inline-all-stringops">, Group<clang_ignored_m_Group>;
 } // let Flags = [TargetSpecific]
@@ -9765,6 +9785,8 @@ def : CLFlag<"Oy-">, Alias<_SLASH_O>, AliasArgs<["y-"]>,
 
 def _SLASH_QUESTION : CLFlag<"?">, Alias<help>,
   HelpText<"Display available options">;
+def _SLASH_QA : CLCompileJoined<"QA">,
+  HelpText<"Alpha-specific CPU options">;
 def _SLASH_QM : CLCompileJoined<"QM">,
   HelpText<"MIPS-specific CPU options">;
 def _SLASH_QP : CLCompileJoined<"QP">,

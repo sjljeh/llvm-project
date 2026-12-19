@@ -506,7 +506,8 @@ public:
   friend struct MSRTTIBuilder;
 
   bool isRTTIImageRelative() const {
-    return CGM.getTarget().getPointerWidth(LangAS::Default) == 64;
+    return CGM.getTarget().getPointerWidth(LangAS::Default) == 64 &&
+           !CGM.getTarget().getTriple().isAlpha();
   }
 
   // The throw information (ThrowInfo, CatchableTypeArray and CatchableType) is
@@ -777,8 +778,11 @@ public:
         CGM.IntTy,                               // Size
         getThrowInfoRelativeType(CGM.Int8PtrTy)  // CopyCtor
     };
+    // Windows Alpha64 lays out CatchableType, CatchableTypeArray, and ThrowInfo
+    // under #pragma pack(4) with 64-bit absolute virtual address pointers.
+    bool IsPacked = CGM.getTarget().getTriple().isAlpha();
     CatchableTypeType = llvm::StructType::create(
-        CGM.getLLVMContext(), FieldTypes, "eh.CatchableType");
+        CGM.getLLVMContext(), FieldTypes, "eh.CatchableType", IsPacked);
     return CatchableTypeType;
   }
 
@@ -795,8 +799,9 @@ public:
         CGM.IntTy,                               // NumEntries
         llvm::ArrayType::get(CTType, NumEntries) // CatchableTypes
     };
-    CatchableTypeArrayType =
-        llvm::StructType::create(CGM.getLLVMContext(), FieldTypes, CTATypeName);
+    bool IsPacked = CGM.getTarget().getTriple().isAlpha();
+    CatchableTypeArrayType = llvm::StructType::create(
+        CGM.getLLVMContext(), FieldTypes, CTATypeName, IsPacked);
     return CatchableTypeArrayType;
   }
 
@@ -809,8 +814,9 @@ public:
         getThrowInfoRelativeType(CGM.Int8PtrTy), // ForwardCompat
         getThrowInfoRelativeType(CGM.Int8PtrTy)  // CatchableTypeArray
     };
-    ThrowInfoType = llvm::StructType::create(CGM.getLLVMContext(), FieldTypes,
-                                             "eh.ThrowInfo");
+    bool IsPacked = CGM.getTarget().getTriple().isAlpha();
+    ThrowInfoType = llvm::StructType::create(
+        CGM.getLLVMContext(), FieldTypes, "eh.ThrowInfo", IsPacked);
     return ThrowInfoType;
   }
 
@@ -968,7 +974,7 @@ getMaxGuaranteedWinEHCatchObjAlign(const llvm::Triple &TT) {
   // are placed at fixed offsets from the unrealigned EstablisherFrame
   // (guaranteed 16-byte aligned on Win64/ARM64, 8-byte aligned on ARM32).
   // x86-32 places EHRegistrationNode inside the dynamically realigned frame.
-  if (TT.isX86_64() || TT.isAArch64() || TT.isMIPS64())
+  if (TT.isX86_64() || TT.isAArch64() || TT.isMIPS64() || TT.isAlpha())
     return CharUnits::fromQuantity(16);
   if (TT.isARM() || TT.isThumb() || TT.isMIPS32() || TT.isPPC32())
     return CharUnits::fromQuantity(8);
