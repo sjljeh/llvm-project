@@ -8221,12 +8221,15 @@ bool ARMAsmParser::validateInstruction(MCInst &Inst,
     break;
 
   // Final range checking for Thumb unconditional branch instructions.
-  case ARM::tB:
-    if (!(static_cast<ARMOperand &>(*Operands[MnemonicOpsEndInd]))
-             .isSignedOffset<11, 1>())
+  case ARM::tB: {
+    ARMOperand &Operand =
+        static_cast<ARMOperand &>(*Operands[MnemonicOpsEndInd]);
+    if (!isa<MCBinaryExpr>(Operand.getImm()) &&
+        !Operand.isSignedOffset<11, 1>())
       return Error(Operands[MnemonicOpsEndInd]->getStartLoc(),
                    "branch target out of range");
     break;
+  }
   case ARM::t2B: {
     int op = (Operands[MnemonicOpsEndInd]->isImm()) ? MnemonicOpsEndInd
                                                     : MnemonicOpsEndInd + 1;
@@ -8238,16 +8241,21 @@ bool ARMAsmParser::validateInstruction(MCInst &Inst,
     break;
   }
   // Final range checking for Thumb conditional branch instructions.
-  case ARM::tBcc:
-    if (!static_cast<ARMOperand &>(*Operands[MnemonicOpsEndInd])
-             .isSignedOffset<8, 1>())
+  case ARM::tBcc: {
+    ARMOperand &Operand =
+        static_cast<ARMOperand &>(*Operands[MnemonicOpsEndInd]);
+    if (!isa<MCBinaryExpr>(Operand.getImm()) &&
+        !Operand.isSignedOffset<8, 1>())
       return Error(Operands[MnemonicOpsEndInd]->getStartLoc(),
                    "branch target out of range");
     break;
+  }
   case ARM::t2Bcc: {
     int Op = (Operands[MnemonicOpsEndInd]->isImm()) ? MnemonicOpsEndInd
                                                     : MnemonicOpsEndInd + 1;
-    if (!static_cast<ARMOperand &>(*Operands[Op]).isSignedOffset<20, 1>())
+    ARMOperand &Operand = static_cast<ARMOperand &>(*Operands[Op]);
+    if (!isa<MCBinaryExpr>(Operand.getImm()) &&
+        !Operand.isSignedOffset<20, 1>())
       return Error(Operands[Op]->getStartLoc(), "branch target out of range");
     break;
   }
