@@ -82,6 +82,18 @@ class PPCFrameLowering: public TargetFrameLowering {
     */
   bool stackUpdateCanBeMoved(MachineFunction &MF) const;
 
+  /// Windows NT PowerPC frames. The NT unwinder has no unwind codes: it
+  /// reverse-executes the prologue and recognizes only plain stores of saved
+  /// registers relative to r1 and a single stwu/stwux allocation. These
+  /// helpers emit prologues and epilogues in that shape.
+  bool usesNTFrame(const MachineFunction &MF) const;
+  bool isNTEpilogueBlock(const MachineBasicBlock &MBB) const;
+  void emitNTPrologue(MachineFunction &MF, MachineBasicBlock &MBB) const;
+  void emitNTEpilogue(MachineFunction &MF, MachineBasicBlock &MBB) const;
+  void inlineNTStackProbe(MachineFunction &MF, MachineBasicBlock &MBB,
+                          MachineInstr &MI) const;
+  void assignWinEHCatchObjectOffsets(MachineFunction &MF) const;
+
 public:
   PPCFrameLowering(const PPCSubtarget &STI);
 
@@ -100,6 +112,10 @@ public:
                                 bool UseEstimate = false,
                                 unsigned *NewMaxCallFrameSize = nullptr) const;
 
+  /// Compute the stack frame size needed by a Windows NT PowerPC EH funclet
+  /// (only its own call area and callee-save area, not the parent's locals).
+  uint64_t getNTFuncletFrameSize(const MachineFunction &MF) const;
+
   /// emitProlog/emitEpilog - These methods insert prolog and epilog code into
   /// the function.
   void emitPrologue(MachineFunction &MF, MachineBasicBlock &MBB) const override;
@@ -109,6 +125,10 @@ public:
 
   bool needsFP(const MachineFunction &MF) const;
   void replaceFPWithRealFP(MachineFunction &MF) const;
+
+  using TargetFrameLowering::hasReservedCallFrame;
+  bool hasReservedCallFrame(const MachineFunction &MF,
+                            const MachineBasicBlock &MBB) const override;
 
   void determineCalleeSaves(MachineFunction &MF, BitVector &SavedRegs,
                             RegScavenger *RS = nullptr) const override;

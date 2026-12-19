@@ -33,6 +33,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/CodeGen/AsmPrinter.h"
 #include "llvm/CodeGen/AsmPrinterAnalysis.h"
@@ -56,6 +57,7 @@
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCInstBuilder.h"
+#include "llvm/MC/MCSectionCOFF.h"
 #include "llvm/MC/MCSectionELF.h"
 #include "llvm/MC/MCSectionXCOFF.h"
 #include "llvm/MC/MCStreamer.h"
@@ -153,6 +155,8 @@ protected:
   // addresses, which is then used for the assembly printing of
   // non-TOC-based local-exec variables.
   MapVector<const GlobalValue *, uint64_t> TLSVarsToAddressMapping;
+
+  void emitNTFuncletRelease();
 
 public:
   explicit PPCAsmPrinter(TargetMachine &TM,
@@ -307,7 +311,36 @@ public:
   void emitGlobalIFunc(Module &M, const GlobalIFunc &GI) override;
 };
 
+class PPCWinCOFFAsmPrinter : public PPCAsmPrinter {
+  MCSymbol *getFunctionEntryPointSymbol(const GlobalValue *GV) const;
+
+public:
+  static char ID;
+
+  explicit PPCWinCOFFAsmPrinter(TargetMachine &TM,
+                                std::unique_ptr<MCStreamer> Streamer)
+      : PPCAsmPrinter(TM, std::move(Streamer), ID) {}
+
+  StringRef getPassName() const override {
+    return "Windows COFF PPC Assembly Printer";
+  }
+
+  void SetupMachineFunction(MachineFunction &MF) override;
+  MCSymbol *getFunctionSymbolForDebug(const GlobalValue *GV) const override {
+    return getFunctionEntryPointSymbol(GV);
+  }
+  void emitFunctionEntryLabel() override;
+  void emitFunctionDescriptor() override;
+  void emitGlobalAlias(const Module &M, const GlobalAlias &GA) override;
+  void emitStartOfAsmFile(Module &M) override;
+  void emitEndOfAsmFile(Module &M) override;
+};
+
 } // end anonymous namespace
+
+static MCSymbol *getPPCWinCOFFEntryPointSymbol(MCContext &Ctx, StringRef Name) {
+  return Ctx.getOrCreateSymbol(Twine("..") + Name);
+}
 
 void PPCAsmPrinter::PrintSymbolOperand(const MachineOperand &MO,
                                        raw_ostream &O) {
@@ -740,7 +773,7 @@ void PPCAsmPrinter::emitTlsCall(const MachineInstr *MI,
 
   MCSymbol *TlsGetAddr = OutContext.getOrCreateSymbol("__tls_get_addr");
 
-  if (Subtarget->is32BitELFABI() && isPositionIndependent())
+  if (Subtarget->usesPPC32SVR4RegisterConvention() && isPositionIndependent())
     Kind = PPC::S_PLT;
 
   const MCExpr *TlsRef = MCSymbolRefExpr::create(TlsGetAddr, Kind, OutContext);
@@ -820,6 +853,25 @@ const MCExpr *PPCAsmPrinter::symbolWithSpecifier(const MCSymbol *S,
 /// EmitInstruction -- Print out a single PowerPC MI in Darwin syntax to
 /// the current output stream.
 ///
+// The NT unwinder treats every PC before a funclet's blr as inside the
+// funclet's frame, so the frame is released by the instruction directly before
+// the blr, after CATCHRET has loaded the continuation address.
+void PPCAsmPrinter::emitNTFuncletRelease() {
+  int64_t Release = MF->getInfo<PPCFunctionInfo>()->getNTFuncletRelease();
+  if (Release < 0)
+    return;
+  if (Release == 0)
+    EmitToStreamer(
+        *OutStreamer,
+        MCInstBuilder(PPC::OR).addReg(PPC::R1).addReg(PPC::R12).addReg(
+            PPC::R12));
+  else
+    EmitToStreamer(
+        *OutStreamer,
+        MCInstBuilder(PPC::ADDI).addReg(PPC::R1).addReg(PPC::R1).addImm(
+            Release));
+}
+
 void PPCAsmPrinter::emitInstruction(const MachineInstr *MI) {
   PPC_MC::verifyInstructionPredicates(MI->getOpcode(),
                                       getSubtargetInfo().getFeatureBits());
@@ -932,6 +984,59 @@ void PPCAsmPrinter::emitInstruction(const MachineInstr *MI) {
   // Lower multi-instruction pseudo operations.
   switch (MI->getOpcode()) {
   default: break;
+  case PPC::BL_NOP:
+  case PPC::BL_NOP_RM: {
+    if (!Subtarget->isWin32ABI())
+      break;
+    // The nop after a Windows call carries an IFGLUE relocation against the
+    // callee entry point. The linker replaces it with the TOC restore when
+    // the callee resolves to import glue.
+    MCInst TmpInst;
+    LowerPPCMachineInstrToMCInst(MI, TmpInst, *this);
+    TmpInst.setOpcode(PPC::BL);
+    EmitToStreamer(*OutStreamer, TmpInst);
+    const auto *Callee = dyn_cast<MCSymbolRefExpr>(TmpInst.getOperand(0).getExpr());
+    assert(Callee && "expected a symbolic Windows call target");
+    static_cast<PPCTargetStreamer *>(OutStreamer->getTargetStreamer())->emitIFGlueNop(Callee->getSymbol());
+    return;
+  }
+  case PPC::SEH_PrologEnd:
+    OutStreamer->emitWinCFIEndProlog();
+    return;
+  case PPC::SEH_RecoverFrameOffset: {
+    const MCSymbolRefExpr *Offset = MCSymbolRefExpr::create(
+        MI->getOperand(1).getMCSymbol(), OutContext);
+    const MCExpr *Hi =
+        MCSpecifierExpr::create(Offset, PPC::S_HA, OutContext);
+    const MCExpr *Lo =
+        MCSpecifierExpr::create(Offset, PPC::S_LO, OutContext);
+    Register Dst = MI->getOperand(0).getReg();
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(PPC::LIS).addReg(Dst).addExpr(Hi));
+    EmitToStreamer(*OutStreamer, MCInstBuilder(PPC::ADDI)
+                                       .addReg(Dst)
+                                       .addReg(Dst)
+                                       .addExpr(Lo));
+    return;
+  }
+  case PPC::CATCHRET: {
+    const MCSymbolRefExpr *Target = MCSymbolRefExpr::create(
+        MI->getOperand(0).getMBB()->getSymbol(), OutContext);
+    const MCExpr *Hi = MCSpecifierExpr::create(Target, PPC::S_HA, OutContext);
+    const MCExpr *Lo = MCSpecifierExpr::create(Target, PPC::S_LO, OutContext);
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(PPC::LIS).addReg(PPC::R3).addExpr(Hi));
+    EmitToStreamer(
+        *OutStreamer,
+        MCInstBuilder(PPC::ADDI).addReg(PPC::R3).addReg(PPC::R3).addExpr(Lo));
+    emitNTFuncletRelease();
+    EmitToStreamer(*OutStreamer, MCInstBuilder(PPC::BLR));
+    return;
+  }
+  case PPC::CLEANUPRET:
+    emitNTFuncletRelease();
+    EmitToStreamer(*OutStreamer, MCInstBuilder(PPC::BLR));
+    return;
   case TargetOpcode::PATCHABLE_FUNCTION_ENTER: {
     assert(!Subtarget->isAIXABI() &&
            "AIX does not support patchable function entry!");
@@ -2245,6 +2350,131 @@ void PPCLinuxAsmPrinter::emitFunctionBodyEnd() {
   }
 }
 
+MCSymbol *
+PPCWinCOFFAsmPrinter::getFunctionEntryPointSymbol(const GlobalValue *GV) const {
+  SmallString<128> Name;
+  getObjFileLowering().getNameWithPrefix(Name, GV, TM);
+  return getPPCWinCOFFEntryPointSymbol(OutContext, Name);
+}
+
+void PPCWinCOFFAsmPrinter::SetupMachineFunction(MachineFunction &MF) {
+  PPCAsmPrinter::SetupMachineFunction(MF);
+
+  CurrentFnDescSym = CurrentFnSym;
+  CurrentFnSym = getFunctionEntryPointSymbol(&MF.getFunction());
+  if (CurrentFnSymForSize == CurrentFnDescSym)
+    CurrentFnSymForSize = CurrentFnSym;
+}
+
+void PPCWinCOFFAsmPrinter::emitFunctionEntryLabel() {
+  const Function &F = MF->getFunction();
+
+  emitVisibility(CurrentFnDescSym, F.getVisibility());
+  emitLinkage(&F, CurrentFnDescSym);
+  emitFunctionDescriptor();
+
+  // Mark the "..func" code entry point (not the ".rdata" descriptor) with
+  // IMAGE_SYM_DTYPE_FUNCTION (0x20) in the COFF symbol table.
+  OutStreamer->beginCOFFSymbolDef(CurrentFnSym);
+  OutStreamer->emitCOFFSymbolStorageClass(F.hasLocalLinkage()
+                                              ? COFF::IMAGE_SYM_CLASS_STATIC
+                                              : COFF::IMAGE_SYM_CLASS_EXTERNAL);
+  OutStreamer->emitCOFFSymbolType(COFF::IMAGE_SYM_DTYPE_FUNCTION
+                                  << COFF::SCT_COMPLEX_TYPE_SHIFT);
+  OutStreamer->endCOFFSymbolDef();
+
+  PPCAsmPrinter::emitFunctionEntryLabel();
+}
+
+void PPCWinCOFFAsmPrinter::emitFunctionDescriptor() {
+  const unsigned PointerSize = getDataLayout().getPointerSize();
+  MCSectionSubPair Current = OutStreamer->getCurrentSection();
+  const auto *CurCOFF = static_cast<const MCSectionCOFF *>(Current.first);
+  unsigned RDataChars =
+      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ;
+  MCSectionCOFF *BaseRData = OutContext.getCOFFSection(".rdata", RDataChars);
+  MCSection *DescSection = BaseRData;
+
+  if (const MCSymbol *ComdatSym = CurCOFF->getCOMDATSymbol()) {
+    if (CurCOFF->getSelection() == COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE) {
+      DescSection = OutContext.getAssociativeCOFFSection(
+          BaseRData, ComdatSym, CurCOFF->getUniqueID());
+    } else {
+      // Non-associative function .text COMDATs are keyed on "..func"; emit the
+      // 8-byte descriptor in a matching .rdata COMDAT keyed on "func" so .text
+      // remains free of data words and base relocations.
+      StringRef ComdatName = ComdatSym->getName();
+      StringRef DescComdatName = ComdatName.starts_with("..")
+                                     ? ComdatName.drop_front(2)
+                                     : CurrentFnDescSym->getName();
+      DescSection = OutContext.getCOFFSection(
+          ".rdata", RDataChars | COFF::IMAGE_SCN_LNK_COMDAT, DescComdatName,
+          CurCOFF->getSelection(), CurCOFF->getUniqueID());
+    }
+  }
+
+  OutStreamer->switchSection(DescSection);
+  OutStreamer->emitValueToAlignment(Align(PointerSize));
+  OutStreamer->emitLabel(CurrentFnDescSym);
+  OutStreamer->emitValue(MCSymbolRefExpr::create(CurrentFnSym, OutContext),
+                         PointerSize);
+  OutStreamer->emitValue(
+      MCSymbolRefExpr::create(OutContext.getOrCreateSymbol(".toc"), OutContext),
+      PointerSize);
+  OutStreamer->switchSection(Current.first, Current.second);
+}
+
+void PPCWinCOFFAsmPrinter::emitGlobalAlias(const Module &M, const GlobalAlias &GA) {
+  // For function aliases on Windows PowerPC, the unprefixed alias names the
+  // .rdata function descriptor (data, NOT IMAGE_SYM_DTYPE_FUNCTION), while the
+  // "..name" alias names the .text code entry point (which gets
+  // IMAGE_SYM_DTYPE_FUNCTION). Non-function aliases use generic handling.
+  const auto *Aliasee = dyn_cast<GlobalValue>(GA.getAliasee()->stripPointerCasts());
+  if (!Aliasee || !isa_and_nonnull<Function>(GA.getAliaseeObject())) {
+    AsmPrinter::emitGlobalAlias(M, GA);
+    return;
+  }
+
+  MCSymbol *Desc = getSymbol(&GA);
+  emitLinkage(&GA, Desc);
+  emitVisibility(Desc, GA.getVisibility());
+  const MCExpr *DescExpr = lowerConstant(GA.getAliasee());
+  OutStreamer->emitAssignment(Desc, DescExpr);
+  MCSymbol *LocalDesc = getSymbolPreferLocal(GA);
+  if (LocalDesc != Desc)
+    OutStreamer->emitAssignment(LocalDesc, DescExpr);
+
+  MCSymbol *Entry = getFunctionEntryPointSymbol(&GA);
+  emitLinkage(&GA, Entry);
+  emitVisibility(Entry, GA.getVisibility());
+  OutStreamer->beginCOFFSymbolDef(Entry);
+  OutStreamer->emitCOFFSymbolStorageClass(GA.hasLocalLinkage()
+                                              ? COFF::IMAGE_SYM_CLASS_STATIC
+                                              : COFF::IMAGE_SYM_CLASS_EXTERNAL);
+  OutStreamer->emitCOFFSymbolType(COFF::IMAGE_SYM_DTYPE_FUNCTION
+                                  << COFF::SCT_COMPLEX_TYPE_SHIFT);
+  OutStreamer->endCOFFSymbolDef();
+  OutStreamer->emitAssignment(
+      Entry,
+      MCSymbolRefExpr::create(getFunctionEntryPointSymbol(Aliasee), OutContext));
+}
+
+void PPCWinCOFFAsmPrinter::emitStartOfAsmFile(Module &M) {}
+
+void PPCWinCOFFAsmPrinter::emitEndOfAsmFile(Module &M) {
+  // The generic code marks the descriptor of an extern_weak function weak.
+  // Direct calls reference its "..name" code entry, which must be weak too.
+  for (const Function &F : M) {
+    if (!F.isDeclaration() || !F.hasExternalWeakLinkage())
+      continue;
+    SmallString<128> Name;
+    getObjFileLowering().getNameWithPrefix(Name, &F, TM);
+    if (MCSymbol *Entry = OutContext.lookupSymbol(Twine("..") + Name))
+      OutStreamer->emitSymbolAttribute(Entry, MCSA_WeakReference);
+  }
+  PPCAsmPrinter::emitEndOfAsmFile(M);
+}
+
 char PPCLinuxAsmPrinter::ID = 0;
 
 INITIALIZE_PASS(PPCLinuxAsmPrinter, "ppc-linux-asm-printer",
@@ -3402,8 +3632,12 @@ void PPCAIXAsmPrinter::emitRefMetadata(const GlobalObject *GO) {
 static AsmPrinter *
 createPPCAsmPrinterPass(TargetMachine &tm,
                         std::unique_ptr<MCStreamer> &&Streamer) {
+  const auto &PPCTM = static_cast<const PPCTargetMachine &>(tm);
   if (tm.getTargetTriple().isOSAIX())
     return new PPCAIXAsmPrinter(tm, std::move(Streamer));
+
+  if (PPCTM.isWin32ABI())
+    return new PPCWinCOFFAsmPrinter(tm, std::move(Streamer));
 
   return new PPCLinuxAsmPrinter(tm, std::move(Streamer));
 }
@@ -3662,9 +3896,12 @@ void PPCAIXAsmPrinter::emitGlobalIFunc(Module &M, const GlobalIFunc &GI) {
 }
 
 char PPCAIXAsmPrinter::ID = 0;
+char PPCWinCOFFAsmPrinter::ID = 0;
 
 INITIALIZE_PASS(PPCAIXAsmPrinter, "ppc-aix-asm-printer",
                 "AIX PPC Assembly Printer", false, false)
+INITIALIZE_PASS(PPCWinCOFFAsmPrinter, "ppc-wincoff-asm-printer",
+                "Windows COFF PPC Assembly Printer", false, false)
 
 // Force static initialization.
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void

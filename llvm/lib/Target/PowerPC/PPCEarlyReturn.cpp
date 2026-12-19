@@ -36,6 +36,11 @@ static bool processBlock(MachineBasicBlock &ReturnMBB,
                          const TargetInstrInfo *TII) {
   bool Changed = false;
 
+  // Never duplicate or fold away a return block carrying EH labels.
+  if (llvm::any_of(ReturnMBB,
+                   [](const MachineInstr &MI) { return MI.isEHLabel(); }))
+    return Changed;
+
   MachineBasicBlock::iterator I = ReturnMBB.begin();
   I = ReturnMBB.SkipPHIsLabelsAndDebug(I);
 
@@ -49,7 +54,7 @@ static bool processBlock(MachineBasicBlock &ReturnMBB,
   for (MachineBasicBlock *Pred : ReturnMBB.predecessors()) {
     bool OtherReference = false, BlockChanged = false;
 
-    if (Pred->empty())
+    if (Pred->empty() || !Pred->isAsyncEHCompatibleWith(ReturnMBB))
       continue;
 
     for (MachineBasicBlock::iterator J = Pred->getLastNonDebugInstr();;) {
@@ -140,7 +145,8 @@ static bool processBlock(MachineBasicBlock &ReturnMBB,
     // by-layout predecessor.
     if (ReturnMBB.pred_size() == 1) {
       MachineBasicBlock &PrevMBB = **ReturnMBB.pred_begin();
-      if (PrevMBB.isLayoutSuccessor(&ReturnMBB) && PrevMBB.canFallThrough()) {
+      if (PrevMBB.isLayoutSuccessor(&ReturnMBB) && PrevMBB.canFallThrough() &&
+          PrevMBB.isAsyncEHCompatibleWith(ReturnMBB)) {
         // Move the blr into the preceding block.
         PrevMBB.splice(PrevMBB.end(), &ReturnMBB, I);
         PrevMBB.removeSuccessor(&ReturnMBB, true);

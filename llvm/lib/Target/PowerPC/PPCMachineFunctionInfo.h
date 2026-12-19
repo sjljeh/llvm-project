@@ -14,6 +14,7 @@
 #define LLVM_LIB_TARGET_POWERPC_PPCMACHINEFUNCTIONINFO_H
 
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/CallingConvLower.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/TargetCallingConv.h"
 
@@ -33,6 +34,15 @@ public:
     VectorShort,
     VectorInt,
     VectorFloat
+  };
+
+  /// ABI parameter-area slot for a named formal argument of a Windows PowerPC
+  /// variadic function, used to home address-taken parameter allocas directly
+  /// into the caller's parameter save area.
+  struct Win32FormalArgSlot {
+    unsigned ArgNo;
+    unsigned Offset;
+    unsigned Size;
   };
 
 private:
@@ -60,6 +70,8 @@ private:
   /// function.  This is only valid after the initial scan of the function by
   /// PEI.
   bool MustSaveLR = false;
+
+  int64_t NTFuncletRelease = -1;
 
   /// MustSaveTOC - Indicates that the TOC save needs to be performed in the
   /// prologue of the function. This is typically the case when there are
@@ -152,6 +164,25 @@ private:
   /// to use SExt/ZExt flags in later optimization.
   std::vector<std::pair<Register, ISD::ArgFlagsTy>> LiveInAttrs;
 
+  /// Virtual register holding the incoming sret pointer on Windows PowerPC,
+  /// which must be returned in r3.
+  Register SRetReturnReg;
+
+  /// Unnamed register parameters forwarded from a variadic function to a
+  /// musttail call (e.g., Windows vcall thunks).
+  SmallVector<ForwardedRegister, 16> ForwardedMustTailRegParms;
+
+  SmallVector<Win32FormalArgSlot, 8> Win32VarArgNamedSlots;
+  unsigned Win32VarArgNamedEndOffset = 0;
+
+  /// Windows NT PowerPC EH frame indices:
+  /// - WinEHFrameAddrFI / WinEHSPOnEntryFI resolve to the current function or
+  ///   funclet's own entry SP (EstablisherFrame).
+  /// - WinEHLocalUnwindFI resolves to the parent function's EstablisherFrame.
+  int WinEHFrameAddrFI = INT_MAX;
+  int WinEHLocalUnwindFI = INT_MAX;
+  int WinEHSPOnEntryFI = INT_MAX;
+
   /// Flags for aix-shared-lib-tls-model-opt, will be lazily initialized for
   /// each function.
   bool AIXFuncUseTLSIEForLD = false;
@@ -184,6 +215,15 @@ public:
     ROPProtectionHashSaveIndex = Idx;
   }
 
+  int getWinEHFrameAddrFI() const { return WinEHFrameAddrFI; }
+  void setWinEHFrameAddrFI(int Idx) { WinEHFrameAddrFI = Idx; }
+
+  int getWinEHLocalUnwindFI() const { return WinEHLocalUnwindFI; }
+  void setWinEHLocalUnwindFI(int Idx) { WinEHLocalUnwindFI = Idx; }
+
+  int getWinEHSPOnEntryFI() const { return WinEHSPOnEntryFI; }
+  void setWinEHSPOnEntryFI(int Idx) { WinEHSPOnEntryFI = Idx; }
+
   unsigned getMinReservedArea() const { return MinReservedArea; }
   void setMinReservedArea(unsigned size) { MinReservedArea = size; }
 
@@ -196,6 +236,12 @@ public:
   /// which is used in PIC generation), or if the LR stack slot is explicitly
   /// referenced by builtin_return_address.
   void setMustSaveLR(bool U) { MustSaveLR = U; }
+
+  /// Windows NT funclet returns release the funclet frame in the
+  /// CATCHRET/CLEANUPRET expansion, after the continuation address is loaded:
+  /// -1 = not used, 0 = "mr r1,r12", N > 0 = "addi r1,r1,N".
+  int64_t getNTFuncletRelease() const { return NTFuncletRelease; }
+  void setNTFuncletRelease(int64_t V) { NTFuncletRelease = V; }
   bool mustSaveLR() const    { return MustSaveLR; }
 
   void setMustSaveTOC(bool U) { MustSaveTOC = U; }
@@ -277,6 +323,30 @@ public:
   const SmallVectorImpl<Register> &
     getMustSaveCRs() const { return MustSaveCRs; }
   void addMustSaveCR(Register Reg) { MustSaveCRs.push_back(Reg); }
+
+  Register getSRetReturnReg() const { return SRetReturnReg; }
+  void setSRetReturnReg(Register Reg) { SRetReturnReg = Reg; }
+
+  SmallVectorImpl<ForwardedRegister> &getForwardedMustTailRegParms() {
+    return ForwardedMustTailRegParms;
+  }
+  const SmallVectorImpl<ForwardedRegister> &
+  getForwardedMustTailRegParms() const {
+    return ForwardedMustTailRegParms;
+  }
+
+  void addWin32VarArgNamedSlot(unsigned ArgNo, unsigned Offset, unsigned Size) {
+    Win32VarArgNamedSlots.push_back({ArgNo, Offset, Size});
+  }
+  ArrayRef<Win32FormalArgSlot> getWin32VarArgNamedSlots() const {
+    return Win32VarArgNamedSlots;
+  }
+  void setWin32VarArgNamedEndOffset(unsigned Offset) {
+    Win32VarArgNamedEndOffset = Offset;
+  }
+  unsigned getWin32VarArgNamedEndOffset() const {
+    return Win32VarArgNamedEndOffset;
+  }
 
   void setUsesPICBase(bool uses) { UsesPICBase = uses; }
   bool usesPICBase() const { return UsesPICBase; }

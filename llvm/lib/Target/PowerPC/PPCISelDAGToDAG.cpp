@@ -26,6 +26,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/BranchProbabilityInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/FunctionLoweringInfo.h"
 #include "llvm/CodeGen/ISDOpcodes.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
@@ -46,6 +47,8 @@
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/IntrinsicsPowerPC.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/Casting.h"
@@ -88,6 +91,164 @@ STATISTIC(NumP9Setb,
 
 namespace {
 
+/// On 32-bit Windows PowerPC, legacy <stdarg.h> computes va_start(ap, v) as
+/// (char *)&v + _INTSIZEOF(v), assuming every named parameter of a variadic
+/// function lives in its caller-allocated parameter save slot (caller_SP + 24
+/// + offset) contiguous with the homed vararg registers. Redirect entry-block
+/// parameter copy allocas directly onto those fixed parameter-area slots.
+static void homeWin32VarArgNamedAllocas(MachineFunction &MF,
+                                        const PPCSubtarget &Subtarget) {
+  const Function &Fn = MF.getFunction();
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  if (!Subtarget.isWin32ABI() || !Fn.isVarArg() ||
+      MFI.hasMustTailInVarArgFunc())
+    return;
+
+  PPCFunctionInfo *PPCFI = MF.getInfo<PPCFunctionInfo>();
+  ArrayRef<PPCFunctionInfo::Win32FormalArgSlot> NamedSlots =
+      PPCFI->getWin32VarArgNamedSlots();
+  if (NamedSlots.empty())
+    return;
+
+  SmallDenseMap<unsigned, std::pair<unsigned, unsigned>, 8> SlotMap;
+  for (const auto &Slot : NamedSlots)
+    SlotMap.try_emplace(Slot.ArgNo, Slot.Offset, Slot.Size);
+
+  SmallDenseMap<const AllocaInst *, int, 8> AllocaToFI;
+  int SPIdx = MFI.getStackProtectorIndex();
+  for (int FI = 0, E = MFI.getObjectIndexEnd(); FI != E; ++FI) {
+    if (MFI.isDeadObjectIndex(FI) || FI == SPIdx)
+      continue;
+    if (const AllocaInst *AI = MFI.getObjectAllocation(FI))
+      AllocaToFI[AI] = FI;
+  }
+  if (AllocaToFI.empty())
+    return;
+
+  SmallDenseMap<const AllocaInst *, unsigned, 8> MatchedAllocaToArg;
+  SmallPtrSet<const AllocaInst *, 8> SeenWrittenAllocas;
+  SmallDenseSet<unsigned, 8> MatchedArgs;
+  unsigned NamedEndOffset = PPCFI->getWin32VarArgNamedEndOffset();
+
+  for (const Instruction &I : Fn.getEntryBlock()) {
+    if (const auto *SI = dyn_cast<StoreInst>(&I)) {
+      const auto *AI = dyn_cast<AllocaInst>(SI->getPointerOperand());
+      if (!AI || !AllocaToFI.count(AI))
+        continue;
+      if (!SeenWrittenAllocas.insert(AI).second)
+        continue;
+
+      const Value *Val = SI->getValueOperand();
+      while (const auto *CI = dyn_cast<CastInst>(Val))
+        Val = CI->getOperand(0);
+      const auto *Arg = dyn_cast<Argument>(Val);
+      if (!Arg || Arg->getParent() != &Fn || Arg->hasByValAttr())
+        continue;
+
+      unsigned ArgNo = Arg->getArgNo();
+      auto SlotIt = SlotMap.find(ArgNo);
+      if (SlotIt == SlotMap.end() || MatchedArgs.count(ArgNo))
+        continue;
+
+      int OldFI = AllocaToFI[AI];
+      unsigned Offset = SlotIt->second.first;
+      uint64_t ObjSize = MFI.getObjectSize(OldFI);
+      Align ObjAlign = MFI.getObjectAlign(OldFI);
+      Align SlotAlign = Align(Offset % 8 == 0 ? 8 : 4);
+      if (ObjAlign > SlotAlign || Offset + ObjSize > NamedEndOffset)
+        continue;
+
+      MatchedAllocaToArg[AI] = ArgNo;
+      MatchedArgs.insert(ArgNo);
+    } else if (const auto *CB = dyn_cast<CallBase>(&I)) {
+      if (const auto *II = dyn_cast<IntrinsicInst>(CB))
+        if (II->isLifetimeStartOrEnd() || II->isAssumeLikeIntrinsic())
+          continue;
+      for (const Value *Op : CB->args()) {
+        if (!Op->getType()->isPointerTy())
+          continue;
+        if (const auto *AI = dyn_cast<AllocaInst>(getUnderlyingObject(Op)))
+          if (AllocaToFI.count(AI))
+            SeenWrittenAllocas.insert(AI);
+      }
+    }
+  }
+
+  if (MatchedAllocaToArg.empty())
+    return;
+
+  SmallDenseMap<int, int, 8> OldToFixedFI;
+  SmallDenseMap<const AllocaInst *, int, 8> AllocaToFixedFI;
+  for (const auto &[AI, ArgNo] : MatchedAllocaToArg) {
+    int OldFI = AllocaToFI[AI];
+    auto [Offset, SlotSize] = SlotMap[ArgNo];
+    uint64_t FixedSize = std::max<uint64_t>(MFI.getObjectSize(OldFI), SlotSize);
+    int FixedFI = MFI.CreateFixedObject(FixedSize, Offset,
+                                        /*IsImmutable=*/false,
+                                        /*isAliased=*/true);
+    OldToFixedFI[OldFI] = FixedFI;
+    AllocaToFixedFI[AI] = FixedFI;
+  }
+
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : MBB) {
+      for (MachineOperand &MO : MI.operands()) {
+        if (!MO.isFI())
+          continue;
+        auto It = OldToFixedFI.find(MO.getIndex());
+        if (It != OldToFixedFI.end())
+          MO.setIndex(It->second);
+      }
+
+      if (MI.memoperands_empty())
+        continue;
+      bool NeedsMMOUpdate = false;
+      for (const MachineMemOperand *MMO : MI.memoperands()) {
+        if (const Value *V = MMO->getValue()) {
+          if (const auto *AI = dyn_cast<AllocaInst>(getUnderlyingObject(V))) {
+            if (AllocaToFixedFI.count(AI)) {
+              NeedsMMOUpdate = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!NeedsMMOUpdate)
+        continue;
+      SmallVector<MachineMemOperand *, 2> NewMMOs;
+      for (MachineMemOperand *MMO : MI.memoperands()) {
+        const Value *V = MMO->getValue();
+        const auto *AI = V ? dyn_cast<AllocaInst>(getUnderlyingObject(V))
+                           : nullptr;
+        auto It = AI ? AllocaToFixedFI.find(AI) : AllocaToFixedFI.end();
+        if (It == AllocaToFixedFI.end()) {
+          NewMMOs.push_back(MMO);
+          continue;
+        }
+        MachinePointerInfo PtrInfo =
+            (V == AI)
+                ? MachinePointerInfo::getFixedStack(MF, It->second,
+                                                    MMO->getOffset())
+                : MachinePointerInfo();
+        NewMMOs.push_back(
+            MF.getMachineMemOperand(MMO, PtrInfo, MMO->getSize()));
+      }
+      MI.setMemRefs(MF, NewMMOs);
+    }
+  }
+
+  for (auto &VDI : MF.getVariableDbgInfo()) {
+    if (!VDI.inStackSlot())
+      continue;
+    auto It = OldToFixedFI.find(VDI.getStackSlot());
+    if (It != OldToFixedFI.end())
+      VDI.updateStackSlot(It->second);
+  }
+
+  for (const auto &[OldFI, FixedFI] : OldToFixedFI)
+    MFI.RemoveStackObject(OldFI);
+}
+
   //===--------------------------------------------------------------------===//
   /// PPCDAGToDAGISel - PPC specific code to select PPC machine
   /// instructions for SelectionDAG operations.
@@ -119,6 +280,7 @@ namespace {
         FI->setROPProtectionHashSaveIndex(Result);
       }
       SelectionDAGISel::runOnMachineFunction(MF);
+      homeWin32VarArgNamedAllocas(MF, *Subtarget);
 
       return true;
     }
@@ -6081,7 +6243,8 @@ void PPCDAGToDAGISel::Select(SDNode *N) {
   }
   case PPCISD::TOC_ENTRY: {
     const bool isPPC64 = Subtarget->isPPC64();
-    const bool isELFABI = Subtarget->isSVR4ABI();
+    const bool UsesSVR4RegisterConvention =
+        Subtarget->usesSVR4RegisterConvention();
     const bool isAIXABI = Subtarget->isAIXABI();
 
     // PowerPC only support small, medium and large code model.
@@ -6119,7 +6282,7 @@ void PPCDAGToDAGISel::Select(SDNode *N) {
     if (!isPPC64 && CModel == CodeModel::Small) {
       // Transforms the ISD::TOC_ENTRY node to passed in Opcode, either
       // PPC::ADDItoc, or PPC::LWZtoc
-      if (isELFABI) {
+      if (UsesSVR4RegisterConvention) {
         assert(TM.isPositionIndependent() &&
                "32-bit ELF can only have TOC entries in position independent"
                " code.");
@@ -6128,7 +6291,7 @@ void PPCDAGToDAGISel::Select(SDNode *N) {
         return;
       }
 
-      assert(isAIXABI && "ELF ABI already handled");
+      assert(isAIXABI && "SVR4 register convention already handled");
 
       if (hasTocDataAttr(N->getOperand(0))) {
         replaceWith(PPC::ADDItoc, N, MVT::i32);
@@ -6209,7 +6372,7 @@ void PPCDAGToDAGISel::Select(SDNode *N) {
   }
   case PPCISD::PPC32_PICGOT:
     // Generate a PIC-safe GOT reference.
-    assert(Subtarget->is32BitELFABI() &&
+    assert(Subtarget->usesPPC32SVR4RegisterConvention() &&
            "PPCISD::PPC32_PICGOT is only supported for 32-bit SVR4");
     CurDAG->SelectNodeTo(N, PPC::PPC32PICGOT,
                          PPCLowering->getPointerTy(CurDAG->getDataLayout()),

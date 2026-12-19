@@ -5063,13 +5063,32 @@ def isAIX : RuntimeLibcallAvailability<(all_of IsOSAIX)>;
 def isNotAIX : RuntimeLibcallAvailability<(not IsOSAIX)>;
 def isPPC32_AIX : RuntimeLibcallAvailability<(all_of IsPPC32, IsOSAIX)>;
 def isPPC64_AIX : RuntimeLibcallAvailability<(all_of IsPPC64, IsOSAIX)>;
+def isPPC32_Windows : RuntimeLibcallAvailability<(all_of IsPPC32, IsOSWindows)>;
+
+// Windows PowerPC CRT 64-bit integer division/remainder helpers.
+defset list<RuntimeLibcallImpl> PPC32Windows64DivRemLibcalls = {
+  def __i64div : RuntimeLibcallImpl<SDIV_I64>;
+  def __i64rem : RuntimeLibcallImpl<SREM_I64>;
+  def __u64div : RuntimeLibcallImpl<UDIV_I64>;
+  def __u64rem : RuntimeLibcallImpl<UREM_I64>;
+}
+
+defvar PPC32Windows64Overrides = [
+  __divdi3, __moddi3, __udivdi3, __umoddi3,
+  __fixdfdi, __fixunsdfdi, __floatdidf, __floatundidf,
+  __fixsfdi, __fixunssfdi, __floatdisf, __floatundisf
+];
 
 def AIX32Calls : LibcallImpls<(add PPC32AIXCallList), isPPC32_AIX>;
 def AIX64Calls : LibcallImpls<(add PPC64AIXCallList), isPPC64_AIX>;
 
 def PPCF128CompilerRt
     : LibcallLibrary<"compiler-rt",
-                     (add PPCRuntimeLibcalls, CompilerRtLibgccImpls_ppcf128), isPPC>;
+                     (add PPCRuntimeLibcalls, CompilerRtLibgccImpls_ppcf128,
+                          LibcallImpls<(add PPC32Windows64DivRemLibcalls,
+                                            __dtoi64, __dtou64,
+                                            __i64tod, __u64tod),
+                                       isPPC32_Windows>), isPPC>;
 
 // PPC's libc extras. AIX has no memcpy, so it is excluded from the
 // generic libc and re-added here for other OSes.
@@ -5113,6 +5132,7 @@ def PPCSystemLibrary
                             "libc", "libm", "unwind", "clang_rt.asan"]>;
 
 def : LibraryExclusion<"compiler-rt", isPPC, PPCReplacedCompilerRtF128>;
+def : LibraryExclusion<"compiler-rt", isPPC32_Windows, PPC32Windows64Overrides>;
 def : LibraryExclusion<"libc", isPPC, [memcpy]>;
 
 //===----------------------------------------------------------------------===//

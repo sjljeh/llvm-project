@@ -34,6 +34,7 @@
 #include "llvm/CodeGen/ScheduleDAG.h"
 #include "llvm/CodeGen/SlotIndexes.h"
 #include "llvm/CodeGen/StackMaps.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/TargetRegistry.h"
@@ -2182,6 +2183,7 @@ bool PPCInstrInfo::isSchedulingBoundary(const MachineInstr &MI,
   case PPC::MFFS:
   case PPC::MTFSF:
   case PPC::FENCE:
+  case PPC::SEH_PrologEnd:
     return true;
   }
   return TargetInstrInfo::isSchedulingBoundary(MI, MBB, MF);
@@ -3063,6 +3065,8 @@ PPCInstrInfo::getSerializableDirectMachineOperandTargetFlags() const {
       {MO_TPREL_PCREL_FLAG, "ppc-tprel-pcrel"},
       {MO_TLS_PCREL_FLAG, "ppc-tls-pcrel"},
       {MO_GOT_PCREL_FLAG, "ppc-got-pcrel"},
+      {MO_SECREL_LO, "ppc-secrel-lo"},
+      {MO_SECREL_HA, "ppc-secrel-ha"},
   };
   return ArrayRef(TargetFlags);
 }
@@ -5387,7 +5391,7 @@ void PPCInstrInfo::promoteInstr32To64ForElimEXTSW(const Register &Reg,
     // In both ELFv1 and v2 ABI, method parameters and the return value
     // are sign- or zero-extended.
     const MachineFunction *MF = MI->getMF();
-    if (!MF->getSubtarget<PPCSubtarget>().isSVR4ABI()) {
+    if (!MF->getSubtarget<PPCSubtarget>().usesSVR4RegisterConvention()) {
       // If this is a copy from another register, we recursively promote the
       // source.
       promoteInstr32To64ForElimEXTSW(SrcReg, MRI, BinOpDepth);
@@ -5559,7 +5563,7 @@ PPCInstrInfo::isSignOrZeroExtended(const unsigned Reg,
     // are sign- or zero-extended.
     const MachineFunction *MF = MI->getMF();
 
-    if (!MF->getSubtarget<PPCSubtarget>().isSVR4ABI()) {
+    if (!MF->getSubtarget<PPCSubtarget>().usesSVR4RegisterConvention()) {
       // If this is a copy from another register, we recursively check source.
       auto SrcExt = isSignOrZeroExtended(SrcReg, BinOpDepth, MRI);
       return std::pair<bool, bool>(SrcExt.first || IsSExt,

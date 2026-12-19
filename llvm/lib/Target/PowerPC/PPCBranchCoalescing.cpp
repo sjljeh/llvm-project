@@ -314,6 +314,12 @@ bool PPCBranchCoalescing::canCoalesceBranch(CoalescingCandidateInfo &Cand) {
     return false;
   }
 
+  if (!Cand.BranchBlock->isAsyncEHCompatibleWith(*Cand.BranchTargetBlock) ||
+      !Cand.BranchBlock->isAsyncEHCompatibleWith(*Succ)) {
+    LLVM_DEBUG(dbgs() << "Incompatible async EH states - skip\n");
+    return false;
+  }
+
   Cand.FallThroughBlock = Succ;
   LLVM_DEBUG(dbgs() << "Valid Candidate\n");
   return true;
@@ -496,6 +502,10 @@ bool PPCBranchCoalescing::validateCandidates(
   else if (!TargetRegion.FallThroughBlock->empty() ||
            !SourceRegion.FallThroughBlock->empty())
     llvm_unreachable("Expecting fall-through blocks to be empty");
+
+  if (!TargetRegion.BranchBlock->isAsyncEHCompatibleWith(
+          *SourceRegion.BranchBlock))
+    return false;
 
   return true;
 }
