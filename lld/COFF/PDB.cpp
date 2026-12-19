@@ -771,6 +771,58 @@ translateStringTableIndex(COFFLinkerContext &ctx, uint32_t objIndex,
   return pdbStrTable.insert(*expectedString);
 }
 
+// MSVC for IA-64 systematically emits (IMAGE_REL_IA64_SECTION at +4,
+// IMAGE_REL_IA64_SECREL32 at +0) pairs in .debug$S sections. Sort IA-64
+// .debug$S relocations quietly while keeping each trailing IMAGE_REL_IA64_ADDEND
+// attached to the relocation it modifies.
+static void sortIA64DebugRelocations(SectionChunk &debugChunk) {
+  ArrayRef<coff_relocation> relocs = debugChunk.getRelocs();
+  auto isAddend = [](const coff_relocation &r) {
+    return r.Type == COFF::IMAGE_REL_IA64_ADDEND;
+  };
+  uint32_t prevVa = 0;
+  bool hasPrev = false, unsorted = false;
+  for (const coff_relocation &r : relocs) {
+    if (isAddend(r))
+      continue;
+    if (hasPrev && r.VirtualAddress < prevVa) {
+      unsorted = true;
+      break;
+    }
+    prevVa = r.VirtualAddress;
+    hasPrev = true;
+  }
+  if (!unsorted)
+    return;
+
+  SmallVector<std::pair<size_t, size_t>, 0> groups;
+  for (size_t i = 0, e = relocs.size(); i < e;) {
+    size_t start = i++;
+    while (i < e && isAddend(relocs[i]))
+      ++i;
+    groups.emplace_back(start, i - start);
+  }
+  llvm::stable_sort(groups, [&](std::pair<size_t, size_t> l,
+                                std::pair<size_t, size_t> r) {
+    bool la = isAddend(relocs[l.first]), ra = isAddend(relocs[r.first]);
+    if (la != ra)
+      return la;
+    if (la)
+      return false;
+    return relocs[l.first].VirtualAddress < relocs[r.first].VirtualAddress;
+  });
+
+  MutableArrayRef<coff_relocation> newRelocs(
+      bAlloc().Allocate<coff_relocation>(relocs.size()), relocs.size());
+  size_t out = 0;
+  for (auto [start, count] : groups) {
+    memcpy(newRelocs.data() + out, relocs.data() + start,
+           count * sizeof(coff_relocation));
+    out += count;
+  }
+  debugChunk.setRelocs(newRelocs);
+}
+
 void DebugSHandler::handleDebugS(SectionChunk *debugChunk) {
   // Note that we are processing the *unrelocated* section contents. They will
   // be relocated later during PDB writing.
@@ -780,7 +832,10 @@ void DebugSHandler::handleDebugS(SectionChunk *debugChunk) {
   BinaryStreamReader reader(contents, llvm::endianness::little);
   ExitOnError exitOnErr;
   exitOnErr(reader.readArray(subsections, contents.size()));
-  debugChunk->sortRelocations();
+  if (debugChunk->getMachine() == COFF::IMAGE_FILE_MACHINE_IA64)
+    sortIA64DebugRelocations(*debugChunk);
+  else
+    debugChunk->sortRelocations();
 
   // Reset the relocation index, since this is a new section.
   nextRelocIndex = 0;
@@ -1445,6 +1500,8 @@ static codeview::CPUType toCodeViewMachine(COFF::MachineTypes machine) {
     return codeview::CPUType::ARMNT;
   case COFF::IMAGE_FILE_MACHINE_I386:
     return codeview::CPUType::Intel80386;
+  case COFF::IMAGE_FILE_MACHINE_IA64:
+    return codeview::CPUType::Ia64_2;
   case COFF::IMAGE_FILE_MACHINE_POWERPC:
     return codeview::CPUType::PPC601;
   case COFF::IMAGE_FILE_MACHINE_R4000:
@@ -1847,6 +1904,10 @@ static bool isSecrelReloc(Triple::ArchType arch, uint16_t type) {
            base == COFF::IMAGE_REL_PPC_SECRELLO ||
            base == COFF::IMAGE_REL_PPC_SECRELHI;
   }
+  case Triple::ia64:
+    return type == COFF::IMAGE_REL_IA64_SECREL22 ||
+           type == COFF::IMAGE_REL_IA64_SECREL64I ||
+           type == COFF::IMAGE_REL_IA64_SECREL32;
   default:
     return false;
   }
@@ -1910,9 +1971,8 @@ static bool relocEmitsFixup(Triple::ArchType arch, uint16_t type) {
     case COFF::IMAGE_REL_ALPHA_MATCH:
     case COFF::IMAGE_REL_ALPHA_LITUSE:
       return false;
-    default:
-      return true;
     }
+    break;
   case Triple::mipsel:
     switch (type) {
     case COFF::IMAGE_REL_MIPS_SECTION:
@@ -1921,9 +1981,8 @@ static bool relocEmitsFixup(Triple::ArchType arch, uint16_t type) {
     case COFF::IMAGE_REL_MIPS_SECRELHI:
     case COFF::IMAGE_REL_MIPS_PAIR:
       return false;
-    default:
-      return true;
     }
+    break;
   case Triple::ppcle: {
     uint16_t base = type & COFF::IMAGE_REL_PPC_TYPEMASK;
     switch (base) {
@@ -1933,13 +1992,25 @@ static bool relocEmitsFixup(Triple::ArchType arch, uint16_t type) {
     case COFF::IMAGE_REL_PPC_SECRELLO:
     case COFF::IMAGE_REL_PPC_SECRELHI:
     case COFF::IMAGE_REL_PPC_PAIR:
-    case COFF::IMAGE_REL_PPC_IFGLUE:
-    case COFF::IMAGE_REL_PPC_IMGLUE:
       return false;
-    default:
-      return true;
     }
+    break;
   }
+  case Triple::ia64:
+    switch (type) {
+    case COFF::IMAGE_REL_IA64_SECTION:
+    case COFF::IMAGE_REL_IA64_SECREL22:
+    case COFF::IMAGE_REL_IA64_SECREL64I:
+    case COFF::IMAGE_REL_IA64_SECREL32:
+    case COFF::IMAGE_REL_IA64_SREL14:
+    case COFF::IMAGE_REL_IA64_SREL22:
+    case COFF::IMAGE_REL_IA64_SREL32:
+    case COFF::IMAGE_REL_IA64_UREL32:
+    case COFF::IMAGE_REL_IA64_TOKEN:
+    case COFF::IMAGE_REL_IA64_ADDEND:
+      return false;
+    }
+    break;
   default:
     llvm_unreachable("unsupported image architecture");
   }
@@ -2235,6 +2306,8 @@ static uint32_t getSecrelReloc(Triple::ArchType arch) {
   switch (arch) {
   case Triple::x86_64:
     return COFF::IMAGE_REL_AMD64_SECREL;
+  case Triple::ia64:
+    return COFF::IMAGE_REL_IA64_SECREL32;
   case Triple::x86:
     return COFF::IMAGE_REL_I386_SECREL;
   case Triple::thumb:

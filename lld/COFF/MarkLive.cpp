@@ -59,7 +59,7 @@ void markLive(COFFLinkerContext &ctx) {
       addImportFile(sym->file);
     } else if (auto *sym = dyn_cast<DefinedImportThunk>(b)) {
       addImportFile(sym->wrappedSym->file);
-      sym->getChunk()->live = true;
+      sym->getChunk()->markLive();
     }
   };
 
