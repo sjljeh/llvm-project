@@ -126,6 +126,33 @@ getOldNewOptions(COFFLinkerContext &ctx, opt::InputArgList &args, unsigned id) {
   return ret;
 }
 
+static StringRef getPPCDescriptorName(SymbolTable &symtab, StringRef name) {
+  if (symtab.machine == IMAGE_FILE_MACHINE_POWERPC && name.starts_with(".."))
+    return saver().save(name.substr(2));
+  return name;
+}
+
+static Symbol *addEntryRoot(SymbolTable &symtab, StringRef entryName,
+                            bool aliasEC = true) {
+  if (symtab.machine != IMAGE_FILE_MACHINE_POWERPC)
+    return symtab.addGCRoot(entryName, aliasEC);
+
+  // Windows NT PowerPC PE headers name the function descriptor as the entry
+  // point. Keep the code entry live when explicitly named ("..foo") or
+  // present in the symbol table so archive extraction and GC see both sides
+  // of the descriptor ABI.
+  StringRef descName = getPPCDescriptorName(symtab, entryName);
+  Symbol *entry = symtab.addGCRoot(descName, aliasEC);
+  if (entryName.starts_with("..")) {
+    symtab.addGCRoot(entryName);
+  } else {
+    StringRef codeName = saver().save(".." + descName);
+    if (symtab.find(codeName))
+      symtab.addGCRoot(codeName);
+  }
+  return entry;
+}
+
 // Parse options of the form "old;new[;extra]".
 static std::tuple<StringRef, StringRef, StringRef>
 getOldNewOptionsExtra(COFFLinkerContext &ctx, opt::InputArgList &args,
@@ -2441,6 +2468,16 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   for (auto *arg : args.filtered(OPT_incl))
     ctx.symtab.addGCRoot(arg->getValue());
 
+  // PowerPC function entry points are named "..foo", while PE headers and
+  // archive indices use the descriptor symbol "foo". Root both before archive
+  // extraction so the right startup member is loaded first.
+  if (ctx.symtab.machine == IMAGE_FILE_MACHINE_POWERPC) {
+    if (auto *arg = args.getLastArg(OPT_entry)) {
+      if (arg->getValue()[0])
+        addEntryRoot(ctx.symtab, ctx.symtab.mangle(arg->getValue()), false);
+    }
+  }
+
   // Handle /implib and /noimplib (last flag wins, matching link.exe)
   if (auto *arg = args.getLastArg(OPT_implib, OPT_noimplib)) {
     if (arg->getOption().getID() == OPT_noimplib) {
@@ -2983,13 +3020,15 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     config->largeAddressAware = true;
   }
 
-  bool isLegacyNT4 = config->machine == IMAGE_FILE_MACHINE_R4000;
+  bool isLegacyNT4 = config->machine == IMAGE_FILE_MACHINE_R4000 ||
+                     config->machine == IMAGE_FILE_MACHINE_POWERPC ||
+                     config->machine == IMAGE_FILE_MACHINE_POWERPCFP;
   bool isLegacyNT = isLegacyNT4;
 
   // link.exe defaults ARM and ARM64 images, and app containers, to OS and
   // subsystem version 6.02, and clamps explicit versions below 6.02 under
   // /appcontainer with LNK4010. Legacy RISC Windows NT targets default to
-  // 4.0 (MIPS).
+  // 4.0 (MIPS/PowerPC).
   if (!config->mingw && !config->subsystemVersionSet &&
       (config->machine == ARMNT || isAnyArm64(config->machine) ||
        config->appContainer)) {
@@ -3208,22 +3247,23 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     if (auto *arg = args.getLastArg(OPT_entry)) {
       if (!arg->getValue()[0])
         Fatal(ctx) << "missing entry point symbol name";
-      symtab.entry = symtab.addGCRoot(symtab.mangle(arg->getValue()), true);
+      StringRef entryName = symtab.mangle(arg->getValue());
+      symtab.entry = addEntryRoot(symtab, entryName);
     } else if (!symtab.entry && !config->noEntry) {
       if (config->dll) {
         StringRef s = DllDefaultEntryPoint(config->machine, config->mingw);
-        symtab.entry = symtab.addGCRoot(s, true);
+        symtab.entry = addEntryRoot(symtab, s);
       } else if (config->driverWdm) {
         // /driver:wdm implies /entry:_NtProcessStartup
-        symtab.entry =
-            symtab.addGCRoot(symtab.mangle("_NtProcessStartup"), true);
+        StringRef entryName = symtab.mangleEntry("_NtProcessStartup");
+        symtab.entry = addEntryRoot(symtab, entryName);
       } else {
         // Windows specific -- If entry point name is not given, we need to
         // infer that from user-defined entry name.
         StringRef s = symtab.findDefaultEntry();
         if (s.empty())
           Fatal(ctx) << "entry point must be defined";
-        symtab.entry = symtab.addGCRoot(s, true);
+        symtab.entry = addEntryRoot(symtab, s);
         Log(ctx) << "Entry name inferred: " << s;
       }
     }
@@ -3382,6 +3422,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   ctx.forEachSymtab([&](SymbolTable &symtab) {
     symtab.addSynthetic(symtab.mangle("__ImageBase"), nullptr);
+    if (symtab.machine == IMAGE_FILE_MACHINE_POWERPC)
+      symtab.addSynthetic(".toc", nullptr);
     if (symtab.machine == IMAGE_FILE_MACHINE_R4000)
       symtab.addSynthetic("_gp", nullptr);
     if (symtab.machine == I386) {

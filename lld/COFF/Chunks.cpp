@@ -219,16 +219,40 @@ void SectionChunk::applyRelocation(uint8_t *off,
 
 // Defend against unsorted relocations. This may be overly conservative.
 void SectionChunk::sortRelocations() {
-  auto cmpByVa = [](const coff_relocation &l, const coff_relocation &r) {
-    return l.VirtualAddress < r.VirtualAddress;
+  bool isPPC = getMachine() == IMAGE_FILE_MACHINE_POWERPC;
+  auto isImglue = [&](const coff_relocation &r) {
+    return isPPC && (r.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_IMGLUE;
   };
-  if (llvm::is_sorted(getRelocs(), cmpByVa))
+  // PowerPC IMGLUE records store the restore instruction encoding, not a
+  // section offset, in VirtualAddress; ignore them when checking offset order.
+  uint32_t prevVa = 0;
+  bool hasPrev = false, unsorted = false;
+  for (const coff_relocation &r : getRelocs()) {
+    if (isImglue(r))
+      continue;
+    if (hasPrev && r.VirtualAddress < prevVa) {
+      unsorted = true;
+      break;
+    }
+    prevVa = r.VirtualAddress;
+    hasPrev = true;
+  }
+  if (!unsorted)
     return;
   warn("some relocations in " + file->getName() + " are not sorted");
   MutableArrayRef<coff_relocation> newRelocs(
       bAlloc().Allocate<coff_relocation>(relocsSize), relocsSize);
   memcpy(newRelocs.data(), relocsData, relocsSize * sizeof(coff_relocation));
-  llvm::sort(newRelocs, cmpByVa);
+  auto cmpByVa = [&](const coff_relocation &l, const coff_relocation &r) {
+    bool li = isImglue(l), ri = isImglue(r);
+    if (li != ri)
+      return !li;
+    if (li)
+      return false;
+    return l.VirtualAddress < r.VirtualAddress;
+  };
+  // Use stable_sort so PAIR metadata records stay adjacent to their HI reloc.
+  llvm::stable_sort(newRelocs, cmpByVa);
   setRelocs(newRelocs);
 }
 
@@ -386,6 +410,16 @@ static int getRuntimePseudoRelocSize(uint16_t type, Triple::ArchType arch) {
     switch (type) {
     case IMAGE_REL_MIPS_REFWORD:
     case IMAGE_REL_MIPS_REFWORDNB:
+      return 32;
+    default:
+      return 0;
+    }
+  case Triple::ppcle:
+    switch (type & IMAGE_REL_PPC_TYPEMASK) {
+    case IMAGE_REL_PPC_ADDR64:
+      return 64;
+    case IMAGE_REL_PPC_ADDR32:
+    case IMAGE_REL_PPC_ADDR32NB:
       return 32;
     default:
       return 0;
@@ -615,6 +649,99 @@ int64_t SectionChunk::getMipsJmpAddrAddend(const coff_relocation &rel) const {
   return int64_t(inst & 0x03ffffff) * 4;
 }
 
+static uint32_t readPPC32Chunk(const uint8_t *off, bool isLE) {
+  return isLE ? read32le(off) : read32be(off);
+}
+
+int64_t SectionChunk::getPPCBranchAddend(const coff_relocation &rel) const {
+  assert(getMachine() == IMAGE_FILE_MACHINE_POWERPC);
+  assert((rel.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_REL24);
+  ArrayRef<uint8_t> contents = getContents();
+  assert(contents.size() >= sizeof(uint32_t) &&
+         rel.VirtualAddress <= contents.size() - sizeof(uint32_t));
+  bool isLE = getArch() == Triple::ppcle;
+  int64_t encoded = SignExtend64<26>(
+      readPPC32Chunk(contents.data() + rel.VirtualAddress, isLE) & 0x03fffffc);
+  return encoded + rel.VirtualAddress;
+}
+
+void ImportThunkChunkPPC::getBaserels(std::vector<Baserel> *res) {
+  uint32_t va = impSymbol->getRVA() + ctx.config.imageBase;
+  res->emplace_back(rva, IMAGE_REL_BASED_HIGHADJ, va & 0xffff);
+  res->emplace_back(rva + 4, IMAGE_REL_BASED_LOW);
+}
+
+void ImportThunkChunkPPC::writeTo(uint8_t *buf) const {
+  uint32_t va = impSymbol->getRVA() + ctx.config.imageBase;
+  for (size_t i = 0; i != std::size(importThunkPPC); ++i)
+    writePPC32(buf + i * 4, importThunkPPC[i], true);
+  applyPPCImm16(buf, (va + 0x8000) >> 16, true);
+  applyPPCImm16(buf + 4, va & 0xffff, true);
+}
+
+void ImportThunkPDataChunkPPC::getBaserels(std::vector<Baserel> *res) {
+  // BeginAddress (+0), EndAddress (+4), and PrologEndAddress (+16) are
+  // absolute VAs; ExceptionHandler (+8, 0) and HandlerData (+12, 3) are
+  // constants and must not receive base relocations.
+  res->emplace_back(rva + 0, IMAGE_REL_BASED_HIGHLOW);
+  res->emplace_back(rva + 4, IMAGE_REL_BASED_HIGHLOW);
+  res->emplace_back(rva + 16, IMAGE_REL_BASED_HIGHLOW);
+}
+
+void ImportThunkPDataChunkPPC::writeTo(uint8_t *buf) const {
+  uint32_t begin =
+      static_cast<uint32_t>(thunk->getRVA() + ctx.config.imageBase);
+  write32le(buf + 0, begin);
+  write32le(buf + 4, begin + static_cast<uint32_t>(thunk->getSize()));
+  write32le(buf + 8, 0);
+  write32le(buf + 12, 3);
+  write32le(buf + 16, (begin + 16) | 1);
+}
+
+void ImportDescriptorChunkPPC::getBaserels(std::vector<Baserel> *res) {
+  uint32_t va = impSymbol->getRVA() + ctx.config.imageBase;
+  res->emplace_back(rva, IMAGE_REL_BASED_HIGHLOW);
+  if (isa_and_nonnull<Defined>(ctx.symtab.find(".toc")))
+    res->emplace_back(rva + 4, IMAGE_REL_BASED_HIGHLOW);
+  res->emplace_back(rva + 8, IMAGE_REL_BASED_HIGHADJ, va & 0xffff);
+  res->emplace_back(rva + 12, IMAGE_REL_BASED_LOW);
+}
+
+void ImportDescriptorChunkPPC::writeTo(uint8_t *buf) const {
+  write32le(buf, rva + 8 + ctx.config.imageBase);
+  uint64_t toc = 0;
+  if (auto *d = dyn_cast_or_null<Defined>(ctx.symtab.find(".toc")))
+    toc = d->getRVA() + ctx.config.imageBase;
+  write32le(buf + 4, toc);
+  uint32_t va = impSymbol->getRVA() + ctx.config.imageBase;
+  for (size_t i = 0; i != std::size(importDescriptorThunkPPC); ++i)
+    writePPC32(buf + 8 + i * 4, importDescriptorThunkPPC[i], true);
+  applyPPCImm16(buf + 8, (va + 0x8000) >> 16, true);
+  applyPPCImm16(buf + 12, va & 0xffff, true);
+}
+
+void PPCTocChunk::getBaserels(std::vector<Baserel> *res) {
+  for (size_t i = 0, e = entries.size(); i != e; ++i)
+    if (!isa<DefinedAbsolute>(entries[i]))
+      res->emplace_back(rva + i * sizeof(uint32_t), IMAGE_REL_BASED_HIGHLOW);
+}
+
+void PPCTocChunk::writeTo(uint8_t *buf) const {
+  if (entries.empty()) {
+    if (keepNonEmpty)
+      write32le(buf, 0);
+    return;
+  }
+  for (size_t i = 0, e = entries.size(); i != e; ++i) {
+    uint32_t val;
+    if (auto *abs = dyn_cast<DefinedAbsolute>(entries[i]))
+      val = static_cast<uint32_t>(abs->getVA());
+    else
+      val = static_cast<uint32_t>(entries[i]->getRVA() + ctx.config.imageBase);
+    write32le(buf + i * sizeof(uint32_t), val);
+  }
+}
+
 void ImportThunkChunkARM64::writeTo(uint8_t *buf) const {
   int64_t off = impSymbol->getRVA() & 0xfff;
   memcpy(buf, importThunkARM64, sizeof(importThunkARM64));
@@ -690,6 +817,26 @@ void RangeExtensionThunkMIPS::writeTo(uint8_t *buf) const {
   write32le(buf + 4, 0x24210000 | (destination & 0xffff));
   write32le(buf + 8, 0x00200008);
   write32le(buf + 12, 0x00000000);
+}
+
+size_t RangeExtensionThunkPPC::getSize() const { return 32; }
+
+void RangeExtensionThunkPPC::writeTo(uint8_t *buf) const {
+  auto ha = [](uint32_t v) -> uint16_t { return (v + 0x8000) >> 16; };
+  auto lo = [](uint32_t v) -> uint16_t { return v; };
+
+  uint32_t destination = target->getRVA() + addend;
+  if (destination & 3)
+    error("PowerPC range-extension thunk target is not four-byte aligned");
+  uint32_t offset = destination - (rva + 8);
+  writePPC32(buf + 0, 0x7c0802a6, true);               // mflr r0
+  writePPC32(buf + 4, 0x429f0005, true);               // bcl 20,31,.+4
+  writePPC32(buf + 8, 0x7d8802a6, true);               // mflr r12
+  writePPC32(buf + 12, 0x3d8c0000 | ha(offset), true); // addis r12,r12,ha
+  writePPC32(buf + 16, 0x398c0000 | lo(offset), true); // addi r12,r12,lo
+  writePPC32(buf + 20, 0x7c0803a6, true);              // mtlr r0
+  writePPC32(buf + 24, 0x7d8903a6, true);              // mtctr r12
+  writePPC32(buf + 28, 0x4e800420, true);              // bctr
 }
 
 // A position independent ARM64 adrp+add thunk, with a maximum range of
@@ -768,6 +915,9 @@ uint16_t getAddr32NBRelocType(MachineTypes machine) {
     return IMAGE_REL_ARM_ADDR32NB;
   case IMAGE_FILE_MACHINE_R4000:
     return IMAGE_REL_MIPS_REFWORDNB;
+  case IMAGE_FILE_MACHINE_POWERPC:
+  case IMAGE_FILE_MACHINE_POWERPCFP:
+    return IMAGE_REL_PPC_ADDR32NB;
   default:
     llvm_unreachable("unsupported image machine");
   }
