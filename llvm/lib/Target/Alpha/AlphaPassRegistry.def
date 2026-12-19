@@ -1,0 +1,38 @@
+//===----------------------------------------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// This file is used as the registry of passes that are part of the Alpha
+// backend.
+//
+//===----------------------------------------------------------------------===//
+
+// NOTE: NO INCLUDE GUARD DESIRED!
+
+#ifndef MODULE_PASS
+#define MODULE_PASS(NAME, CREATE_PASS)
+#endif
+MODULE_PASS("alpha-asm-printer-begin", AlphaAsmPrinterBeginPass())
+MODULE_PASS("alpha-asm-printer-end", AlphaAsmPrinterEndPass())
+#undef MODULE_PASS
+
+#ifndef FUNCTION_PASS
+#define FUNCTION_PASS(NAME, CREATE_PASS)
+#endif
+FUNCTION_PASS("alpha-winehstate", AlphaWinEHStatePass())
+#undef FUNCTION_PASS
+
+#ifndef MACHINE_FUNCTION_PASS
+#define MACHINE_FUNCTION_PASS(NAME, CREATE_PASS)
+#endif
+MACHINE_FUNCTION_PASS("alpha-asm-printer", AlphaAsmPrinterPass())
+MACHINE_FUNCTION_PASS("alpha-branch-selector", AlphaBranchSelectorPass())
+MACHINE_FUNCTION_PASS("alpha-expand-pseudo", AlphaExpandPseudoPass())
+MACHINE_FUNCTION_PASS("alpha-isel", AlphaDAGToDAGISelPass(*this))
+MACHINE_FUNCTION_PASS("alpha-llrp", AlphaLLRPPass())
+MACHINE_FUNCTION_PASS("alpha-trap-shadow", AlphaTrapShadowPass())
+#undef MACHINE_FUNCTION_PASS

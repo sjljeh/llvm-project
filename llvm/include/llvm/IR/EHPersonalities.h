@@ -129,10 +129,11 @@ inline bool isNoOpWithoutInvoke(EHPersonality Pers) {
 /// when the callee can throw, so this inspects the callee as well.
 LLVM_ABI bool mayThrowInMSVCXXNoexcept(const CallBase &CB);
 
-/// Return true if \p Name is the legacy MSVC C++ personality used by
-/// pre-MSVC 2005 x86 (__CxxFrameHandler).
+/// Return true if \p Name is the original MSVC C++ personality used by
+/// pre-MSVC 2005 x86 and Windows NT 4.0 Alpha, MIPS, and PowerPC
+/// (__CxxFrameHandler on x86, MIPS, and PowerPC; _CxxFrameHandler on Alpha).
 inline bool isLegacyMSVCCXXPersonalityName(StringRef Name) {
-  return Name == "__CxxFrameHandler";
+  return Name == "__CxxFrameHandler" || Name == "_CxxFrameHandler";
 }
 
 LLVM_ABI bool canSimplifyInvokeNoUnwind(const Function *F);

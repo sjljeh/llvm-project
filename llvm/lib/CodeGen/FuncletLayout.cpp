@@ -133,13 +133,18 @@ static bool finalizeFH4DirectCleanups(MachineFunction &MF) {
 /// X86AvoidTrailingCall) pad calls adjacent to EH_LABELs.
 static bool insertAsyncEHBlockLabels(MachineFunction &MF) {
   WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo();
-  if (!EHInfo || MF.getTarget().getTargetTriple().isX86_32())
+  const Triple &TT = MF.getTarget().getTargetTriple();
+  if (!EHInfo || TT.isX86_32())
     return false;
 
   const Function &F = MF.getFunction();
   EHPersonality Personality =
       classifyEHPersonality(F.hasPersonalityFn() ? F.getPersonalityFn()
                                                  : nullptr);
+  // Alpha Windows C++ EH (_CxxFrameHandler) tracks states in its EHContext
+  // stack record (IPMapEntries == 0) rather than an IP-to-state table.
+  if (TT.isAlpha() && Personality == EHPersonality::MSVC_CXX)
+    return false;
   bool IsCXX = isFuncletEHPersonality(Personality) &&
                !isAsynchronousEHPersonality(Personality);
 
