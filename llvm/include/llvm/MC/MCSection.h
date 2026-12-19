@@ -53,6 +53,7 @@ public:
     FT_PrefAlign,
     FT_Fill,
     FT_LEB,
+    FT_WinEH4,
     FT_Nops,
     FT_Org,
     FT_Dwarf,
@@ -149,6 +150,10 @@ private:
       // The value this fragment should contain.
       const MCExpr *Value;
     } leb;
+    struct {
+      // Expression encoded into compact Microsoft C++ EH4 unsigned form.
+      const MCExpr *Value;
+    } wineh4;
     // Used by .debug_frame and .debug_line to encode an address difference.
     struct {
       // The address difference between two labels.
@@ -340,6 +345,21 @@ public:
   bool isLEBSigned() const {
     assert(Kind == FT_LEB);
     return u.leb.IsSigned;
+  }
+
+  //== FT_WinEH4 functions
+  void makeWinEH4(const MCExpr *Value) {
+    assert(Kind == FT_Data);
+    Kind = MCFragment::FT_WinEH4;
+    u.wineh4.Value = Value;
+  }
+  const MCExpr &getWinEH4Value() const {
+    assert(Kind == FT_WinEH4);
+    return *u.wineh4.Value;
+  }
+  void setWinEH4Value(const MCExpr *Expr) {
+    assert(Kind == FT_WinEH4);
+    u.wineh4.Value = Expr;
   }
 
   //== FT_DwarfFrame functions

@@ -791,6 +791,13 @@ public:
   /// pass in a MCExpr for constant integers.
   unsigned emitSLEB128IntValue(int64_t Value);
 
+  /// Emit a compact Microsoft C++ EH4 unsigned integer value (1 to 5 bytes).
+  unsigned emitWinEH4IntValue(uint32_t Value);
+
+  /// Emit an expression in Microsoft C++ EH4 compact unsigned format, relaxing
+  /// its width in object emission when the value depends on layout.
+  virtual void emitWinEH4Value(const MCExpr *Value);
+
   /// Special case of EmitValue that avoids the client having to pass in
   /// a MCExpr for MCSymbols.
   void emitSymbolValue(const MCSymbol *Sym, unsigned Size);

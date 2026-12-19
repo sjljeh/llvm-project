@@ -30,5 +30,6 @@ add_llvm_unittest(MCTests
   TargetRegistry.cpp
   MCDisassemblerTest.cpp
   WODRoundTripTest.cpp
+  WinEH4EncodingTest.cpp
   )
 

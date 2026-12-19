@@ -25,6 +25,7 @@
 #include "llvm/MC/MCSFrame.h"
 #include "llvm/MC/MCSection.h"
 #include "llvm/MC/MCSymbol.h"
+#include "llvm/MC/MCWinEH4.h"
 #include "llvm/MC/MCValue.h"
 #include "llvm/Support/Alignment.h"
 #include "llvm/Support/Casting.h"
@@ -213,6 +214,7 @@ uint64_t MCAssembler::computeFragmentSize(const MCFragment &F) const {
   case MCFragment::FT_Relaxable:
   case MCFragment::FT_Align:
   case MCFragment::FT_LEB:
+  case MCFragment::FT_WinEH4:
   case MCFragment::FT_Dwarf:
   case MCFragment::FT_DwarfFrame:
   case MCFragment::FT_SFrame:
@@ -438,6 +440,7 @@ static void writeFragment(raw_ostream &OS, const MCAssembler &Asm,
   case MCFragment::FT_Data:
   case MCFragment::FT_Relaxable:
   case MCFragment::FT_LEB:
+  case MCFragment::FT_WinEH4:
   case MCFragment::FT_Dwarf:
   case MCFragment::FT_DwarfFrame:
   case MCFragment::FT_SFrame:
@@ -448,6 +451,14 @@ static void writeFragment(raw_ostream &OS, const MCAssembler &Asm,
     else if (F.getKind() == MCFragment::FT_Relaxable)
       ++stats::EmittedRelaxableFragments;
     const auto &EF = cast<MCFragment>(F);
+    if (F.getKind() == MCFragment::FT_WinEH4) {
+      int64_t Value = 0;
+      if (!F.getWinEH4Value().evaluateAsAbsolute(Value, Asm) || Value < 0 ||
+          Value > std::numeric_limits<uint32_t>::max())
+        Asm.reportError(
+            F.getWinEH4Value().getLoc(),
+            "FH4 compressed expression is not a 32-bit unsigned absolute value");
+    }
     OS << StringRef(EF.getContents().data(), EF.getContents().size());
     OS << StringRef(EF.getVarContents().data(), EF.getVarContents().size());
   } break;
@@ -944,6 +955,22 @@ void MCAssembler::relaxLEB(MCFragment &F) {
   F.setVarContents({reinterpret_cast<char *>(Data), Size});
 }
 
+void MCAssembler::relaxWinEH4(MCFragment &F) {
+  unsigned MinSize = std::max<unsigned>(1, F.getVarSize());
+  int64_t Value = 0;
+  F.clearVarFixups();
+  uint32_t EncVal = 0;
+  // Defer diagnostics until writeFragment() after final layout converges, so
+  // transiently negative forward symbol differences during relaxOnce do not
+  // trigger spurious errors.
+  if (F.getWinEH4Value().evaluateAsAbsolute(Value, *this) && Value >= 0 &&
+      Value <= std::numeric_limits<uint32_t>::max())
+    EncVal = static_cast<uint32_t>(Value);
+  uint8_t Data[5];
+  size_t Size = encodeWinEH4Unsigned(EncVal, Data, MinSize);
+  F.setVarContents({reinterpret_cast<char *>(Data), Size});
+}
+
 /// Check if the branch crosses the boundary.
 ///
 /// \param StartAddr start address of the fused/unfused branch.
@@ -1092,6 +1119,9 @@ void MCAssembler::relaxFragment(MCFragment &F) {
     break;
   case MCFragment::FT_LEB:
     relaxLEB(F);
+    break;
+  case MCFragment::FT_WinEH4:
+    relaxWinEH4(F);
     break;
   case MCFragment::FT_Dwarf:
     relaxDwarfLineAddr(F);

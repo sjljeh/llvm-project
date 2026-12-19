@@ -29,6 +29,7 @@
 #include "llvm/MC/MCSectionCOFF.h"
 #include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/MCWin64EH.h"
+#include "llvm/MC/MCWinEH4.h"
 #include "llvm/MC/MCWinEH.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -171,6 +172,26 @@ unsigned MCStreamer::emitSLEB128IntValue(int64_t Value) {
   encodeSLEB128(Value, OSE);
   emitBytes(OSE.str());
   return Tmp.size();
+}
+
+unsigned MCStreamer::emitWinEH4IntValue(uint32_t Value) {
+  uint8_t Data[5];
+  unsigned Size = encodeWinEH4Unsigned(Value, Data);
+  emitBytes(StringRef(reinterpret_cast<const char *>(Data), Size));
+  return Size;
+}
+
+void MCStreamer::emitWinEH4Value(const MCExpr *Value) {
+  if (const auto *CE = dyn_cast<MCConstantExpr>(Value)) {
+    int64_t IntVal = CE->getValue();
+    if (IntVal >= 0 && IntVal <= std::numeric_limits<uint32_t>::max()) {
+      emitWinEH4IntValue(static_cast<uint32_t>(IntVal));
+      return;
+    }
+  }
+  // In textual assembly, emit the always-valid 5-byte form (0x0F + 32-bit LE).
+  emitInt8(0x0F);
+  emitValue(Value, 4);
 }
 
 void MCStreamer::emitValue(const MCExpr *Value, unsigned Size, SMLoc Loc) {
