@@ -52,8 +52,9 @@ bool WinException::funcletNeedsCXXFrameHandler4Personality(
 }
 
 void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
-  if (Asm->TM.getTargetTriple().getArch() != Triple::x86_64)
-    report_fatal_error("__CxxFrameHandler4 is only supported on x86_64");
+  if (Asm->TM.getTargetTriple().getArch() != Triple::x86_64 && !isRISCV64)
+    report_fatal_error(
+        "__CxxFrameHandler4 is only supported on x86_64 and riscv64");
 
   const Function &F = MF->getFunction();
   MCStreamer &OS = *Asm->OutStreamer;
@@ -253,7 +254,11 @@ void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
           EntryOffset += 4;
           int ObjectOffset =
               getFrameIndexOffset(UME.Object.FrameIndex, FuncInfo);
-          assert(ObjectOffset >= 0 && "negative FH4 destructor object offset");
+          if (isRISCV64)
+            assert(ObjectOffset < 0 &&
+                   "RISC-V64 FH4 destructor object offset must be below CFA");
+          else
+            assert(ObjectOffset >= 0 && "negative FH4 destructor object offset");
           EntryOffset +=
               OS.emitWinEH4IntValue(static_cast<uint32_t>(ObjectOffset));
         }
@@ -333,7 +338,11 @@ void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
                 getFrameIndexOffset(HT.CatchObj.FrameIndex, FuncInfo);
             assert(CatchObjOffset != 0 && "illegal FH4 catch object offset");
           }
-          assert(CatchObjOffset >= 0 && "negative FH4 catch object offset");
+          if (isRISCV64)
+            assert(CatchObjOffset <= 0 &&
+                   "RISC-V64 FH4 catch object offset must be below CFA");
+          else
+            assert(CatchObjOffset >= 0 && "negative FH4 catch object offset");
 
           uint8_t HandlerHeader = 0;
           if (HT.Adjectives)

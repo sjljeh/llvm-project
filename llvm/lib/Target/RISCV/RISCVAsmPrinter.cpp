@@ -64,6 +64,10 @@ public:
 private:
   const RISCVMCOptions &CLOpts;
   const RISCVSubtarget *STI;
+  unsigned LastEmittedInstBytes = 0;
+  bool PendingSEHEpilogEnd = false;
+
+  void flushPendingSEHEpilogEnd();
 
 public:
   explicit RISCVAsmPrinter(TargetMachine &TM,
@@ -90,6 +94,7 @@ public:
   bool runOnMachineFunction(MachineFunction &MF) override;
 
   void emitInstruction(const MachineInstr *MI) override;
+  void emitBasicBlockEnd(const MachineBasicBlock &MBB) override;
 
   void emitMachineConstantPoolValue(MachineConstantPoolValue *MCPV) override;
 
@@ -274,13 +279,50 @@ void RISCVAsmPrinter::LowerSTATEPOINT(MCStreamer &OutStreamer, StackMaps &SM,
   SM.recordStatepoint(*MILabel, MI);
 }
 
+void RISCVAsmPrinter::flushPendingSEHEpilogEnd() {
+  if (!PendingSEHEpilogEnd)
+    return;
+  PendingSEHEpilogEnd = false;
+  auto &RTS = getTargetStreamer();
+  if (LastEmittedInstBytes == 2) {
+    RTS.emitRISCVWinCFINopC();
+    RTS.emitRISCVWinCFIEpilogEnd();
+  } else if (LastEmittedInstBytes == 4) {
+    RTS.emitRISCVWinCFINop();
+    RTS.emitRISCVWinCFIEpilogEnd();
+  } else if (LastEmittedInstBytes == 8) {
+    RTS.emitRISCVWinCFINop();
+    RTS.emitRISCVWinCFINop();
+    RTS.emitRISCVWinCFIEpilogEnd();
+  } else {
+    RTS.emitRISCVWinCFIEpilogEnd();
+  }
+}
+
+void RISCVAsmPrinter::emitBasicBlockEnd(const MachineBasicBlock &MBB) {
+  if (PendingSEHEpilogEnd) {
+    PendingSEHEpilogEnd = false;
+    getTargetStreamer().emitRISCVWinCFIEpilogEnd();
+  }
+  AsmPrinter::emitBasicBlockEnd(MBB);
+}
+
 bool RISCVAsmPrinter::EmitToStreamer(MCStreamer &S, const MCInst &Inst,
                                      const MCSubtargetInfo &SubtargetInfo) {
   MCInst CInst;
-  bool Res = RISCVRVC::compress(CInst, Inst, SubtargetInfo);
+  bool Res = !SubtargetInfo.hasFeature(RISCV::FeatureExactAssembly) &&
+             RISCVRVC::compress(CInst, Inst, SubtargetInfo);
   if (Res)
     ++RISCVNumInstrsCompressed;
   S.emitInstruction(Res ? CInst : Inst, SubtargetInfo);
+  unsigned Opc = Inst.getOpcode();
+  if (Opc == RISCV::PseudoCALL || Opc == RISCV::PseudoCALLReg ||
+      Opc == RISCV::PseudoTAIL || Opc == RISCV::PseudoTAILReg)
+    LastEmittedInstBytes = 8;
+  else
+    LastEmittedInstBytes = Res ? 2 : 4;
+  if (PendingSEHEpilogEnd)
+    flushPendingSEHEpilogEnd();
   return Res;
 }
 
@@ -391,6 +433,124 @@ void RISCVAsmPrinter::emitNTLHint(const MachineInstr *MI) {
 void RISCVAsmPrinter::emitInstruction(const MachineInstr *MI) {
   RISCV_MC::verifyInstructionPredicates(MI->getOpcode(), STI->getFeatureBits());
 
+  switch (MI->getOpcode()) {
+  case RISCV::SEH_StackAlloc: {
+    unsigned Size = MI->getOperand(0).getImm();
+    if (LastEmittedInstBytes == 2)
+      getTargetStreamer().emitRISCVWinCFIAllocStackC(Size);
+    else
+      getTargetStreamer().emitRISCVWinCFIAllocStack(Size);
+    return;
+  }
+  case RISCV::SEH_AllocChkStk:
+    getTargetStreamer().emitRISCVWinCFIAllocChkStk(MI->getOperand(0).getImm());
+    return;
+  case RISCV::SEH_SaveReg: {
+    unsigned RegIdx = MI->getOperand(0).getImm();
+    unsigned Off = MI->getOperand(1).getImm();
+    if (LastEmittedInstBytes == 2)
+      getTargetStreamer().emitRISCVWinCFISaveRegC(RegIdx, Off);
+    else
+      getTargetStreamer().emitRISCVWinCFISaveReg(RegIdx, Off);
+    return;
+  }
+  case RISCV::SEH_SaveFReg: {
+    unsigned FRegIdx = MI->getOperand(0).getImm();
+    unsigned Off = MI->getOperand(1).getImm();
+    if (LastEmittedInstBytes == 2)
+      getTargetStreamer().emitRISCVWinCFISaveFRegC(FRegIdx, Off);
+    else
+      getTargetStreamer().emitRISCVWinCFISaveFReg(FRegIdx, Off);
+    return;
+  }
+  case RISCV::SEH_SaveRegFar: {
+    unsigned RegIdx = MI->getOperand(0).getImm();
+    unsigned Off = MI->getOperand(1).getImm();
+    unsigned Flags = MI->getOperand(2).getImm();
+    getTargetStreamer().emitRISCVWinCFISaveRegFar(RegIdx, Off, (Flags & 1) != 0,
+                                                  (Flags & 2) != 0);
+    return;
+  }
+  case RISCV::SEH_SetFP:
+    if (LastEmittedInstBytes == 2)
+      getTargetStreamer().emitRISCVWinCFISetFPC();
+    else
+      getTargetStreamer().emitRISCVWinCFISetFP();
+    return;
+  case RISCV::SEH_AddFP: {
+    unsigned Off = MI->getOperand(0).getImm();
+    getTargetStreamer().emitRISCVWinCFIAddFP(Off, /*IsWide=*/false);
+    return;
+  }
+  case RISCV::SEH_SSPushRA:
+    if (LastEmittedInstBytes == 2)
+      getTargetStreamer().emitRISCVWinCFISSPushRAC();
+    else
+      getTargetStreamer().emitRISCVWinCFISSPushRA();
+    return;
+  case RISCV::SEH_Lpad:
+    getTargetStreamer().emitRISCVWinCFILpad();
+    return;
+  case RISCV::SEH_AllocV:
+    getTargetStreamer().emitRISCVWinCFIAllocV(MI->getOperand(0).getImm());
+    return;
+  case RISCV::SEH_SaveVReg:
+    getTargetStreamer().emitRISCVWinCFISaveVReg(MI->getOperand(0).getImm(),
+                                                MI->getOperand(1).getImm(),
+                                                MI->getOperand(2).getImm());
+    return;
+  case RISCV::SEH_Nop:
+    if (LastEmittedInstBytes == 2)
+      getTargetStreamer().emitRISCVWinCFINopC();
+    else if (LastEmittedInstBytes == 8) {
+      getTargetStreamer().emitRISCVWinCFINop();
+      getTargetStreamer().emitRISCVWinCFINop();
+    } else
+      getTargetStreamer().emitRISCVWinCFINop();
+    return;
+  case RISCV::SEH_PrologEnd:
+    getTargetStreamer().emitRISCVWinCFIPrologEnd();
+    return;
+  case RISCV::SEH_EpilogStart:
+    getTargetStreamer().emitRISCVWinCFIEpilogStart();
+    return;
+  case RISCV::SEH_EpilogEnd:
+    PendingSEHEpilogEnd = true;
+    return;
+  case RISCV::CATCHRET:
+  case RISCV::CLEANUPRET: {
+    // Under Windows Zicfiss verified-return, emitSCSEpilogue attaches an
+    // implicit X5 (t0) use so the EH scope return lowers to `c.jr t0` while
+    // keeping CATCHRET/CLEANUPRET intact for BranchFolder/EHScopeMembership.
+    Register RetReg = MI->readsRegister(RISCV::X5, STI->getRegisterInfo())
+                          ? RISCV::X5
+                          : RISCV::X1;
+    EmitToStreamer(*OutStreamer, MCInstBuilder(RISCV::JALR)
+                                     .addReg(RISCV::X0)
+                                     .addReg(RetReg)
+                                     .addImm(0));
+    return;
+  }
+  case RISCV::PseudoMovMCSym: {
+    Register DestReg = MI->getOperand(0).getReg();
+    MCSymbol *Sym = MI->getOperand(1).getMCSymbol();
+    const MCExpr *SymRef = MCSymbolRefExpr::create(Sym, OutContext);
+    const MCExpr *HiExpr =
+        MCSpecifierExpr::create(SymRef, ELF::R_RISCV_HI20, OutContext);
+    const MCExpr *LoExpr =
+        MCSpecifierExpr::create(SymRef, RISCV::S_LO, OutContext);
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(RISCV::LUI).addReg(DestReg).addExpr(HiExpr));
+    EmitToStreamer(*OutStreamer, MCInstBuilder(RISCV::ADDI)
+                                     .addReg(DestReg)
+                                     .addReg(DestReg)
+                                     .addExpr(LoExpr));
+    return;
+  }
+  default:
+    break;
+  }
+
   emitNTLHint(MI);
 
   // Do any auto-generated pseudo lowerings.
@@ -448,6 +608,43 @@ void RISCVAsmPrinter::emitInstruction(const MachineInstr *MI) {
 
   MCInst OutInst;
   lowerToMCInst(MI, OutInst);
+
+  // Windows RISCV64 ADD_FP unwind opcode (0x90..0x9F, w=0) and Packed .pdata
+  // require a 4-byte uncompressed `addi fp, sp, off` (preventing c.addi4spn
+  // 2-byte compression so prologue/epilogue widths match).
+  bool NeedsExact4B = false;
+  if (MI->getOpcode() == RISCV::ADDI && MI->getNumOperands() >= 3 &&
+      MI->getOperand(0).isReg() && MI->getOperand(0).getReg() == RISCV::X8 &&
+      MI->getOperand(1).isReg() && MI->getOperand(1).getReg() == RISCV::X2 &&
+      MI->getOperand(2).isImm() && MI->getOperand(2).getImm() > 0) {
+    for (MachineBasicBlock::const_iterator NextIt = std::next(MI->getIterator()),
+                                           EndIt = MI->getParent()->end();
+         NextIt != EndIt; ++NextIt) {
+      if (NextIt->isMetaInstruction())
+        continue;
+      if (NextIt->getOpcode() == RISCV::SEH_AddFP)
+        NeedsExact4B = true;
+      break;
+    }
+  }
+
+  if (NeedsExact4B) {
+    const MCSubtargetInfo &MCSTI = getSubtargetInfo();
+    MCSubtargetInfo ExactSTI(MCSTI);
+    if (!ExactSTI.hasFeature(RISCV::FeatureExactAssembly))
+      ExactSTI.ToggleFeature(RISCV::FeatureExactAssembly);
+    if (OutStreamer->hasRawTextSupport()) {
+      RISCVTargetStreamer &RTS = getTargetStreamer();
+      RTS.emitDirectiveOptionPush();
+      RTS.emitDirectiveOptionExact();
+      EmitToStreamer(*OutStreamer, OutInst, ExactSTI);
+      RTS.emitDirectiveOptionPop();
+    } else {
+      EmitToStreamer(*OutStreamer, OutInst, ExactSTI);
+    }
+    return;
+  }
+
   EmitToStreamer(*OutStreamer, OutInst);
 }
 

@@ -6267,7 +6267,8 @@ public:
   }
 
   /// Compute `(IncomingFP + $parent_frame_offset) & $parent_frame_align_mask`
-  /// for llvm.eh.recoverfp on table-based WinEH targets (X86-64, AArch64).
+  /// for llvm.eh.recoverfp on table-based WinEH targets (X86-64, AArch64,
+  /// RISC-V64).
   LLVM_ABI SDValue lowerWinEHRecoverFP(SelectionDAG &DAG, const SDLoc &DL,
                                        const Function *Fn,
                                        SDValue IncomingFP) const;

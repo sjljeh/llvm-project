@@ -693,6 +693,15 @@ bool RISCVRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   DebugLoc DL = MI.getDebugLoc();
 
   int FrameIndex = MI.getOperand(FIOperandNum).getIndex();
+  if (MI.getOpcode() == TargetOpcode::LOCAL_ESCAPE) {
+    StackOffset Offset =
+        getFrameLowering(MF)->getNonLocalFrameIndexReference(MF, FrameIndex);
+    assert(!Offset.getScalable() &&
+           "Frame offsets with a scalable component are not supported");
+    MI.getOperand(FIOperandNum).ChangeToImmediate(Offset.getFixed());
+    return false;
+  }
+
   Register FrameReg;
   StackOffset Offset =
       getFrameLowering(MF)->getFrameIndexReference(MF, FrameIndex, FrameReg);
@@ -977,6 +986,15 @@ Register RISCVRegisterInfo::getFrameRegister(const MachineFunction &MF) const {
 
 Register RISCVRegisterInfo::getBaseRegister() const {
   return RISCVABI::getBPReg();
+}
+
+Register RISCVRegisterInfo::getLocalAddressRegister(
+    const MachineFunction &MF) const {
+  const auto *TFI =
+      static_cast<const RISCVFrameLowering *>(getFrameLowering(MF));
+  if (hasStackRealignment(MF))
+    return TFI->hasBP(MF) ? getBaseRegister() : RISCV::X2;
+  return getFrameRegister(MF);
 }
 
 bool RISCVRegisterInfo::isArgumentRegister(const MachineFunction &MF,

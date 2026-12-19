@@ -81,6 +81,7 @@ WinException::WinException(AsmPrinter *A) : EHStreamer(A) {
   // absolute virtual addresses.
   useImageRel32 = !usesAbsolutePointerWinEH(*A);
   isAArch64 = Asm->TM.getTargetTriple().isAArch64();
+  isRISCV64 = Asm->TM.getTargetTriple().isRISCV64();
 }
 
 WinException::~WinException() = default;
@@ -351,7 +352,7 @@ void WinException::beginFunction(const MachineFunction *MF) {
 }
 
 void WinException::markFunctionEnd() {
-  if (isAArch64 && CurrentFuncletEntry &&
+  if ((isAArch64 || isRISCV64) && CurrentFuncletEntry &&
       (shouldEmitMoves || shouldEmitPersonality) &&
       (!HasExplicitWinCFIRanges || Asm->OutStreamer->hasActiveWinCFI()))
     Asm->OutStreamer->emitWinCFIFuncletOrFuncEnd();
@@ -566,7 +567,7 @@ void WinException::beginFunclet(const MachineBasicBlock &MBB,
 }
 
 void WinException::endFunclet() {
-  if (isAArch64 && CurrentFuncletEntry &&
+  if ((isAArch64 || isRISCV64) && CurrentFuncletEntry &&
       (shouldEmitMoves || shouldEmitPersonality)) {
     Asm->OutStreamer->switchSection(CurrentFuncletTextSection);
     Asm->OutStreamer->emitWinCFIFuncletOrFuncEnd();
@@ -1039,7 +1040,7 @@ void WinException::emitCSpecificHandlerTable(const MachineFunction *MF) {
 
   OS.emitLabel(TableEnd);
 
-  if (Asm->TM.getTargetTriple().isX86_64() || isAArch64 ||
+  if (Asm->TM.getTargetTriple().isX86_64() || isAArch64 || isRISCV64 ||
       usesMIPSWindowsEH(*Asm) || usesPPCWindowsEH(*Asm) ||
       usesAlphaWindowsEH(*Asm)) {
     MCSymbol *ParentFrameAlignMask =

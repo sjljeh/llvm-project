@@ -68,8 +68,35 @@ namespace llvm::RISCV {
 
 RISCVInstrInfo::RISCVInstrInfo(const RISCVSubtarget &STI)
     : RISCVGenInstrInfo(STI, RegInfo, RISCV::ADJCALLSTACKDOWN,
-                        RISCV::ADJCALLSTACKUP),
+                        RISCV::ADJCALLSTACKUP, RISCV::CATCHRET),
       RegInfo(STI.getHwMode(), STI.getUserReservedXRegs()), STI(STI) {}
+
+bool RISCVInstrInfo::isSchedulingBoundary(const MachineInstr &MI,
+                                          const MachineBasicBlock *MBB,
+                                          const MachineFunction &MF) const {
+  if (TargetInstrInfo::isSchedulingBoundary(MI, MBB, MF))
+    return true;
+  switch (MI.getOpcode()) {
+  case RISCV::SEH_StackAlloc:
+  case RISCV::SEH_AllocChkStk:
+  case RISCV::SEH_SaveReg:
+  case RISCV::SEH_SaveFReg:
+  case RISCV::SEH_SaveRegFar:
+  case RISCV::SEH_SetFP:
+  case RISCV::SEH_AddFP:
+  case RISCV::SEH_SSPushRA:
+  case RISCV::SEH_Lpad:
+  case RISCV::SEH_AllocV:
+  case RISCV::SEH_SaveVReg:
+  case RISCV::SEH_Nop:
+  case RISCV::SEH_PrologEnd:
+  case RISCV::SEH_EpilogStart:
+  case RISCV::SEH_EpilogEnd:
+    return true;
+  default:
+    return false;
+  }
+}
 
 #define GET_INSTRINFO_HELPERS
 #include "RISCVGenInstrInfo.inc"
@@ -2288,8 +2315,27 @@ unsigned RISCVInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     return getInstBundleSize(MI);
 
   if (MI.getParent() && MI.getParent()->getParent()) {
-    if (unsigned Size = getCompressedSize(MI, STI))
-      return Size;
+    // Windows RISCV64 ADD_FP unwind opcode (0x90..0x9F, w=0) and Packed .pdata
+    // require a 4-byte uncompressed `addi fp, sp, off`.
+    bool SuppressRVC = false;
+    if (Opcode == RISCV::ADDI && MI.getNumOperands() >= 3 &&
+        MI.getOperand(0).isReg() && MI.getOperand(0).getReg() == RISCV::X8 &&
+        MI.getOperand(1).isReg() && MI.getOperand(1).getReg() == RISCV::X2 &&
+        MI.getOperand(2).isImm() && MI.getOperand(2).getImm() > 0) {
+      for (MachineBasicBlock::const_iterator NextIt = std::next(MI.getIterator()),
+                                             EndIt = MI.getParent()->end();
+           NextIt != EndIt; ++NextIt) {
+        if (NextIt->isMetaInstruction())
+          continue;
+        if (NextIt->getOpcode() == RISCV::SEH_AddFP)
+          SuppressRVC = true;
+        break;
+      }
+    }
+    if (!SuppressRVC) {
+      if (unsigned Size = getCompressedSize(MI, STI))
+        return Size;
+    }
   }
 
   switch (Opcode) {

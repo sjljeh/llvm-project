@@ -135,6 +135,7 @@ struct RISCVRegisterInfo : public RISCVGenRegisterInfo {
 
   Register getFrameRegister(const MachineFunction &MF) const override;
   Register getBaseRegister() const;
+  Register getLocalAddressRegister(const MachineFunction &MF) const;
 
   bool isArgumentRegister(const MachineFunction &MF,
                           MCRegister Reg) const override;

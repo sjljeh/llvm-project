@@ -93,10 +93,26 @@ static bool runIndirectBranchTracking(MachineFunction &MF) {
 
       if (F.hasAddressTaken() || !F.hasLocalLinkage()) {
         emitLpad(MBB, TII, FixedLabel);
+        if (MF.hasWinCFI())
+          BuildMI(MBB, std::next(MBB.begin()), DebugLoc(),
+                  TII->get(RISCV::SEH_Lpad))
+              .setMIFlag(MachineInstr::FrameSetup);
         if (MF.getAlignment() < LpadAlign)
           MF.setAlignment(LpadAlign);
         Changed = true;
       }
+      continue;
+    }
+
+    if (MBB.isEHFuncletEntry()) {
+      emitLpad(MBB, TII, FixedLabel);
+      if (MF.hasWinCFI())
+        BuildMI(MBB, std::next(MBB.begin()), DebugLoc(),
+                TII->get(RISCV::SEH_Lpad))
+            .setMIFlag(MachineInstr::FrameSetup);
+      if (MBB.getAlignment() < LpadAlign)
+        MBB.setAlignment(LpadAlign);
+      Changed = true;
       continue;
     }
 

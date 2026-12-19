@@ -20,6 +20,7 @@
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/FormattedStream.h"
 #include "llvm/Support/RISCVAttributes.h"
+#include "llvm/Support/Win64EH.h"
 #include "llvm/TargetParser/RISCVISAInfo.h"
 
 using namespace llvm;
@@ -173,3 +174,159 @@ void RISCVTargetAsmStreamer::emitIntTextAttribute(unsigned Attribute,
                                                   StringRef StringValue) {}
 
 void RISCVTargetAsmStreamer::finishAttributeSection() {}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFIAllocStackC(unsigned Size) {
+  OS << "\t.seh_stackalloc_c\t" << Size << "\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFIAllocStack(unsigned Size) {
+  OS << "\t.seh_stackalloc\t" << Size << "\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFIAllocStackW(unsigned Size) {
+  OS << "\t.seh_stackalloc_w\t" << Size << "\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFIAllocStackL(unsigned Size) {
+  OS << "\t.seh_stackalloc_l\t" << Size << "\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFIAllocChkStk(unsigned Size) {
+  OS << "\t.seh_stackalloc_chkstk\t" << Size << "\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFISaveRegC(unsigned RegIdx,
+                                                     unsigned Offset) {
+  OS << "\t.seh_save_reg_c\t" << Win64EH::RISCV64::getIntRegName(RegIdx) << ", "
+     << Offset << "\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFISaveReg(unsigned RegIdx,
+                                                    unsigned Offset) {
+  OS << "\t.seh_save_reg\t" << Win64EH::RISCV64::getIntRegName(RegIdx) << ", "
+     << Offset << "\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFISaveFRegC(unsigned FRegIdx,
+                                                      unsigned Offset) {
+  OS << "\t.seh_save_freg_c\t" << Win64EH::RISCV64::getFPRegName(FRegIdx)
+     << ", " << Offset << "\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFISaveFReg(unsigned FRegIdx,
+                                                     unsigned Offset) {
+  OS << "\t.seh_save_freg\t" << Win64EH::RISCV64::getFPRegName(FRegIdx) << ", "
+     << Offset << "\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFISaveRegFar(unsigned RegIdx,
+                                                       unsigned Offset,
+                                                       bool IsFP, bool IsWide) {
+  StringRef Name = IsFP ? Win64EH::RISCV64::getFPRegName(RegIdx)
+                        : Win64EH::RISCV64::getIntRegName(RegIdx);
+  OS << "\t.seh_save_reg_far\t" << Name << ", " << Offset;
+  if (IsWide)
+    OS << ", 1";
+  OS << "\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFISaveNextC() {
+  OS << "\t.seh_save_next_c\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFISaveNext() {
+  OS << "\t.seh_save_next\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFISetFPC() {
+  OS << "\t.seh_set_fp_c\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFISetFP() {
+  OS << "\t.seh_set_fp\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFIAddFP(unsigned Offset,
+                                                  bool IsWide) {
+  if (IsWide)
+    OS << "\t.seh_add_fp_w\t" << Offset << "\n";
+  else
+    OS << "\t.seh_add_fp\t" << Offset << "\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFISSPushRAC() {
+  OS << "\t.seh_sspush_ra_c\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFISSPushRA() {
+  OS << "\t.seh_sspush_ra\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFILpad() {
+  OS << "\t.seh_lpad\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFIAllocV(unsigned Count) {
+  OS << "\t.seh_alloc_v\t" << Count << "\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFISaveVReg(unsigned VReg,
+                                                     unsigned LMULLog2,
+                                                     unsigned VLenBOffset) {
+  OS << "\t.seh_save_vreg\tv" << VReg << ", " << (1u << LMULLog2) << ", "
+     << VLenBOffset << "\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFITrapFrame() {
+  OS << "\t.seh_trap_frame\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFIMachineFrame() {
+  OS << "\t.seh_pushframe\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFIContext() {
+  OS << "\t.seh_context\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFINopC() {
+  OS << "\t.seh_nop_c\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFINop() {
+  OS << "\t.seh_nop\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFIPrologEnd() {
+  OS << "\t.seh_endprologue\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFIEndChain(
+    const MCSymbol *ParentSym) {
+  OS << "\t.seh_end_chain";
+  if (ParentSym) {
+    OS << "\t";
+    ParentSym->print(OS, getStreamer().getContext().getAsmInfo());
+  }
+  OS << "\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFIClearUnwoundToCall() {
+  OS << "\t.seh_clear_unwound_to_call\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFIEpilogStart() {
+  OS << "\t.seh_startepilogue\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFIEpilogEnd() {
+  OS << "\t.seh_endepilogue\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFIEpilogEndRetC() {
+  OS << "\t.seh_endepilogue_c\n";
+}
+
+void RISCVTargetAsmStreamer::emitRISCVWinCFIEpilogEndRet() {
+  OS << "\t.seh_endepilogue_w\n";
+}

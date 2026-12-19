@@ -35,6 +35,15 @@ public:
 
   StackOffset getFrameIndexReference(const MachineFunction &MF, int FI,
                                      Register &FrameReg) const override;
+  StackOffset getFrameIndexReferencePreferSP(const MachineFunction &MF, int FI,
+                                             Register &FrameReg,
+                                             bool IgnoreSPUpdates) const override;
+  StackOffset getNonLocalFrameIndexReference(const MachineFunction &MF,
+                                             int FI) const override;
+  unsigned getWinEHParentFrameOffset(const MachineFunction &MF) const override;
+  unsigned getWinEHFuncletFrameSize(const MachineFunction &MF) const;
+  std::optional<WinGSHandlerInfo>
+  getWinGSHandlerInfo(const MachineFunction &MF) const override;
 
   DwarfFrameBase getDwarfFrameBase(const MachineFunction &MF) const override;
 
@@ -47,6 +56,8 @@ public:
   bool hasBP(const MachineFunction &MF) const;
 
   bool hasReservedCallFrame(const MachineFunction &MF) const override;
+  bool hasReservedCallFrame(const MachineFunction &MF,
+                            const MachineBasicBlock &MBB) const override;
   MachineBasicBlock::iterator
   eliminateCallFramePseudoInstr(MachineFunction &MF, MachineBasicBlock &MBB,
                                 MachineBasicBlock::iterator MI) const override;

@@ -2,6 +2,7 @@
 ; RUN: llc -mtriple=thumbv7-windows-msvc -O2 -verify-machineinstrs < %s | FileCheck %s --check-prefix=ARM32
 ; RUN: llc -mtriple=x86_64-pc-windows-msvc -O2 -verify-machineinstrs < %s | FileCheck %s --check-prefix=X64
 ; RUN: llc -mtriple=i686-pc-windows-msvc -O2 -verify-machineinstrs < %s | FileCheck %s --check-prefix=X86
+; RUN: llc -mtriple=riscv64-pc-windows-msvc -O2 -verify-machineinstrs < %s | FileCheck %s --check-prefix=RV64
 
 %struct.Unaligned12 = type { i64, i32 }
 
@@ -31,6 +32,11 @@ define i64 @catch_obj_downward_align() uwtable personality ptr @__CxxFrameHandle
 ; ARM32-NOT:     .long -28
 ; ARM32:         .long -{{(16|24|32|40|48)}}             @ CatchObjOffset
 ;
+; RV64-LABEL:  $handlerMap$0$catch_obj_downward_align:
+; RV64:          .word 0                                 # Adjectives
+; RV64:          .word ti@IMGREL                         # Type
+; RV64-NOT:      .word -12
+; RV64:          .word -{{(16|24|32|40|48)}}             # CatchObjOffset
 entry:
   %e = alloca %struct.Unaligned12, align 8
   invoke void @may_throw()

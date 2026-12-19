@@ -72,6 +72,9 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
   /// True if we are generating exception handling on Windows for ARM64.
   bool isAArch64 = false;
 
+  /// True if we are generating exception handling on Windows for RISC-V64.
+  bool isRISCV64 = false;
+
   /// Target-supplied /GS unwind handler metadata when the function's unwind
   /// handler validates the stack protector cookie (__GSHandlerCheck*).
   std::optional<TargetFrameLowering::WinGSHandlerInfo> GSHandlerInfo;
@@ -112,9 +115,7 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
   buildWinEHStateChanges(const WinEHFuncInfo &EHInfo,
                          MachineFunction::const_iterator Begin,
                          MachineFunction::const_iterator End,
-                         int BaseState = NullState);
-
-  void emitSEHActionsForRange(const WinEHFuncInfo &FuncInfo,
+                         int BaseState = NullState);  void emitSEHActionsForRange(const WinEHFuncInfo &FuncInfo,
                               const MCSymbol *BeginLabel,
                               const MCSymbol *EndLabel, int State);
 
@@ -143,7 +144,6 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
   funcletNeedsCXXFrameHandler4Personality(const MachineBasicBlock &MBB) const;
 
   MCSymbol *getCXXFuncInfoSymbol(const MachineBasicBlock &MBB) const;
-
   /// Emit the EH table data for _except_handler3 and _except_handler4
   /// personality functions. These are only used on 32-bit and do not use CFI
   /// tables.

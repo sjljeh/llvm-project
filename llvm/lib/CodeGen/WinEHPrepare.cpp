@@ -218,7 +218,7 @@ static void recognizeFH4DirectCleanup(const CleanupPadInst *CleanupPad,
   const BasicBlock *BB = CleanupPad->getParent();
   Triple::ArchType Arch =
       BB->getParent()->getParent()->getTargetTriple().getArch();
-  if (Arch != Triple::x86_64)
+  if (Arch != Triple::x86_64 && Arch != Triple::riscv64)
     return;
   const auto *CleanupRet = dyn_cast<CleanupReturnInst>(BB->getTerminator());
   if (!CleanupRet || CleanupRet->getCleanupPad() != CleanupPad)

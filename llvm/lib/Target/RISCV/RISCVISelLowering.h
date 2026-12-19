@@ -299,6 +299,8 @@ public:
   getExceptionSelectorRegister(ExceptionHandling EH,
                                const Constant *PersonalityFn) const override;
 
+  bool needsFixedCatchObjects() const override;
+
   bool shouldExtendTypeInLibCall(EVT Type) const override;
   bool shouldSignExtendTypeInLibCall(Type *Ty, bool IsSigned) const override;
 
