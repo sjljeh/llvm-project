@@ -137,13 +137,6 @@ LLVMContextImpl::~LLVMContextImpl() {
   CDSConstants.clear();
   TheNoneToken.reset();
 
-  // Destroy attribute node lists.
-  for (FoldingSetIterator<AttributeSetNode> I = AttrsSetNodes.begin(),
-         E = AttrsSetNodes.end(); I != E; ) {
-    FoldingSetIterator<AttributeSetNode> Elem = I++;
-    delete &*Elem;
-  }
-
   // Destroy MetadataAsValues.
   {
     SmallVector<MetadataAsValue *, 8> MDVs;

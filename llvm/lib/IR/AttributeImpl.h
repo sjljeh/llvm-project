@@ -259,9 +259,8 @@ class AttributeSetNode final
       private TrailingObjects<AttributeSetNode, Attribute> {
   friend TrailingObjects;
 
-  unsigned NumAttrs; ///< Number of attributes in this node.
-
-  DenseMap<StringRef, Attribute> StringAttrs;
+  unsigned NumAttrs;       ///< Number of attributes in this node.
+  unsigned NumStringAttrs; ///< Number of string attributes at the tail.
 
   AttributeSetNode(ArrayRef<Attribute> Attrs);
 
@@ -271,8 +270,6 @@ public:
   // AttributesSetNode is uniqued, these should not be available.
   AttributeSetNode(const AttributeSetNode &) = delete;
   AttributeSetNode &operator=(const AttributeSetNode &) = delete;
-
-  void operator delete(void *p) { ::operator delete(p); }
 
   static AttributeSetNode *get(LLVMContext &C, const AttrBuilder &B);
 
@@ -315,6 +312,9 @@ public:
 
   ArrayRef<Attribute> getKey() const { return getTrailingObjects(NumAttrs); }
 };
+
+static_assert(std::is_trivially_destructible<AttributeSetNode>::value,
+              "AttributeSetNode should be trivially destructible");
 
 //===----------------------------------------------------------------------===//
 /// \class

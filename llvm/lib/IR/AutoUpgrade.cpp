@@ -7755,27 +7755,31 @@ void llvm::UpgradeFunctionAttributes(Function &F) {
     Arg.removeAttrs(
         AttributeFuncs::typeIncompatible(Arg.getType(), Arg.getAttributes()));
 
+  AttributeSet FnAttrs = F.getAttributes().getFnAttrs();
+  if (!FnAttrs.hasAttributes())
+    return;
+
   bool AddingAttrs = false, RemovingAttrs = false;
   AttrBuilder AttrsToAdd(F.getContext());
   AttributeMask AttrsToRemove;
 
   // Older versions of LLVM treated an "implicit-section-name" attribute
   // similarly to directly setting the section on a Function.
-  if (Attribute A = F.getFnAttribute("implicit-section-name");
+  if (Attribute A = FnAttrs.getAttribute("implicit-section-name");
       A.isValid() && A.isStringAttribute()) {
     F.setSection(A.getValueAsString());
     AttrsToRemove.addAttribute("implicit-section-name");
     RemovingAttrs = true;
   }
 
-  if (Attribute A = F.getFnAttribute("nooutline");
+  if (Attribute A = FnAttrs.getAttribute("nooutline");
       A.isValid() && A.isStringAttribute()) {
     AttrsToRemove.addAttribute("nooutline");
     AttrsToAdd.addAttribute(Attribute::NoOutline);
     AddingAttrs = RemovingAttrs = true;
   }
 
-  if (Attribute A = F.getFnAttribute("uniform-work-group-size");
+  if (Attribute A = FnAttrs.getAttribute("uniform-work-group-size");
       A.isValid() && A.isStringAttribute() && !A.getValueAsString().empty()) {
     AttrsToRemove.addAttribute("uniform-work-group-size");
     RemovingAttrs = true;
@@ -7789,7 +7793,7 @@ void llvm::UpgradeFunctionAttributes(Function &F) {
     // For some reason this is called twice, and the first time is before any
     // instructions are loaded into the body.
 
-    if (Attribute A = F.getFnAttribute("amdgpu-unsafe-fp-atomics");
+    if (Attribute A = FnAttrs.getAttribute("amdgpu-unsafe-fp-atomics");
         A.isValid()) {
 
       if (A.getValueAsBool()) {
@@ -7809,7 +7813,8 @@ void llvm::UpgradeFunctionAttributes(Function &F) {
 
   bool HandleDenormalMode = false;
 
-  if (Attribute Attr = F.getFnAttribute("denormal-fp-math"); Attr.isValid()) {
+  if (Attribute Attr = FnAttrs.getAttribute("denormal-fp-math");
+      Attr.isValid()) {
     DenormalMode ParsedMode = parseDenormalFPAttribute(Attr.getValueAsString());
     if (ParsedMode.isValid()) {
       DenormalFPMath = ParsedMode;
@@ -7819,7 +7824,7 @@ void llvm::UpgradeFunctionAttributes(Function &F) {
     }
   }
 
-  if (Attribute Attr = F.getFnAttribute("denormal-fp-math-f32");
+  if (Attribute Attr = FnAttrs.getAttribute("denormal-fp-math-f32");
       Attr.isValid()) {
     DenormalMode ParsedMode = parseDenormalFPAttribute(Attr.getValueAsString());
     if (ParsedMode.isValid()) {

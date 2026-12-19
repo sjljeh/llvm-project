@@ -1301,13 +1301,13 @@ LLVM_DUMP_METHOD void AttributeSet::dump() const {
 //===----------------------------------------------------------------------===//
 
 AttributeSetNode::AttributeSetNode(ArrayRef<Attribute> Attrs)
-    : NumAttrs(Attrs.size()) {
+    : NumAttrs(Attrs.size()), NumStringAttrs(0) {
   // There's memory after the node where we can store the entries in.
   llvm::copy(Attrs, getTrailingObjects());
 
   for (const auto &I : *this) {
     if (I.isStringAttribute())
-      StringAttrs.insert({ I.getKindAsString(), I });
+      ++NumStringAttrs;
     else
       AvailableAttrs.addAttribute(I.getKindAsEnum());
   }
@@ -1372,7 +1372,9 @@ AttributeSetNode *AttributeSetNode::getSorted(LLVMContext &C,
   // new one and insert it.
   if (!PA) {
     // Coallocate entries after the AttributeSetNode itself.
-    void *Mem = ::operator new(totalSizeToAlloc<Attribute>(SortedAttrs.size()));
+    void *Mem = C.pImpl->Alloc.Allocate(
+        totalSizeToAlloc<Attribute>(SortedAttrs.size()),
+        alignof(AttributeSetNode));
     PA = new (Mem) AttributeSetNode(SortedAttrs);
     C.pImpl->AttrsSetNodes.insert(PA, Token);
   }
@@ -1386,7 +1388,7 @@ AttributeSetNode *AttributeSetNode::get(LLVMContext &C, const AttrBuilder &B) {
 }
 
 bool AttributeSetNode::hasAttribute(StringRef Kind) const {
-  return StringAttrs.count(Kind);
+  return getAttribute(Kind).isValid();
 }
 
 std::optional<Attribute>
@@ -1398,7 +1400,7 @@ AttributeSetNode::findEnumAttribute(Attribute::AttrKind Kind) const {
   // Attributes in a set are sorted by enum value, followed by string
   // attributes. Binary search the one we want.
   const Attribute *I =
-      std::lower_bound(begin(), end() - StringAttrs.size(), Kind,
+      std::lower_bound(begin(), end() - NumStringAttrs, Kind,
                        [](Attribute A, Attribute::AttrKind Kind) {
                          return A.getKindAsEnum() < Kind;
                        });
@@ -1413,7 +1415,17 @@ Attribute AttributeSetNode::getAttribute(Attribute::AttrKind Kind) const {
 }
 
 Attribute AttributeSetNode::getAttribute(StringRef Kind) const {
-  return StringAttrs.lookup(Kind);
+  if (NumStringAttrs == 0)
+    return {};
+  const Attribute *First = end() - NumStringAttrs;
+  const Attribute *Last = end();
+  const Attribute *I =
+      std::lower_bound(First, Last, Kind, [](Attribute A, StringRef K) {
+        return A.getKindAsString() < K;
+      });
+  if (I != Last && I->getKindAsString() == Kind)
+    return *I;
+  return {};
 }
 
 MaybeAlign AttributeSetNode::getAlignment() const {
@@ -1757,11 +1769,37 @@ AttributeList AttributeList::get(LLVMContext &C,
     return {};
 
   SmallVector<AttributeSet, 8> NewAttrSets(MaxSize);
-  for (unsigned I = 0; I < MaxSize; ++I) {
-    AttrBuilder CurBuilder(C);
-    for (const auto &List : Attrs)
-      CurBuilder.merge(AttrBuilder(C, List.getAttributes(I - 1)));
-    NewAttrSets[I] = AttributeSet::get(C, CurBuilder);
+  SmallVector<unsigned, 4> CollidingIndices;
+  for (const auto &List : Attrs) {
+    unsigned NumSets = List.getNumAttrSets();
+    const AttributeSet *Sets = List.begin();
+    for (unsigned I = 0; I < NumSets; ++I) {
+      AttributeSet AS = Sets[I];
+      if (!AS.hasAttributes())
+        continue;
+      if (!NewAttrSets[I].hasAttributes())
+        NewAttrSets[I] = AS;
+      else
+        CollidingIndices.push_back(I);
+    }
+  }
+
+  if (!CollidingIndices.empty()) {
+    llvm::sort(CollidingIndices);
+    CollidingIndices.erase(
+        std::unique(CollidingIndices.begin(), CollidingIndices.end()),
+        CollidingIndices.end());
+    for (unsigned I : CollidingIndices) {
+      AttrBuilder CurBuilder(C);
+      for (const auto &List : Attrs) {
+        if (I < List.getNumAttrSets()) {
+          AttributeSet AS = List.begin()[I];
+          if (AS.hasAttributes())
+            CurBuilder.merge(AttrBuilder(C, AS));
+        }
+      }
+      NewAttrSets[I] = AttributeSet::get(C, CurBuilder);
+    }
   }
 
   return getImpl(C, NewAttrSets);
