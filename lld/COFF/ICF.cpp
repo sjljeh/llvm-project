@@ -44,7 +44,7 @@ static uint64_t mix(uint64_t h, uint64_t v) {
 static bool considerForICF(const SectionChunk &assoc) {
   StringRef name = assoc.getSectionName();
   return !(name.starts_with(".debug") || name == ".gfids$y" ||
-           name == ".giats$y" || name == ".gljmp$y");
+           name == ".giats$y" || name == ".gljmp$y" || name == ".gehcont$y");
 }
 
 class ICF {
