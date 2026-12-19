@@ -225,6 +225,7 @@
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/CFIInstBuilder.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
@@ -245,6 +246,7 @@
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugLoc.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCAsmInfo.h"
@@ -490,23 +492,14 @@ AArch64FrameLowering::getFixedObjectSize(const MachineFunction &MF,
     // Var args are stored here in the primary function.
     FixedObjectSize += AFI->getVarArgsGPRSize();
 
-    if (!AFI->hasWinEHCatchObjsBelowCSR() && MF.hasEHFunclets()) {
+    if (!AFI->hasWinEHCatchObjsBelowCSR() &&
+        (MF.hasEHFunclets() || needsMSVCXXUnwindHelp(MF))) {
       // Catch objects are stored here in the primary function.
-      const MachineFrameInfo &MFI = MF.getFrameInfo();
-      const WinEHFuncInfo &EHInfo = *MF.getWinEHFuncInfo();
-      SmallSetVector<int, 8> CatchObjFrameIndices;
-      for (const WinEHTryBlockMapEntry &TBME : EHInfo.TryBlockMap) {
-        for (const WinEHHandlerType &H : TBME.HandlerArray) {
-          int FrameIndex = H.CatchObj.FrameIndex;
-          if ((FrameIndex != INT_MAX) &&
-              CatchObjFrameIndices.insert(FrameIndex)) {
-            FixedObjectSize = alignTo(FixedObjectSize,
-                                      MFI.getObjectAlign(FrameIndex).value()) +
-                              MFI.getObjectSize(FrameIndex);
-          }
-        }
-      }
-      // To support EH funclets we allocate an UnwindHelp object
+      int64_t FixedObjOffset = FixedObjectSize;
+      measureWinEHFixedObjects(MF, FixedObjOffset, getStackAlign());
+      FixedObjectSize = static_cast<unsigned>(FixedObjOffset);
+      // To support EH funclets (or funclet-free FH3 noexcept functions) we
+      // allocate an UnwindHelp object.
       FixedObjectSize += 8;
     }
     return alignTo(FixedObjectSize, 16);
@@ -649,6 +642,13 @@ bool AArch64FrameLowering::hasReservedCallFrame(
   return !MF.getFrameInfo().hasVarSizedObjects();
 }
 
+bool AArch64FrameLowering::hasReservedCallFrame(
+    const MachineFunction &MF, const MachineBasicBlock &MBB) const {
+  return hasReservedCallFrame(MF) ||
+         (MF.getSubtarget<AArch64Subtarget>().isTargetWindows() &&
+          isInWinEHFunclet(MF, MBB));
+}
+
 MachineBasicBlock::iterator AArch64FrameLowering::eliminateCallFramePseudoInstr(
     MachineFunction &MF, MachineBasicBlock &MBB,
     MachineBasicBlock::iterator I) const {
@@ -662,7 +662,7 @@ MachineBasicBlock::iterator AArch64FrameLowering::eliminateCallFramePseudoInstr(
   bool IsDestroy = Opc == TII->getCallFrameDestroyOpcode();
   uint64_t CalleePopAmount = IsDestroy ? I->getOperand(1).getImm() : 0;
 
-  if (!hasReservedCallFrame(MF)) {
+  if (!hasReservedCallFrame(MF, MBB)) {
     int64_t Amount = I->getOperand(0).getImm();
     Amount = alignTo(Amount, getStackAlign());
     if (!IsDestroy)
@@ -1001,6 +1001,10 @@ bool AArch64FrameLowering::enableWindowsCFIShrinkWrapping(
   // Range insertion relies on SEH pseudos, which are emitted only when the
   // function needs an unwind table entry.
   if (!F.needsUnwindTableEntry())
+    return false;
+
+  // Splitting ranges does not yet preserve stack-protector unwind checks.
+  if (MF.getFrameInfo().hasStackProtectorIndex())
     return false;
 
   // Splitting ranges does not yet preserve language-specific handler data.
@@ -1506,8 +1510,9 @@ StackOffset AArch64FrameLowering::resolveFrameOffsetReference(
         // via the frame pointer, so we have to use the FP in the parent
         // function.
         (void) Subtarget;
-        assert(Subtarget.isCallingConvWin64(MF.getFunction().getCallingConv(),
-                                            MF.getFunction().isVarArg()) &&
+        assert((Subtarget.isTargetWindows() ||
+                Subtarget.isCallingConvWin64(MF.getFunction().getCallingConv(),
+                                             MF.getFunction().isVarArg())) &&
                "Funclets should only be present on Win64");
         UseFP = true;
       } else {
@@ -3117,7 +3122,7 @@ bool AArch64FrameLowering::assignCalleeSavedSpillSlots(
   const AArch64Subtarget &Subtarget = MF.getSubtarget<AArch64Subtarget>();
   const Function &F = MF.getFunction();
   bool IsWin64 = Subtarget.isCallingConvWin64(F.getCallingConv(), F.isVarArg());
-  if (IsWindows && IsWin64 && MF.hasEHFunclets() &&
+  if (IsWindows && IsWin64 && (MF.hasEHFunclets() || needsMSVCXXUnwindHelp(MF)) &&
       !AFI->getSVECalleeSavedStackSize() &&
       !AFI->isStackHazardIncludedInCalleeSaveArea() &&
       !AFI->hasSwiftAsyncContext()) {
@@ -3207,6 +3212,15 @@ bool AArch64FrameLowering::enableStackSlotScavenging(
   // Don't allow register salvaging with hazard slots, in case it moves objects
   // into the wrong place.
   if (AFI->hasStackHazardSlotIndex())
+    return false;
+  // Do not scavenge CSR free slots into the FP-addressed area when stack
+  // realignment is active with SEH, because escaped locals must stay in the
+  // BP-addressed local area for consistent LOCAL_ESCAPE offsets.
+  const AArch64RegisterInfo *RegInfo =
+      MF.getSubtarget<AArch64Subtarget>().getRegisterInfo();
+  if (RegInfo->hasStackRealignment(MF) && MF.getFunction().hasPersonalityFn() &&
+      isAsynchronousEHPersonality(
+          classifyEHPersonality(MF.getFunction().getPersonalityFn())))
     return false;
   if (AFI->hasWinEHCatchObjsBelowCSR())
     return false;
@@ -3332,6 +3346,26 @@ static SVEStackSizes determineSVEStackSizes(MachineFunction &MF,
   return SVEStack;
 }
 
+std::optional<TargetFrameLowering::WinGSHandlerInfo>
+AArch64FrameLowering::getWinGSHandlerInfo(const MachineFunction &MF) const {
+  if (MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF))
+    return std::nullopt;
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  int FI = MFI.getStackProtectorIndex();
+  // Reject SVE frames whose scalable allocations shift fixed offsets from CFA.
+  StackOffset Off = getFrameIndexReferenceFromSP(MF, FI);
+  if (Off.getScalable() || !isInt<32>(Off.getFixed()) ||
+      (Off.getFixed() & 7) != 0)
+    return std::nullopt;
+  WinGSHandlerInfo Info;
+  Info.CookieOffset = static_cast<int32_t>(Off.getFixed());
+  // Native ARM64 MSVC CRT provides __GSHandlerCheck_EH (FH3) and
+  // __GSHandlerCheck_SEH, not __GSHandlerCheck_EH4. ARM64EC additionally
+  // provides #__GSHandlerCheck_EH4.
+  Info.SupportsFH4GS = MF.getTarget().getTargetTriple().isWindowsArm64EC();
+  return Info;
+}
+
 void AArch64FrameLowering::processFunctionBeforeFrameFinalized(
     MachineFunction &MF, RegScavenger *RS) const {
   assert(getStackGrowthDirection() == TargetFrameLowering::StackGrowsDown &&
@@ -3340,8 +3374,9 @@ void AArch64FrameLowering::processFunctionBeforeFrameFinalized(
   (void)determineSVEStackSizes(MF, AssignObjectOffsets::Yes);
 
   // If this function isn't doing Win64-style C++ EH, we don't need to do
-  // anything.
-  if (!MF.hasEHFunclets())
+  // anything. Funclet-free noexcept functions under __CxxFrameHandler3 still
+  // emit FuncInfo3 metadata and require an initialized UnwindHelp slot (-2).
+  if (!MF.hasEHFunclets() && !needsMSVCXXUnwindHelp(MF))
     return;
 
   MachineFrameInfo &MFI = MF.getFrameInfo();
@@ -3357,17 +3392,7 @@ void AArch64FrameLowering::processFunctionBeforeFrameFinalized(
   if (AFI->hasWinEHCatchObjsBelowCSR())
     CurrentOffset =
         alignTo(CurrentOffset, 16) + AFI->getCalleeSavedStackSize();
-  for (WinEHTryBlockMapEntry &TBME : EHInfo.TryBlockMap) {
-    for (WinEHHandlerType &H : TBME.HandlerArray) {
-      int FrameIndex = H.CatchObj.FrameIndex;
-      if ((FrameIndex != INT_MAX) && MFI.getObjectOffset(FrameIndex) == 0) {
-        CurrentOffset =
-            alignTo(CurrentOffset, MFI.getObjectAlign(FrameIndex).value());
-        CurrentOffset += MFI.getObjectSize(FrameIndex);
-        MFI.setObjectOffset(FrameIndex, -CurrentOffset);
-      }
-    }
-  }
+  layoutWinEHFixedObjects(MF, CurrentOffset, getStackAlign());
 
   // Create an UnwindHelp object.
   // The UnwindHelp object is allocated at the start of the fixed object area

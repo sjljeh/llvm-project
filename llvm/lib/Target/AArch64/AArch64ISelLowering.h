@@ -382,8 +382,11 @@ public:
 
   bool useLoadStackGuardNode(const Module &M) const override;
   bool useStackGuardMixFP() const override;
-  SDValue emitStackGuardMixFP(SelectionDAG &DAG, SDValue Val,
-                              const SDLoc &DL) const override;
+  SDValue emitStackGuardMix(SelectionDAG &DAG, SDValue Val, SDValue SlotPtr,
+                            const SDLoc &DL) const override;
+  std::pair<const char *, SDValue>
+  getWinSEHLocalUnwindCallInfo(SelectionDAG &DAG,
+                               const SDLoc &DL) const override;
   TargetLoweringBase::LegalizeTypeAction
   getPreferredVectorAction(MVT VT) const override;
 

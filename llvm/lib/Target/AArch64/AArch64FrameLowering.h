@@ -105,6 +105,8 @@ public:
                                        MachineBasicBlock &MBB) const;
 
   bool hasReservedCallFrame(const MachineFunction &MF) const override;
+  bool hasReservedCallFrame(const MachineFunction &MF,
+                            const MachineBasicBlock &MBB) const override;
 
   bool
   assignCalleeSavedSpillSlots(MachineFunction &MF,
@@ -129,6 +131,9 @@ public:
                                             RegScavenger *RS) const override;
 
   unsigned getWinEHParentFrameOffset(const MachineFunction &MF) const override;
+
+  std::optional<WinGSHandlerInfo>
+  getWinGSHandlerInfo(const MachineFunction &MF) const override;
 
   unsigned getWinEHFuncletFrameSize(const MachineFunction &MF) const;
 

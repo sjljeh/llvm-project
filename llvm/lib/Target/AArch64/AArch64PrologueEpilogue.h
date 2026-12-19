@@ -134,14 +134,15 @@ private:
                                    const DebugLoc &DL) const;
 
   void emitFramePointerSetup(MachineBasicBlock::iterator MBBI,
-                             const DebugLoc &DL, unsigned FixedObject);
+                             const DebugLoc &DL, unsigned FixedObject,
+                             bool DeferWinCFIPrologEnd = false);
 
   void emitDefineCFAWithFP(MachineBasicBlock::iterator MBBI,
                            unsigned FixedObject) const;
 
   void emitWindowsStackProbe(MachineBasicBlock::iterator MBBI,
                              const DebugLoc &DL, int64_t &NumBytes,
-                             int64_t RealignmentPadding) const;
+                             int64_t RealignmentPadding);
 
   void emitCalleeSavedGPRLocations(MachineBasicBlock::iterator MBBI) const;
   void emitCalleeSavedSVELocations(MachineBasicBlock::iterator MBBI) const;

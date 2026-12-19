@@ -64,9 +64,11 @@ ret.catch:
 ; ARM64-NEXT:  .seh_save_fplr_x 16
 ; ARM64-NEXT:  mov x29, sp
 ; ARM64-NEXT:  .seh_set_fp
-; ARM64-NEXT:  .seh_endprologue
 ; ARM64:       bl __chkstk
+; ARM64-NEXT:  .seh_nop
 ; ARM64-NEXT:  sub sp, sp, x15, lsl #4
+; ARM64-NEXT:  .seh_nop
+; ARM64-NEXT:  .seh_endprologue
 ; ARM64:       $cppxdata$eh_catch_16k:
 ; ARM64:       .word -16416 // UnwindHelp
 ; ARM64:       .word -16400 // CatchObjOffset
@@ -80,9 +82,11 @@ ret.catch:
 ; ARM64-NEXT:  .seh_save_fplr 8
 ; ARM64-NEXT:  add x29, sp, #8
 ; ARM64-NEXT:  .seh_add_fp 8
-; ARM64-NEXT:  .seh_endprologue
 ; ARM64:       bl __chkstk
+; ARM64-NEXT:  .seh_nop
 ; ARM64-NEXT:  sub sp, sp, x15, lsl #4
+; ARM64-NEXT:  .seh_nop
+; ARM64-NEXT:  .seh_endprologue
 ; ARM64:       and sp, x15, #0xffffffffffffffc0
 ; ARM64:       $cppxdata$eh_realign_and_large_catch:
 ; ARM64:       .word -16432 // UnwindHelp
@@ -95,9 +99,11 @@ ret.catch:
 ; ARM64EC-NEXT:  .seh_save_fplr_x 16
 ; ARM64EC-NEXT:  mov x29, sp
 ; ARM64EC-NEXT:  .seh_set_fp
-; ARM64EC-NEXT:  .seh_endprologue
 ; ARM64EC:       bl "#__chkstk_arm64ec"
+; ARM64EC-NEXT:  .seh_nop
 ; ARM64EC-NEXT:  sub sp, sp, x15, lsl #4
+; ARM64EC-NEXT:  .seh_nop
+; ARM64EC-NEXT:  .seh_endprologue
 
 ; UNWIND: Function: eh_catch_16k
 ; UNWIND: 0xe1 ; mov fp, sp

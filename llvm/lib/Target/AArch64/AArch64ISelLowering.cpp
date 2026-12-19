@@ -7313,9 +7313,6 @@ SDValue AArch64TargetLowering::LowerINTRINSIC_WO_CHAIN(SDValue Op,
   }
 
   case Intrinsic::eh_recoverfp: {
-    // FIXME: This needs to be implemented to correctly handle highly aligned
-    // stack objects. For now we simply return the incoming FP. Refer D53541
-    // for more details.
     SDValue FnOp = Op.getOperand(1);
     SDValue IncomingFPOp = Op.getOperand(2);
     GlobalAddressSDNode *GSD = dyn_cast<GlobalAddressSDNode>(FnOp);
@@ -7323,7 +7320,9 @@ SDValue AArch64TargetLowering::LowerINTRINSIC_WO_CHAIN(SDValue Op,
     if (!Fn)
       report_fatal_error(
           "llvm.eh.recoverfp must take a function as the first argument");
-    return IncomingFPOp;
+    if (!Fn->hasPersonalityFn())
+      return IncomingFPOp;
+    return lowerWinEHRecoverFP(DAG, DL, Fn, IncomingFPOp);
   }
   case Intrinsic::aarch64_neon_vsri:
   case Intrinsic::aarch64_neon_vsli:
@@ -14074,6 +14073,7 @@ SDValue AArch64TargetLowering::LowerSPONENTRY(SDValue Op,
 
   EVT VT = getPointerTy(DAG.getDataLayout());
   int FI = MFI.CreateFixedObject(4, 0, false);
+  MFI.setIsFuncletEntrySPObjectIndex(FI);
   return DAG.getFrameIndex(FI, VT);
 }
 
@@ -34105,15 +34105,32 @@ bool AArch64TargetLowering::useStackGuardMixFP() const {
   return Subtarget->getTargetTriple().isOSMSVCRT();
 }
 
-SDValue AArch64TargetLowering::emitStackGuardMixFP(SelectionDAG &DAG,
-                                                   SDValue Val,
-                                                   const SDLoc &DL) const {
-  // Mix the cookie value with FP to create a position-dependent guard.
-  // Both prologue (stores FP - Cookie) and epilogue (compares FP - Cookie)
-  // use the same mixing operation: FP - Val.
-  return DAG.getNode(
-      ISD::SUB, DL, Val.getValueType(),
-      DAG.getCopyFromReg(DAG.getEntryNode(), DL, AArch64::FP, MVT::i64), Val);
+SDValue AArch64TargetLowering::emitStackGuardMix(SelectionDAG &DAG, SDValue Val,
+                                                 SDValue SlotPtr,
+                                                 const SDLoc &DL) const {
+  // Emit STACK_GUARD_UNMIX, expanded post-RA once PEI has finalized the stack
+  // protector slot, to compute (CookieAddr - 8) - Val matching MSVC ARM64's
+  // __GSHandlerCheckCommon.
+  (void)SlotPtr;
+  MachineSDNode *Node = DAG.getMachineNode(AArch64::STACK_GUARD_UNMIX, DL,
+                                           Val.getValueType(), Val);
+  return SDValue(Node, 0);
+}
+
+std::pair<const char *, SDValue>
+AArch64TargetLowering::getWinSEHLocalUnwindCallInfo(SelectionDAG &DAG,
+                                                    const SDLoc &DL) const {
+  // On Windows ARM64/ARM64EC, _local_unwind / #_local_unwind takes the parent's
+  // EstablisherFrame (entry SP / CFA), not parent FP (x29) and not the current
+  // funclet's SP. Allocate a fixed frame object at offset 0 directly without
+  // setting IsFuncletEntrySP.
+  EVT PtrVT = getPointerTy(DAG.getDataLayout());
+  int FI = DAG.getMachineFunction().getFrameInfo().CreateFixedObject(4, 0,
+                                                                     false);
+  const char *CalleeName = Subtarget->getTargetTriple().isWindowsArm64EC()
+                               ? "#_local_unwind"
+                               : "_local_unwind";
+  return {CalleeName, DAG.getFrameIndex(FI, PtrVT)};
 }
 
 unsigned AArch64TargetLowering::combineRepeatedFPDivisors() const {

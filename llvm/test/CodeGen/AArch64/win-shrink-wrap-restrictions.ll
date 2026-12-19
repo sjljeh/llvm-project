@@ -102,5 +102,27 @@ early:
   ret i32 0
 }
 
+define i32 @with_stack_protector(i1 %skip) uwtable sspreq {
+; ASM-LABEL: with_stack_protector:
+; ASM: .seh_proc with_stack_protector
+; ASM-NOT: tbz
+; ASM: .seh_endprologue
+; ASM: tbz
+; ASM: bl work
+; UNWIND: Function: with_stack_protector (
+entry:
+  %buf = alloca [32 x i8], align 1
+  br i1 %skip, label %return, label %slow
+
+slow:
+  %called = call i32 @work(ptr %buf)
+  %result = add i32 %called, 1
+  br label %return
+
+return:
+  %value = phi i32 [ 0, %entry ], [ %result, %slow ]
+  ret i32 %value
+}
+
 declare i32 @work(ptr)
 declare i32 @__C_specific_handler(...)

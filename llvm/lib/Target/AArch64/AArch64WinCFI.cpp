@@ -159,9 +159,11 @@ static bool insertWinCFIRanges(MachineFunction &MF) {
   if (!MF.hasWinCFI())
     return false;
 
-  // Leave handler-bearing functions on WinException's existing path until
-  // range splitting preserves their language-specific handler data.
-  if (MF.getFunction().hasPersonalityFn())
+  // Leave handler-bearing functions (including /GS stack-protected functions
+  // that emit __GSHandlerCheck + GSUnwindInfo) on WinException's existing path
+  // until range splitting preserves their language-specific handler data.
+  if (MF.getFunction().hasPersonalityFn() ||
+      MF.getFrameInfo().hasStackProtectorIndex())
     return false;
 
   // Funclets have independent frames; this pass describes a single frame.
