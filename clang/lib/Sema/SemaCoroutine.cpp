@@ -1812,6 +1812,17 @@ bool CoroutineStmtBuilder::makeOnFallthrough() {
 }
 
 bool CoroutineStmtBuilder::makeOnException() {
+  // SEH __try/__except/__finally uses frame-pointer local recovery
+  // (localescape/localrecover) and scope tables that are fundamentally
+  // incompatible with coroutine frame splitting regardless of whether C++
+  // exceptions are enabled.
+  if (!S.getLangOpts().Borland && Fn.FirstSEHTryLoc.isValid()) {
+    S.Diag(Fn.FirstSEHTryLoc, diag::err_seh_in_a_coroutine_with_cxx_exceptions);
+    S.Diag(Fn.FirstCoroutineStmtLoc, diag::note_declared_coroutine_here)
+        << Fn.getFirstCoroutineStmtKeyword();
+    return false;
+  }
+
   // Try to form 'p.unhandled_exception();'
   assert(!IsPromiseDependentType &&
          "cannot make statement while the promise type is dependent");
@@ -1840,15 +1851,6 @@ bool CoroutineStmtBuilder::makeOnException() {
                                              /*DiscardedValue*/ false);
   if (UnhandledException.isInvalid())
     return false;
-
-  // Since the body of the coroutine will be wrapped in try-catch, it will
-  // be incompatible with SEH __try if present in a function.
-  if (!S.getLangOpts().Borland && Fn.FirstSEHTryLoc.isValid()) {
-    S.Diag(Fn.FirstSEHTryLoc, diag::err_seh_in_a_coroutine_with_cxx_exceptions);
-    S.Diag(Fn.FirstCoroutineStmtLoc, diag::note_declared_coroutine_here)
-        << Fn.getFirstCoroutineStmtKeyword();
-    return false;
-  }
 
   this->OnException = UnhandledException.get();
   return true;

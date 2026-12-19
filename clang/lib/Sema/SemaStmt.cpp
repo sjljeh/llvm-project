@@ -4756,8 +4756,13 @@ StmtResult Sema::ActOnFinishSEHFinallyBlock(SourceLocation Loc, Stmt *Block) {
 StmtResult
 Sema::ActOnSEHLeaveStmt(SourceLocation Loc, Scope *CurScope) {
   Scope *SEHTryParent = CurScope;
-  while (SEHTryParent && !SEHTryParent->isSEHTryScope())
+  while (SEHTryParent && !SEHTryParent->isSEHTryScope()) {
+    if (SEHTryParent->isSEHScopeBoundary()) {
+      SEHTryParent = nullptr;
+      break;
+    }
     SEHTryParent = SEHTryParent->getParent();
+  }
   if (!SEHTryParent)
     return StmtError(Diag(Loc, diag::err_ms___leave_not_in___try));
   CheckJumpOutOfSEHFinallyOrDefer(*this, Loc, *SEHTryParent,

@@ -606,6 +606,14 @@ public:
   /// Determine whether this scope is a SEH '__except' block.
   bool isSEHExceptScope() const { return getFlags() & Scope::SEHExceptScope; }
 
+  /// Determine whether this scope forms a function/closure boundary that
+  /// prevents SEH intrinsics and __leave from binding to an outer SEH scope.
+  bool isSEHScopeBoundary() const {
+    return getFlags() & (Scope::FnScope | Scope::ClassScope |
+                         Scope::BlockScope | Scope::ObjCMethodScope |
+                         Scope::FunctionPrototypeScope | Scope::LambdaScope);
+  }
+
   /// Determine whether this scope is a compound statement scope.
   bool isCompoundStmtScope() const {
     return getFlags() & Scope::CompoundStmtScope;
