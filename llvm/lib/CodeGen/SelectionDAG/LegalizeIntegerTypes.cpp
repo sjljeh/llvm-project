@@ -224,6 +224,11 @@ void DAGTypeLegalizer::PromoteIntegerResult(SDNode *N, unsigned ResNo) {
   case ISD::VP_UDIV:
   case ISD::VP_UREM:     Res = PromoteIntRes_ZExtIntBinOp(N); break;
 
+  case ISD::TRAPPING_SDIV:
+  case ISD::TRAPPING_UDIV:
+  case ISD::TRAPPING_SREM:
+  case ISD::TRAPPING_UREM: Res = PromoteIntRes_TRAPPING_DIVREM(N); break;
+
   case ISD::UMIN:
   case ISD::UMAX:
   case ISD::ABDU:        Res = PromoteIntRes_SExtOrZExtIntBinOp(N); break;
@@ -1501,6 +1506,21 @@ SDValue DAGTypeLegalizer::PromoteIntRes_ZExtIntBinOp(SDNode *N) {
   SDValue EVL = N->getOperand(3);
   return DAG.getNode(N->getOpcode(), SDLoc(N), LHS.getValueType(), LHS, RHS,
                      Mask, EVL);
+}
+
+SDValue DAGTypeLegalizer::PromoteIntRes_TRAPPING_DIVREM(SDNode *N) {
+  unsigned Opc = N->getOpcode();
+  bool IsSigned = (Opc == ISD::TRAPPING_SDIV || Opc == ISD::TRAPPING_SREM);
+  SDValue Chain = N->getOperand(0);
+  SDValue LHS = IsSigned ? SExtPromotedInteger(N->getOperand(1))
+                         : ZExtPromotedInteger(N->getOperand(1));
+  SDValue RHS = IsSigned ? SExtPromotedInteger(N->getOperand(2))
+                         : ZExtPromotedInteger(N->getOperand(2));
+  SDValue Res = DAG.getNode(Opc, SDLoc(N),
+                            DAG.getVTList(LHS.getValueType(), MVT::Other),
+                            Chain, LHS, RHS);
+  ReplaceValueWith(SDValue(N, 1), Res.getValue(1));
+  return Res.getValue(0);
 }
 
 SDValue DAGTypeLegalizer::PromoteIntRes_ZExtMaskedIntBinOp(SDNode *N) {
@@ -3258,6 +3278,10 @@ void DAGTypeLegalizer::ExpandIntegerResult(SDNode *N, unsigned ResNo) {
   case ISD::TRUNCATE:    ExpandIntRes_TRUNCATE(N, Lo, Hi); break;
   case ISD::UDIV:        ExpandIntRes_UDIV(N, Lo, Hi); break;
   case ISD::UREM:        ExpandIntRes_UREM(N, Lo, Hi); break;
+  case ISD::TRAPPING_SDIV:
+  case ISD::TRAPPING_UDIV:
+  case ISD::TRAPPING_SREM:
+  case ISD::TRAPPING_UREM: ExpandIntRes_TRAPPING_DIVREM(N, Lo, Hi); break;
   case ISD::ZERO_EXTEND: ExpandIntRes_ZERO_EXTEND(N, Lo, Hi); break;
   case ISD::ATOMIC_LOAD: ExpandIntRes_ATOMIC_LOAD(N, Lo, Hi); break;
 
@@ -5106,6 +5130,37 @@ void DAGTypeLegalizer::ExpandIntRes_SDIV(SDNode *N,
   TargetLowering::MakeLibCallOptions CallOptions;
   CallOptions.setIsSigned(true);
   SplitInteger(TLI.makeLibCall(DAG, LC, VT, Ops, CallOptions, dl).first, Lo, Hi);
+}
+
+void DAGTypeLegalizer::ExpandIntRes_TRAPPING_DIVREM(SDNode *N, SDValue &Lo,
+                                                    SDValue &Hi) {
+  EVT VT = N->getValueType(0);
+  SDLoc dl(N);
+  SDValue Chain = N->getOperand(0);
+  SDValue Ops[2] = {N->getOperand(1), N->getOperand(2)};
+  unsigned Opc = N->getOpcode();
+  bool IsSigned = (Opc == ISD::TRAPPING_SDIV || Opc == ISD::TRAPPING_SREM);
+  bool IsRem = (Opc == ISD::TRAPPING_SREM || Opc == ISD::TRAPPING_UREM);
+
+  RTLIB::Libcall LC = Opc == ISD::TRAPPING_SDIV   ? RTLIB::getSDIV(VT)
+                      : Opc == ISD::TRAPPING_UDIV ? RTLIB::getUDIV(VT)
+                      : Opc == ISD::TRAPPING_SREM ? RTLIB::getSREM(VT)
+                                                  : RTLIB::getUREM(VT);
+  if (LC != RTLIB::UNKNOWN_LIBCALL &&
+      DAG.getLibcalls().getLibcallImpl(LC) != RTLIB::Unsupported) {
+    TargetLowering::MakeLibCallOptions CallOptions;
+    CallOptions.setIsSigned(IsSigned);
+    auto [Res, OutChain] =
+        TLI.makeLibCall(DAG, LC, VT, Ops, CallOptions, dl, Chain);
+    SplitInteger(Res, Lo, Hi);
+    ReplaceValueWith(SDValue(N, 1), OutChain);
+    return;
+  }
+
+  unsigned DivRemOpc = IsSigned ? ISD::SDIVREM : ISD::UDIVREM;
+  SDValue Res = DAG.getNode(DivRemOpc, dl, DAG.getVTList(VT, VT), Ops);
+  SplitInteger(Res.getValue(IsRem ? 1 : 0), Lo, Hi);
+  ReplaceValueWith(SDValue(N, 1), Chain);
 }
 
 void DAGTypeLegalizer::ExpandIntRes_ShiftThroughStack(SDNode *N, SDValue &Lo,

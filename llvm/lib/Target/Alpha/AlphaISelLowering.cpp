@@ -350,6 +350,10 @@ AlphaTargetLowering::AlphaTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::UREM     , MVT::i64, Custom);
   setOperationAction(ISD::SDIV     , MVT::i64, Custom);
   setOperationAction(ISD::UDIV     , MVT::i64, Custom);
+  setOperationAction(ISD::TRAPPING_SREM, MVT::i64, Custom);
+  setOperationAction(ISD::TRAPPING_UREM, MVT::i64, Custom);
+  setOperationAction(ISD::TRAPPING_SDIV, MVT::i64, Custom);
+  setOperationAction(ISD::TRAPPING_UDIV, MVT::i64, Custom);
   setOperationAction(ISD::SDIVREM  , MVT::i64, Expand);
   setOperationAction(ISD::UDIVREM  , MVT::i64, Expand);
 
@@ -377,6 +381,17 @@ AlphaTargetLowering::AlphaTargetLowering(const TargetMachine &TM,
 
   setOperationAction(ISD::FSQRT, MVT::f64, STI.hasFIX() ? Legal : Expand);
   setOperationAction(ISD::FSQRT, MVT::f32, STI.hasFIX() ? Legal : Expand);
+
+  for (MVT VT : {MVT::f32, MVT::f64}) {
+    setOperationAction({ISD::STRICT_FADD, ISD::STRICT_FSUB, ISD::STRICT_FMUL,
+                        ISD::STRICT_FDIV, ISD::STRICT_FSETCC,
+                        ISD::STRICT_FSETCCS},
+                       VT, Legal);
+    if (STI.hasFIX())
+      setOperationAction(ISD::STRICT_FSQRT, VT, Legal);
+  }
+  setOperationAction(ISD::STRICT_FP_ROUND, MVT::f32, Legal);
+  setOperationAction(ISD::STRICT_FP_EXTEND, MVT::f64, Legal);
 
   setOperationAction(ISD::FPOW , MVT::f32, Expand);
   setOperationAction(ISD::FPOW , MVT::f64, Expand);
@@ -1876,6 +1891,35 @@ SDValue AlphaTargetLowering::LowerOperation(SDValue Op,
     SDValue Hi = DAG.getNode(AlphaISD::GPRelHi, dl, MVT::i64, BA,
                              DAG.getGLOBAL_OFFSET_TABLE(MVT::i64));
     return DAG.getNode(AlphaISD::GPRelLo, dl, MVT::i64, BA, Hi);
+  }
+
+  case ISD::TRAPPING_SDIV:
+  case ISD::TRAPPING_UDIV:
+  case ISD::TRAPPING_SREM:
+  case ISD::TRAPPING_UREM: {
+    SDValue Chain = Op.getOperand(0);
+    SDValue LHS = Op.getOperand(1);
+    SDValue RHS = Op.getOperand(2);
+    unsigned Opc = Op.getOpcode();
+    bool IsCOFF = DAG.getMachineFunction().getTarget().getTargetTriple()
+                      .isOSBinFormatCOFF();
+    if (IsCOFF) {
+      RTLIB::Libcall LC = Opc == ISD::TRAPPING_SDIV   ? RTLIB::SDIV_I64
+                          : Opc == ISD::TRAPPING_UDIV ? RTLIB::UDIV_I64
+                          : Opc == ISD::TRAPPING_SREM ? RTLIB::SREM_I64
+                                                      : RTLIB::UREM_I64;
+      MakeLibCallOptions CallOptions;
+      auto [Res, OutChain] =
+          makeLibCall(DAG, LC, MVT::i64, {LHS, RHS}, CallOptions, dl, Chain);
+      return DAG.getMergeValues({Res, OutChain}, dl);
+    }
+    const char *OpStr = Opc == ISD::TRAPPING_SDIV   ? "__divq"
+                        : Opc == ISD::TRAPPING_UDIV ? "__divqu"
+                        : Opc == ISD::TRAPPING_SREM ? "__remq"
+                                                    : "__remqu";
+    SDValue Addr = DAG.getExternalSymbol(OpStr, MVT::i64);
+    SDValue Res = DAG.getNode(AlphaISD::DivCall, dl, MVT::i64, Addr, LHS, RHS);
+    return DAG.getMergeValues({Res, Chain}, dl);
   }
 
   case ISD::UREM:

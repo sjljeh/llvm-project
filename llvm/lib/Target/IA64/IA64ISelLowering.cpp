@@ -562,6 +562,10 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::UDIV, MVT::i64, Custom);
   setOperationAction(ISD::SREM, MVT::i64, Custom);
   setOperationAction(ISD::UREM, MVT::i64, Custom);
+  setOperationAction(ISD::TRAPPING_SDIV, MVT::i64, Legal);
+  setOperationAction(ISD::TRAPPING_UDIV, MVT::i64, Legal);
+  setOperationAction(ISD::TRAPPING_SREM, MVT::i64, Legal);
+  setOperationAction(ISD::TRAPPING_UREM, MVT::i64, Legal);
   setOperationAction(ISD::SDIVREM, MVT::i64, Custom);
   setOperationAction(ISD::UDIVREM, MVT::i64, Custom);
   setTargetDAGCombine({ISD::MUL, ISD::SDIV, ISD::UDIV, ISD::SREM, ISD::UREM,
@@ -677,6 +681,10 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
 
   for (MVT FVT : FPVTs) {
     setOperationAction(ISD::FMA, FVT, Legal);
+    setOperationAction({ISD::STRICT_FADD, ISD::STRICT_FSUB, ISD::STRICT_FMUL,
+                        ISD::STRICT_FMA},
+                       FVT, Legal);
+    setOperationAction({ISD::STRICT_FSETCC, ISD::STRICT_FSETCCS}, FVT, Custom);
     setOperationAction(ISD::FNEG, FVT, Legal);
     setOperationAction(ISD::FABS, FVT, Legal);
     setOperationAction(ISD::FCOPYSIGN, FVT, Legal);
@@ -721,10 +729,21 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::FDIV, MVT::f64, Legal);
   setOperationAction(ISD::FSQRT, MVT::f32, Legal);
   setOperationAction(ISD::FSQRT, MVT::f64, Legal);
+  setOperationAction(ISD::STRICT_FDIV, MVT::f32, Legal);
+  setOperationAction(ISD::STRICT_FDIV, MVT::f64, Legal);
+  setOperationAction(ISD::STRICT_FSQRT, MVT::f32, Legal);
+  setOperationAction(ISD::STRICT_FSQRT, MVT::f64, Legal);
+  setOperationAction(ISD::STRICT_FP_ROUND, MVT::f32, Legal);
+  setOperationAction(ISD::STRICT_FP_EXTEND, MVT::f64, Legal);
   if (STI.isTargetELF()) {
     setOperationAction(ISD::FDIV, MVT::f80, Expand);
     setOperationAction(ISD::FSQRT, MVT::f80, Expand);
+    setOperationAction(ISD::STRICT_FP_ROUND, MVT::f64, Legal);
+    setOperationAction(ISD::STRICT_FP_EXTEND, MVT::f80, Legal);
   }
+  setOperationAction({ISD::STRICT_SINT_TO_FP, ISD::STRICT_UINT_TO_FP,
+                      ISD::STRICT_FP_TO_SINT, ISD::STRICT_FP_TO_UINT},
+                     MVT::i64, Legal);
 
   // Comparisons, branches, and selects.
   setOperationAction(ISD::SETCC, MVT::i64, Custom);
@@ -845,6 +864,8 @@ const char *IA64TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "IA64ISD::CMP";
   case IA64ISD::FCMP:
     return "IA64ISD::FCMP";
+  case IA64ISD::STRICT_FCMP:
+    return "IA64ISD::STRICT_FCMP";
   case IA64ISD::BR_COND:
     return "IA64ISD::BR_COND";
   case IA64ISD::SET_LOOP_COUNT:
@@ -2653,6 +2674,46 @@ SDValue IA64TargetLowering::lowerSETCC(SDValue Op, SelectionDAG &DAG) const {
   return buildComparePred(DAG, DL, LHS, RHS, CC);
 }
 
+SDValue IA64TargetLowering::lowerStrictFSETCC(SDValue Op,
+                                              SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  SDValue Chain = Op.getOperand(0);
+  SDValue LHS = Op.getOperand(1);
+  SDValue RHS = Op.getOperand(2);
+  ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(3))->get();
+  EVT ResVT = Op.getValueType();
+
+  auto MakeStrictFCmp = [&](ISD::CondCode SubCC) -> SDValue {
+    SDValue Cmp = DAG.getNode(
+        IA64ISD::STRICT_FCMP, DL, {MVT::i1, MVT::Other},
+        {Chain, LHS, RHS,
+         DAG.getTargetConstant(static_cast<uint64_t>(SubCC), DL, MVT::i64)});
+    Chain = Cmp.getValue(1);
+    return Cmp.getValue(0);
+  };
+
+  SDValue Pred;
+  if (CC == ISD::SETTRUE || CC == ISD::SETTRUE2) {
+    Pred = DAG.getConstant(1, DL, MVT::i1);
+  } else if (CC == ISD::SETFALSE || CC == ISD::SETFALSE2) {
+    Pred = DAG.getConstant(0, DL, MVT::i1);
+  } else if (CC == ISD::SETONE) {
+    SDValue Lt = MakeStrictFCmp(ISD::SETOLT);
+    SDValue Gt = MakeStrictFCmp(ISD::SETOGT);
+    Pred = DAG.getNode(ISD::OR, DL, MVT::i1, Lt, Gt);
+  } else if (CC == ISD::SETUEQ) {
+    SDValue Un = MakeStrictFCmp(ISD::SETUO);
+    SDValue Eq = MakeStrictFCmp(ISD::SETOEQ);
+    Pred = DAG.getNode(ISD::OR, DL, MVT::i1, Un, Eq);
+  } else {
+    Pred = MakeStrictFCmp(CC);
+  }
+
+  if (ResVT != MVT::i1)
+    Pred = DAG.getNode(ISD::ZERO_EXTEND, DL, ResVT, Pred);
+  return DAG.getMergeValues({Pred, Chain}, DL);
+}
+
 SDValue IA64TargetLowering::lowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDLoc DL(Op);
   SDValue Chain = Op.getOperand(0);
@@ -2910,6 +2971,9 @@ SDValue IA64TargetLowering::LowerOperation(SDValue Op,
     return lowerGlobalTLSAddress(Op, DAG);
   case ISD::SETCC:
     return lowerSETCC(Op, DAG);
+  case ISD::STRICT_FSETCC:
+  case ISD::STRICT_FSETCCS:
+    return lowerStrictFSETCC(Op, DAG);
   case ISD::BR_CC:
     return lowerBR_CC(Op, DAG);
   case ISD::BRCOND: {

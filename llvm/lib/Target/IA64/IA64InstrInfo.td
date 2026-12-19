@@ -2663,21 +2663,21 @@ def : Pat<(store (f64 FR:$val), GR:$ptr),   (STFD GR:$ptr, FR:$val)>;
 def : Pat<(store (f80 FR:$val), GR:$ptr),   (STFE GR:$ptr, FR:$val)>;
 
 // Floating-point arithmetic (fma/fms/fnma/fmerge).
-def : Pat<(f32 (fadd (f32 FR:$a), (f32 FR:$b))), (FMA_S_S0 FR:$a, (f32 F1), FR:$b)>;
-def : Pat<(f64 (fadd (f64 FR:$a), (f64 FR:$b))), (FMA_D_S0 FR:$a, (f64 F1), FR:$b)>;
-def : Pat<(f80 (fadd (f80 FR:$a), (f80 FR:$b))), (FMA_S0   FR:$a, (f80 F1), FR:$b)>;
+def : Pat<(f32 (any_fadd (f32 FR:$a), (f32 FR:$b))), (FMA_S_S0 FR:$a, (f32 F1), FR:$b)>;
+def : Pat<(f64 (any_fadd (f64 FR:$a), (f64 FR:$b))), (FMA_D_S0 FR:$a, (f64 F1), FR:$b)>;
+def : Pat<(f80 (any_fadd (f80 FR:$a), (f80 FR:$b))), (FMA_S0   FR:$a, (f80 F1), FR:$b)>;
 
-def : Pat<(f32 (fsub (f32 FR:$a), (f32 FR:$b))), (FMS_S_S0 FR:$a, (f32 F1), FR:$b)>;
-def : Pat<(f64 (fsub (f64 FR:$a), (f64 FR:$b))), (FMS_D_S0 FR:$a, (f64 F1), FR:$b)>;
-def : Pat<(f80 (fsub (f80 FR:$a), (f80 FR:$b))), (FMS_S0   FR:$a, (f80 F1), FR:$b)>;
+def : Pat<(f32 (any_fsub (f32 FR:$a), (f32 FR:$b))), (FMS_S_S0 FR:$a, (f32 F1), FR:$b)>;
+def : Pat<(f64 (any_fsub (f64 FR:$a), (f64 FR:$b))), (FMS_D_S0 FR:$a, (f64 F1), FR:$b)>;
+def : Pat<(f80 (any_fsub (f80 FR:$a), (f80 FR:$b))), (FMS_S0   FR:$a, (f80 F1), FR:$b)>;
 
-def : Pat<(f32 (fmul (f32 FR:$a), (f32 FR:$b))), (FMA_S_S0 FR:$a, FR:$b, (f32 F0))>;
-def : Pat<(f64 (fmul (f64 FR:$a), (f64 FR:$b))), (FMA_D_S0 FR:$a, FR:$b, (f64 F0))>;
-def : Pat<(f80 (fmul (f80 FR:$a), (f80 FR:$b))), (FMA_S0   FR:$a, FR:$b, (f80 F0))>;
+def : Pat<(f32 (any_fmul (f32 FR:$a), (f32 FR:$b))), (FMA_S_S0 FR:$a, FR:$b, (f32 F0))>;
+def : Pat<(f64 (any_fmul (f64 FR:$a), (f64 FR:$b))), (FMA_D_S0 FR:$a, FR:$b, (f64 F0))>;
+def : Pat<(f80 (any_fmul (f80 FR:$a), (f80 FR:$b))), (FMA_S0   FR:$a, FR:$b, (f80 F0))>;
 
-def : Pat<(f32 (fma (f32 FR:$a), (f32 FR:$b), (f32 FR:$c))), (FMA_S_S0 FR:$a, FR:$b, FR:$c)>;
-def : Pat<(f64 (fma (f64 FR:$a), (f64 FR:$b), (f64 FR:$c))), (FMA_D_S0 FR:$a, FR:$b, FR:$c)>;
-def : Pat<(f80 (fma (f80 FR:$a), (f80 FR:$b), (f80 FR:$c))), (FMA_S0   FR:$a, FR:$b, FR:$c)>;
+def : Pat<(f32 (any_fma (f32 FR:$a), (f32 FR:$b), (f32 FR:$c))), (FMA_S_S0 FR:$a, FR:$b, FR:$c)>;
+def : Pat<(f64 (any_fma (f64 FR:$a), (f64 FR:$b), (f64 FR:$c))), (FMA_D_S0 FR:$a, FR:$b, FR:$c)>;
+def : Pat<(f80 (any_fma (f80 FR:$a), (f80 FR:$b), (f80 FR:$c))), (FMA_S0   FR:$a, FR:$b, FR:$c)>;
 
 def : Pat<(f32 (fma (f32 FR:$a), (f32 FR:$b), (fneg (f32 FR:$c)))), (FMS_S_S0 FR:$a, FR:$b, FR:$c)>;
 def : Pat<(f64 (fma (f64 FR:$a), (f64 FR:$b), (fneg (f64 FR:$c)))), (FMS_D_S0 FR:$a, FR:$b, FR:$c)>;
@@ -2800,45 +2800,45 @@ def : Pat<(f64 (fcopysign (f64 FR:$mag), (f64 FR:$sign))), (FMERGE_S FR:$sign, F
 def : Pat<(f80 (fcopysign (f80 FR:$mag), (f80 FR:$sign))), (FMERGE_S FR:$sign, FR:$mag)>;
 
 // FP division, square root, and predicated select.
-def : Pat<(f32 (fdiv (f32 FR:$a), (f32 FR:$b))), (PSEUDO_FDIV_S FR:$a, FR:$b)>;
-def : Pat<(f64 (fdiv (f64 FR:$a), (f64 FR:$b))), (PSEUDO_FDIV_D FR:$a, FR:$b)>;
-def : Pat<(f32 (fsqrt (f32 FR:$a))),             (PSEUDO_FSQRT_S FR:$a)>;
-def : Pat<(f64 (fsqrt (f64 FR:$a))),             (PSEUDO_FSQRT_D FR:$a)>;
+def : Pat<(f32 (any_fdiv (f32 FR:$a), (f32 FR:$b))), (PSEUDO_FDIV_S FR:$a, FR:$b)>;
+def : Pat<(f64 (any_fdiv (f64 FR:$a), (f64 FR:$b))), (PSEUDO_FDIV_D FR:$a, FR:$b)>;
+def : Pat<(f32 (any_fsqrt (f32 FR:$a))),             (PSEUDO_FSQRT_S FR:$a)>;
+def : Pat<(f64 (any_fsqrt (f64 FR:$a))),             (PSEUDO_FSQRT_D FR:$a)>;
 
 def : Pat<(f32 (select PR_NO0:$p, (f32 FR:$t), (f32 FR:$f))), (PSEUDO_SELECT_FR PR_NO0:$p, FR:$t, FR:$f)>;
 def : Pat<(f64 (select PR_NO0:$p, (f64 FR:$t), (f64 FR:$f))), (PSEUDO_SELECT_FR PR_NO0:$p, FR:$t, FR:$f)>;
 def : Pat<(f80 (select PR_NO0:$p, (f80 FR:$t), (f80 FR:$f))), (PSEUDO_SELECT_FR PR_NO0:$p, FR:$t, FR:$f)>;
 
 // FP precision conversions (extend / round via fnorm).
-def : Pat<(f64 (fpextend (f32 FR:$a))), (FMA_D_S0 FR:$a, (f64 F1), (f64 F0))>;
-def : Pat<(f80 (fpextend (f32 FR:$a))), (FMA_S0   FR:$a, (f80 F1), (f80 F0))>;
-def : Pat<(f80 (fpextend (f64 FR:$a))), (FMA_S0   FR:$a, (f80 F1), (f80 F0))>;
-def : Pat<(f32 (fpround  (f64 FR:$a))), (FMA_S_S0 FR:$a, (f32 F1), (f32 F0))>;
-def : Pat<(f32 (fpround  (f80 FR:$a))), (FMA_S_S0 FR:$a, (f32 F1), (f32 F0))>;
-def : Pat<(f64 (fpround  (f80 FR:$a))), (FMA_D_S0 FR:$a, (f64 F1), (f64 F0))>;
+def : Pat<(f64 (any_fpextend (f32 FR:$a))), (FMA_D_S0 FR:$a, (f64 F1), (f64 F0))>;
+def : Pat<(f80 (any_fpextend (f32 FR:$a))), (FMA_S0   FR:$a, (f80 F1), (f80 F0))>;
+def : Pat<(f80 (any_fpextend (f64 FR:$a))), (FMA_S0   FR:$a, (f80 F1), (f80 F0))>;
+def : Pat<(f32 (any_fpround  (f64 FR:$a))), (FMA_S_S0 FR:$a, (f32 F1), (f32 F0))>;
+def : Pat<(f32 (any_fpround  (f80 FR:$a))), (FMA_S_S0 FR:$a, (f32 F1), (f32 F0))>;
+def : Pat<(f64 (any_fpround  (f80 FR:$a))), (FMA_D_S0 FR:$a, (f64 F1), (f64 F0))>;
 
 // Integer <-> FP conversions and bitcasts.
-def : Pat<(f32 (sint_to_fp GR:$src)),
+def : Pat<(f32 (any_sint_to_fp GR:$src)),
           (FMA_S_S0 (f80 (FCVT_XF (f80 (SETF_SIG GR:$src)))), (f32 F1), (f32 F0))>;
-def : Pat<(f64 (sint_to_fp GR:$src)),
+def : Pat<(f64 (any_sint_to_fp GR:$src)),
           (FMA_D_S0 (f80 (FCVT_XF (f80 (SETF_SIG GR:$src)))), (f64 F1), (f64 F0))>;
-def : Pat<(f80 (sint_to_fp GR:$src)),
+def : Pat<(f80 (any_sint_to_fp GR:$src)),
           (FCVT_XF (f80 (SETF_SIG GR:$src)))>;
 
-def : Pat<(f32 (uint_to_fp GR:$src)),
+def : Pat<(f32 (any_uint_to_fp GR:$src)),
           (FMA_S_S0 (f80 (SETF_SIG GR:$src)), (f32 F1), (f32 F0))>;
-def : Pat<(f64 (uint_to_fp GR:$src)),
+def : Pat<(f64 (any_uint_to_fp GR:$src)),
           (FMA_D_S0 (f80 (SETF_SIG GR:$src)), (f64 F1), (f64 F0))>;
-def : Pat<(f80 (uint_to_fp GR:$src)),
+def : Pat<(f80 (any_uint_to_fp GR:$src)),
           (FMA_S0   (f80 (SETF_SIG GR:$src)), (f80 F1), (f80 F0))>;
 
-def : Pat<(i64 (fp_to_sint (f32 FR:$src))), (GETF_SIG (f80 (FCVT_FX_TRUNC_S0 FR:$src)))>;
-def : Pat<(i64 (fp_to_sint (f64 FR:$src))), (GETF_SIG (f80 (FCVT_FX_TRUNC_S0 FR:$src)))>;
-def : Pat<(i64 (fp_to_sint (f80 FR:$src))), (GETF_SIG (f80 (FCVT_FX_TRUNC_S0 FR:$src)))>;
+def : Pat<(i64 (any_fp_to_sint (f32 FR:$src))), (GETF_SIG (f80 (FCVT_FX_TRUNC_S0 FR:$src)))>;
+def : Pat<(i64 (any_fp_to_sint (f64 FR:$src))), (GETF_SIG (f80 (FCVT_FX_TRUNC_S0 FR:$src)))>;
+def : Pat<(i64 (any_fp_to_sint (f80 FR:$src))), (GETF_SIG (f80 (FCVT_FX_TRUNC_S0 FR:$src)))>;
 
-def : Pat<(i64 (fp_to_uint (f32 FR:$src))), (GETF_SIG (f80 (FCVT_FXU_TRUNC_S0 FR:$src)))>;
-def : Pat<(i64 (fp_to_uint (f64 FR:$src))), (GETF_SIG (f80 (FCVT_FXU_TRUNC_S0 FR:$src)))>;
-def : Pat<(i64 (fp_to_uint (f80 FR:$src))), (GETF_SIG (f80 (FCVT_FXU_TRUNC_S0 FR:$src)))>;
+def : Pat<(i64 (any_fp_to_uint (f32 FR:$src))), (GETF_SIG (f80 (FCVT_FXU_TRUNC_S0 FR:$src)))>;
+def : Pat<(i64 (any_fp_to_uint (f64 FR:$src))), (GETF_SIG (f80 (FCVT_FXU_TRUNC_S0 FR:$src)))>;
+def : Pat<(i64 (any_fp_to_uint (f80 FR:$src))), (GETF_SIG (f80 (FCVT_FXU_TRUNC_S0 FR:$src)))>;
 
 def : Pat<(f64 (bitconvert GR:$src)),        (SETF_D GR:$src)>;
 def : Pat<(i64 (bitconvert (f64 FR:$src))),  (GETF_D FR:$src)>;

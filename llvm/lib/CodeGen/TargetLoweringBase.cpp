@@ -859,6 +859,8 @@ void TargetLoweringBase::initActions() {
                         ISD::UMULFIX,        ISD::UMULFIXSAT,
                         ISD::SDIVFIX,        ISD::SDIVFIXSAT,
                         ISD::UDIVFIX,        ISD::UDIVFIXSAT,
+                        ISD::TRAPPING_SDIV,  ISD::TRAPPING_UDIV,
+                        ISD::TRAPPING_SREM,  ISD::TRAPPING_UREM,
                         ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT,
                         ISD::IS_FPCLASS,     ISD::FCBRT,
                         ISD::FLOG,           ISD::FLOG2,

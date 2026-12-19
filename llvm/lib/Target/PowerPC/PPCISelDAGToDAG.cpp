@@ -5403,6 +5403,17 @@ void PPCDAGToDAGISel::Select(SDNode *N) {
   switch (N->getOpcode()) {
   default: break;
 
+  case ISD::TRAPPING_SDIV:
+  case ISD::TRAPPING_UDIV:
+    if (Subtarget->isWin32ABI() && N->getValueType(0) == MVT::i32) {
+      unsigned Opc = N->getOpcode() == ISD::TRAPPING_SDIV ? PPC::DIVW_WIN
+                                                          : PPC::DIVWU_WIN;
+      SDValue Ops[] = {N->getOperand(1), N->getOperand(2), N->getOperand(0)};
+      ReplaceNode(N, CurDAG->getMachineNode(Opc, dl, MVT::i32, MVT::Other, Ops));
+      return;
+    }
+    break;
+
   case ISD::Constant:
     if (N->getValueType(0) == MVT::i64) {
       ReplaceNode(N, selectI64Imm(CurDAG, N));

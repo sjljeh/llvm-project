@@ -122,7 +122,7 @@ std::string SDNode::getOperationName(const SelectionDAG *G) const {
   default:
     // If this assert fails, add/remove the newly added/removed opcode from the
     // switch and update the expected value.
-    static_assert(ISD::BUILTIN_OP_END == 480, "Unexpected number of opcodes");
+    static_assert(ISD::BUILTIN_OP_END == 484, "Unexpected number of opcodes");
     if (getOpcode() < ISD::BUILTIN_OP_END)
       return "<<Unknown DAG Node>>";
     if (isMachineOpcode()) {
@@ -360,6 +360,10 @@ std::string SDNode::getOperationName(const SelectionDAG *G) const {
   case ISD::UDIV:                       return "udiv";
   case ISD::SREM:                       return "srem";
   case ISD::UREM:                       return "urem";
+  case ISD::TRAPPING_SDIV:              return "trapping_sdiv";
+  case ISD::TRAPPING_UDIV:              return "trapping_udiv";
+  case ISD::TRAPPING_SREM:              return "trapping_srem";
+  case ISD::TRAPPING_UREM:              return "trapping_urem";
   case ISD::SMUL_LOHI:                  return "smul_lohi";
   case ISD::UMUL_LOHI:                  return "umul_lohi";
   case ISD::SDIVREM:                    return "sdivrem";

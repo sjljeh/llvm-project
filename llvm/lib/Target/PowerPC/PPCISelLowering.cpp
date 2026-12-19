@@ -314,6 +314,10 @@ PPCTargetLowering::PPCTargetLowering(const PPCTargetMachine &TM,
   setOperationAction(ISD::SDIVREM, MVT::i32, Expand);
   setOperationAction(ISD::UDIVREM, MVT::i64, Expand);
   setOperationAction(ISD::SDIVREM, MVT::i64, Expand);
+  if (Subtarget.isWin32ABI()) {
+    setOperationAction(ISD::TRAPPING_SDIV, MVT::i32, Legal);
+    setOperationAction(ISD::TRAPPING_UDIV, MVT::i32, Legal);
+  }
 
   // Handle constrained floating-point operations of scalar.
   // TODO: Handle SPE specific operation.

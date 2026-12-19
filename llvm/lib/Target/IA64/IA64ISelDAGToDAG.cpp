@@ -87,9 +87,10 @@ private:
   SDValue getF0() { return CurDAG->getRegister(IA64::F0, MVT::f64); }
 
   SDValue emitCMPNode(SDNode *N, SDValue QP);
-  SDValue emitFCMPNode(SDNode *N, SDValue QP);
+  SDValue emitFCMPNode(SDNode *N, SDValue QP, SDValue *OutChain = nullptr);
   void selectCMP(SDNode *N);
   void selectFCMP(SDNode *N);
+  void selectStrictFCMP(SDNode *N);
   void selectPredAndOr(SDNode *N);
   void selectPredXor(SDNode *N);
   void selectCALL(SDNode *N, unsigned Opcode);
@@ -567,12 +568,15 @@ void IA64DAGToDAGISel::selectCMP(SDNode *N) {
   CurDAG->RemoveDeadNode(N);
 }
 
-SDValue IA64DAGToDAGISel::emitFCMPNode(SDNode *N, SDValue QP) {
+SDValue IA64DAGToDAGISel::emitFCMPNode(SDNode *N, SDValue QP,
+                                       SDValue *OutChain) {
   SDLoc DL(N);
-  SDValue LHS = N->getOperand(0);
-  SDValue RHS = N->getOperand(1);
+  bool IsStrict = N->getOpcode() == IA64ISD::STRICT_FCMP;
+  SDValue Chain = IsStrict ? N->getOperand(0) : SDValue();
+  SDValue LHS = N->getOperand(IsStrict ? 1 : 0);
+  SDValue RHS = N->getOperand(IsStrict ? 2 : 1);
   auto CC = static_cast<ISD::CondCode>(
-      cast<ConstantSDNode>(N->getOperand(2))->getZExtValue());
+      cast<ConstantSDNode>(N->getOperand(IsStrict ? 3 : 2))->getZExtValue());
 
   unsigned Opc = IA64::FCMP_EQ_UNC_S0;
   unsigned ResIdx = 0;
@@ -639,6 +643,14 @@ SDValue IA64DAGToDAGISel::emitFCMPNode(SDNode *N, SDValue QP) {
     llvm_unreachable("Unexpected FP condition code in IA64ISD::FCMP");
   }
 
+  if (IsStrict) {
+    SDVTList VTs = CurDAG->getVTList(MVT::i1, MVT::i1, MVT::Other);
+    SDValue Ops[] = {LHS, RHS, QP, Chain};
+    SDNode *Cmp = CurDAG->getMachineNode(Opc, DL, VTs, Ops);
+    if (OutChain)
+      *OutChain = SDValue(Cmp, 2);
+    return SDValue(Cmp, ResIdx);
+  }
   SDNode *Cmp = CurDAG->getMachineNode(Opc, DL, MVT::i1, MVT::i1, LHS, RHS, QP);
   return SDValue(Cmp, ResIdx);
 }
@@ -646,6 +658,14 @@ SDValue IA64DAGToDAGISel::emitFCMPNode(SDNode *N, SDValue QP) {
 void IA64DAGToDAGISel::selectFCMP(SDNode *N) {
   SDValue Res = emitFCMPNode(N, getP0());
   ReplaceUses(SDValue(N, 0), Res);
+  CurDAG->RemoveDeadNode(N);
+}
+
+void IA64DAGToDAGISel::selectStrictFCMP(SDNode *N) {
+  SDValue OutChain;
+  SDValue Res = emitFCMPNode(N, getP0(), &OutChain);
+  ReplaceUses(SDValue(N, 0), Res);
+  ReplaceUses(SDValue(N, 1), OutChain);
   CurDAG->RemoveDeadNode(N);
 }
 
@@ -3173,6 +3193,49 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
   default:
     break;
 
+  case ISD::TRAPPING_SDIV:
+  case ISD::TRAPPING_UDIV:
+  case ISD::TRAPPING_SREM:
+  case ISD::TRAPPING_UREM: {
+    unsigned Opc = N->getOpcode();
+    SDValue Chain = N->getOperand(0);
+    SDValue LHS = N->getOperand(1);
+    SDValue RHS = N->getOperand(2);
+    bool IsSigned = (Opc == ISD::TRAPPING_SDIV || Opc == ISD::TRAPPING_SREM);
+    APInt High32 = APInt::getHighBitsSet(64, 32);
+    bool Is32 = false;
+    if (IsSigned) {
+      bool LHS32 = CurDAG->ComputeNumSignBits(LHS) >= 33 ||
+                   CurDAG->MaskedValueIsZero(LHS, High32);
+      bool RHS32 = CurDAG->ComputeNumSignBits(RHS) >= 33 ||
+                   CurDAG->MaskedValueIsZero(RHS, High32);
+      Is32 = LHS32 && RHS32;
+    } else {
+      Is32 = CurDAG->MaskedValueIsZero(LHS, High32) &&
+             CurDAG->MaskedValueIsZero(RHS, High32);
+    }
+    unsigned TargetOpc = 0;
+    switch (Opc) {
+    case ISD::TRAPPING_SDIV:
+      TargetOpc = Is32 ? IA64::PSEUDO_SDIV32 : IA64::PSEUDO_SDIV64;
+      break;
+    case ISD::TRAPPING_UDIV:
+      TargetOpc = Is32 ? IA64::PSEUDO_UDIV32 : IA64::PSEUDO_UDIV64;
+      break;
+    case ISD::TRAPPING_SREM:
+      TargetOpc = Is32 ? IA64::PSEUDO_SREM32 : IA64::PSEUDO_SREM64;
+      break;
+    case ISD::TRAPPING_UREM:
+      TargetOpc = Is32 ? IA64::PSEUDO_UREM32 : IA64::PSEUDO_UREM64;
+      break;
+    default:
+      llvm_unreachable("Unexpected trapping div/rem opcode");
+    }
+    CurDAG->SelectNodeTo(N, TargetOpc, MVT::i64, MVT::Other,
+                         {LHS, RHS, Chain});
+    return;
+  }
+
   case ISD::FrameIndex: {
     int FI = cast<FrameIndexSDNode>(N)->getIndex();
     SDValue TFI = CurDAG->getTargetFrameIndex(FI, MVT::i64);
@@ -3434,6 +3497,10 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
 
   case IA64ISD::FCMP:
     selectFCMP(N);
+    return;
+
+  case IA64ISD::STRICT_FCMP:
+    selectStrictFCMP(N);
     return;
 
   case IA64ISD::SET_LOOP_COUNT: {

@@ -740,6 +740,37 @@ bool MipsSEDAGToDAGISel::trySelect(SDNode *Node) {
   switch(Opcode) {
   default: break;
 
+  case ISD::TRAPPING_SDIV:
+  case ISD::TRAPPING_UDIV:
+  case ISD::TRAPPING_SREM:
+  case ISD::TRAPPING_UREM: {
+    EVT VT = Node->getValueType(0);
+    if ((VT != MVT::i32 && VT != MVT::i64) || Subtarget->hasMips32r6() ||
+        Subtarget->inMicroMipsMode())
+      break;
+    bool Is64 = (VT == MVT::i64);
+    bool IsSigned = (Opcode == ISD::TRAPPING_SDIV ||
+                     Opcode == ISD::TRAPPING_SREM);
+    bool IsRem = (Opcode == ISD::TRAPPING_SREM ||
+                  Opcode == ISD::TRAPPING_UREM);
+    unsigned DivOpc = Is64 ? (IsSigned ? Mips::PseudoDSDIV : Mips::PseudoDUDIV)
+                           : (IsSigned ? Mips::PseudoSDIV : Mips::PseudoUDIV);
+    unsigned MfOpc = Is64 ? (IsRem ? Mips::PseudoMFHI64 : Mips::PseudoMFLO64)
+                          : (IsRem ? Mips::PseudoMFHI : Mips::PseudoMFLO);
+    SDValue Chain = Node->getOperand(0);
+    SDValue LHS = Node->getOperand(1);
+    SDValue RHS = Node->getOperand(2);
+    SDNode *Div = CurDAG->getMachineNode(DivOpc, DL, MVT::Untyped, MVT::Other,
+                                         {LHS, RHS, Chain});
+    if (!SDValue(Node, 0).use_empty()) {
+      SDNode *Mf = CurDAG->getMachineNode(MfOpc, DL, VT, SDValue(Div, 0));
+      ReplaceUses(SDValue(Node, 0), SDValue(Mf, 0));
+    }
+    ReplaceUses(SDValue(Node, 1), SDValue(Div, 1));
+    CurDAG->RemoveDeadNode(Node);
+    return true;
+  }
+
   case MipsISD::DOUBLE_SELECT_I:
   case MipsISD::DOUBLE_SELECT_I64: {
     MVT VT = Subtarget->isGP64bit() ? MVT::i64 : MVT::i32;

@@ -63,6 +63,7 @@
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/CodeGen/ValueTypes.h"
+#include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/CodeGenTypes/MachineValueType.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/CallingConv.h"
@@ -1101,6 +1102,12 @@ ARMTargetLowering::ARMTargetLowering(const TargetMachine &TM_,
     setOperationAction(ISD::UDIVREM, MVT::i32, Custom);
     setOperationAction(ISD::SDIVREM, MVT::i64, Custom);
     setOperationAction(ISD::UDIVREM, MVT::i64, Custom);
+
+    for (unsigned Opc : {ISD::TRAPPING_SDIV, ISD::TRAPPING_UDIV,
+                         ISD::TRAPPING_SREM, ISD::TRAPPING_UREM}) {
+      setOperationAction(Opc, MVT::i32, Custom);
+      setOperationAction(Opc, MVT::i64, Custom);
+    }
   } else {
     setOperationAction(ISD::SDIVREM, MVT::i32, Expand);
     setOperationAction(ISD::UDIVREM, MVT::i32, Expand);
@@ -4867,6 +4874,24 @@ SDValue ARMTargetLowering::getVFPCmp(SDValue LHS, SDValue RHS,
     Flags = DAG.getNode(Signaling ? ARMISD::CMPFPEw0 : ARMISD::CMPFPw0, dl,
                         FlagsVT, LHS);
   return DAG.getNode(ARMISD::FMSTAT, dl, FlagsVT, Flags);
+}
+
+std::pair<SDValue, SDValue>
+ARMTargetLowering::getStrictVFPCmp(SDValue Chain, SDValue LHS, SDValue RHS,
+                                   SelectionDAG &DAG, const SDLoc &dl,
+                                   bool Signaling) const {
+  assert(Subtarget->hasFP64() || RHS.getValueType() != MVT::f64);
+  SDValue Flags;
+  if (!isFloatingPointZero(RHS))
+    Flags = DAG.getNode(
+        Signaling ? ARMISD::STRICT_CMPFPE : ARMISD::STRICT_CMPFP, dl,
+        {FlagsVT, MVT::Other}, {Chain, LHS, RHS});
+  else
+    Flags = DAG.getNode(
+        Signaling ? ARMISD::STRICT_CMPFPEw0 : ARMISD::STRICT_CMPFPw0, dl,
+        {FlagsVT, MVT::Other}, {Chain, LHS});
+  SDValue FMStat = DAG.getNode(ARMISD::FMSTAT, dl, FlagsVT, Flags.getValue(0));
+  return {FMStat, Flags.getValue(1)};
 }
 
 // This function returns three things: the arithmetic computation itself
@@ -10333,13 +10358,14 @@ SDValue ARMTargetLowering::LowerFSETCC(SDValue Op, SelectionDAG &DAG) const {
   SDValue True = DAG.getConstant(1, dl, VT);
   SDValue False =  DAG.getConstant(0, dl, VT);
   SDValue ARMcc = DAG.getConstant(CondCode, dl, MVT::i32);
-  SDValue Cmp = getVFPCmp(LHS, RHS, DAG, dl, IsSignaling);
+  auto [Cmp, OutChain] =
+      getStrictVFPCmp(Chain, LHS, RHS, DAG, dl, IsSignaling);
   SDValue Result = getCMOV(dl, VT, False, True, ARMcc, Cmp, DAG);
   if (CondCode2 != ARMCC::AL) {
     ARMcc = DAG.getConstant(CondCode2, dl, MVT::i32);
     Result = getCMOV(dl, VT, Result, True, ARMcc, Cmp, DAG);
   }
-  return DAG.getMergeValues({Result, Chain}, dl);
+  return DAG.getMergeValues({Result, OutChain}, dl);
 }
 
 SDValue ARMTargetLowering::LowerSPONENTRY(SDValue Op, SelectionDAG &DAG) const {
@@ -10614,6 +10640,16 @@ SDValue ARMTargetLowering::LowerOperation(SDValue Op, SelectionDAG &DAG) const {
     return LowerVecReduceMinMax(Op, DAG, Subtarget);
   case ISD::SDIVREM:
   case ISD::UDIVREM:       return LowerDivRem(Op, DAG);
+  case ISD::TRAPPING_SDIV:
+  case ISD::TRAPPING_UDIV:
+  case ISD::TRAPPING_SREM:
+  case ISD::TRAPPING_UREM: {
+    SmallVector<SDValue, 2> Results;
+    LowerTrappingDivRem(Op.getNode(), DAG, Results);
+    if (Results.empty())
+      return SDValue();
+    return DAG.getMergeValues(Results, SDLoc(Op));
+  }
   case ISD::DYNAMIC_STACKALLOC:
     if (getTargetMachine().getTargetTriple().isOSWindows())
       return LowerDYNAMIC_STACKALLOC(Op, DAG);
@@ -10707,6 +10743,12 @@ void ARMTargetLowering::ReplaceNodeResults(SDNode *N,
     assert(Res.getNumOperands() == 2 && "DivRem needs two values");
     Results.push_back(Res.getValue(0));
     Results.push_back(Res.getValue(1));
+    return;
+  case ISD::TRAPPING_SDIV:
+  case ISD::TRAPPING_UDIV:
+  case ISD::TRAPPING_SREM:
+  case ISD::TRAPPING_UREM:
+    LowerTrappingDivRem(N, DAG, Results);
     return;
   case ISD::SADDSAT:
   case ISD::SSUBSAT:
@@ -11745,15 +11787,72 @@ ARMTargetLowering::EmitLowered__dbzchk(MachineInstr &MI,
   MachineFunction *MF = MBB->getParent();
   const TargetInstrInfo *TII = Subtarget->getInstrInfo();
 
-  MachineBasicBlock *ContBB = MF->CreateMachineBasicBlock();
+  const BasicBlock *LLVM_BB = MBB->getBasicBlock();
+  MachineBasicBlock *ContBB = MF->CreateMachineBasicBlock(LLVM_BB);
+  if (MBB->hasAsyncEHState())
+    ContBB->setAsyncEHState(MBB->getAsyncEHState());
   MF->insert(++MBB->getIterator(), ContBB);
   ContBB->splice(ContBB->begin(), MBB,
                  std::next(MachineBasicBlock::iterator(MI)), MBB->end());
   ContBB->transferSuccessorsAndUpdatePHIs(MBB);
   MBB->addSuccessor(ContBB);
 
-  MachineBasicBlock *TrapBB = MF->CreateMachineBasicBlock();
-  BuildMI(TrapBB, DL, TII->get(ARM::t__brkdiv0));
+  MachineBasicBlock *TrapBB = MF->CreateMachineBasicBlock(LLVM_BB);
+  WinEHFuncInfo *EHInfo = MF->getWinEHFuncInfo();
+  std::optional<int> WinEHState;
+  MachineBasicBlock *LPadMBB = nullptr;
+  if (EHInfo || !MF->getLandingPads().empty()) {
+    SmallPtrSet<const MCSymbol *, 4> ClosedLabels;
+    for (MachineBasicBlock::reverse_iterator It(MI), End = MBB->rend();
+         It != End; ++It) {
+      if (!It->isEHLabel())
+        continue;
+      MCSymbol *Sym = It->getOperand(0).getMCSymbol();
+      if (EHInfo) {
+        auto LIt = EHInfo->LabelToStateMap.find(Sym);
+        if (LIt != EHInfo->LabelToStateMap.end()) {
+          if (!ClosedLabels.contains(LIt->second.second)) {
+            WinEHState = LIt->second.first;
+            break;
+          }
+          continue;
+        }
+      }
+      bool MatchedLP = false;
+      for (const LandingPadInfo &LP : MF->getLandingPads()) {
+        for (size_t I = 0, E = LP.BeginLabels.size(); I != E; ++I) {
+          if (LP.BeginLabels[I] == Sym) {
+            MatchedLP = true;
+            if (I < LP.EndLabels.size() &&
+                !ClosedLabels.contains(LP.EndLabels[I]))
+              LPadMBB = LP.LandingPadBlock;
+            break;
+          }
+        }
+        if (MatchedLP)
+          break;
+      }
+      if (LPadMBB)
+        break;
+      if (!MatchedLP)
+        ClosedLabels.insert(Sym);
+    }
+  }
+  if (WinEHState) {
+    TrapBB->setAsyncEHState(*WinEHState);
+    BuildMI(TrapBB, DL, TII->get(ARM::t__brkdiv0));
+  } else if (LPadMBB) {
+    MCSymbol *TrapBegin = MF->getContext().createTempSymbol();
+    MCSymbol *TrapEnd = MF->getContext().createTempSymbol();
+    BuildMI(TrapBB, DL, TII->get(TargetOpcode::EH_LABEL)).addSym(TrapBegin);
+    BuildMI(TrapBB, DL, TII->get(ARM::t__brkdiv0));
+    BuildMI(TrapBB, DL, TII->get(TargetOpcode::EH_LABEL)).addSym(TrapEnd);
+    MF->addInvoke(LPadMBB, TrapBegin, TrapEnd);
+  } else {
+    if (MBB->hasAsyncEHState())
+      TrapBB->setAsyncEHState(MBB->getAsyncEHState());
+    BuildMI(TrapBB, DL, TII->get(ARM::t__brkdiv0));
+  }
   MF->push_back(TrapBB);
   MBB->addSuccessor(TrapBB);
 
@@ -21505,6 +21604,89 @@ SDValue ARMTargetLowering::LowerREM(SDNode *N, SelectionDAG &DAG) const {
   SDNode *ResNode = CallResult.first.getNode();
   assert(ResNode->getNumOperands() == 2 && "divmod should return two operands");
   return ResNode->getOperand(1);
+}
+
+void ARMTargetLowering::LowerTrappingDivRem(
+    SDNode *N, SelectionDAG &DAG, SmallVectorImpl<SDValue> &Results) const {
+  unsigned Opc = N->getOpcode();
+  bool IsSigned = (Opc == ISD::TRAPPING_SDIV || Opc == ISD::TRAPPING_SREM);
+  bool IsRem = (Opc == ISD::TRAPPING_SREM || Opc == ISD::TRAPPING_UREM);
+  EVT VT = N->getValueType(0);
+  SDLoc DL(N);
+  SDValue InChain = N->getOperand(0);
+  SDValue LHS = N->getOperand(1);
+  SDValue RHS = N->getOperand(2);
+
+  bool IsWin = getTM().getTargetTriple().isOSWindows();
+  if (IsWin) {
+    if (VT == MVT::i32) {
+      InChain = DAG.getNode(ARMISD::WIN__DBZCHK, DL, MVT::Other, InChain, RHS);
+    } else {
+      assert(VT == MVT::i64 && "Unexpected VT for ARM trapping div/rem");
+      auto [RLo, RHi] = DAG.SplitScalar(RHS, DL, MVT::i32, MVT::i32);
+      InChain = DAG.getNode(ARMISD::WIN__DBZCHK, DL, MVT::Other, InChain,
+                            DAG.getNode(ISD::OR, DL, MVT::i32, RLo, RHi));
+    }
+  }
+
+  bool HasDivide = Subtarget->isThumb() ? Subtarget->hasDivideInThumbMode()
+                                        : Subtarget->hasDivideInARMMode();
+  if (HasDivide && VT == MVT::i32) {
+    SDValue Div =
+        DAG.getNode(IsSigned ? ISD::SDIV : ISD::UDIV, DL, MVT::i32, LHS, RHS);
+    SDValue Res = Div;
+    if (IsRem) {
+      SDValue Mul = DAG.getNode(ISD::MUL, DL, MVT::i32, Div, RHS);
+      Res = DAG.getNode(ISD::SUB, DL, MVT::i32, LHS, Mul);
+    }
+    Results.push_back(Res);
+    Results.push_back(InChain);
+    return;
+  }
+
+  RTLIB::Libcall LC =
+      VT == MVT::i32
+          ? (IsSigned ? RTLIB::SDIVREM_I32 : RTLIB::UDIVREM_I32)
+          : (IsSigned ? RTLIB::SDIVREM_I64 : RTLIB::UDIVREM_I64);
+  RTLIB::LibcallImpl LCImpl = DAG.getLibcalls().getLibcallImpl(LC);
+  if (LCImpl == RTLIB::Unsupported)
+    return;
+
+  auto [FuncTy, FuncAttrs] =
+      DAG.getLibcalls().getRuntimeLibcallsInfo().getFunctionTy(
+          *DAG.getContext(), getTM().getTargetTriple(), DAG.getDataLayout(),
+          LCImpl);
+  Type *RetTy = FuncTy->getReturnType();
+
+  SDValue Ops[2] = {LHS, RHS};
+  switch (LCImpl) {
+  case RTLIB::impl___rt_sdiv:
+  case RTLIB::impl___rt_udiv:
+  case RTLIB::impl___rt_sdiv64:
+  case RTLIB::impl___rt_udiv64:
+    std::swap(Ops[0], Ops[1]);
+    break;
+  default:
+    break;
+  }
+  TargetLowering::ArgListTy Args =
+      TargetLowering::getArgListForFunctionType(FuncTy, FuncAttrs, Ops);
+  SDValue Callee =
+      DAG.getExternalSymbol(LCImpl, getPointerTy(DAG.getDataLayout()));
+
+  CallLoweringInfo CLI(DAG);
+  CLI.setDebugLoc(DL)
+      .setChain(InChain)
+      .setCallee(DAG.getLibcalls().getLibcallImplCallingConv(LCImpl), RetTy,
+                 Callee, std::move(Args))
+      .setInRegister()
+      .setSExtResult(IsSigned)
+      .setZExtResult(!IsSigned);
+  auto [CallVal, OutChain] = LowerCallTo(CLI);
+  SDNode *ResNode = CallVal.getNode();
+  assert(ResNode->getNumOperands() == 2 && "divmod should return two operands");
+  Results.push_back(ResNode->getOperand(IsRem ? 1 : 0));
+  Results.push_back(OutChain);
 }
 
 SDValue

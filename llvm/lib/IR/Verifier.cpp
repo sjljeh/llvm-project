@@ -6286,6 +6286,24 @@ void Verifier::visitInstruction(Instruction &I) {
                 F->getIntrinsicID() == Intrinsic::seh_scope_begin ||
                 F->getIntrinsicID() == Intrinsic::seh_scope_end ||
                 F->getIntrinsicID() == Intrinsic::seh_localunwind ||
+                F->getIntrinsicID() == Intrinsic::trapping_load ||
+                F->getIntrinsicID() == Intrinsic::trapping_store ||
+                F->getIntrinsicID() == Intrinsic::trapping_memcpy ||
+                F->getIntrinsicID() == Intrinsic::trapping_memmove ||
+                F->getIntrinsicID() == Intrinsic::trapping_memset ||
+                F->getIntrinsicID() == Intrinsic::trapping_sdiv ||
+                F->getIntrinsicID() == Intrinsic::trapping_udiv ||
+                F->getIntrinsicID() == Intrinsic::trapping_srem ||
+                F->getIntrinsicID() == Intrinsic::trapping_urem ||
+                F->getIntrinsicID() == Intrinsic::trapping_alloca_anchor ||
+                F->getIntrinsicID() == Intrinsic::trapping_barrier ||
+                F->getIntrinsicID() == Intrinsic::trapping_masked_load ||
+                F->getIntrinsicID() == Intrinsic::trapping_masked_store ||
+                F->getIntrinsicID() == Intrinsic::trapping_masked_gather ||
+                F->getIntrinsicID() == Intrinsic::trapping_masked_scatter ||
+                F->getIntrinsicID() == Intrinsic::trapping_masked_expandload ||
+                F->getIntrinsicID() ==
+                    Intrinsic::trapping_masked_compressstore ||
                 F->getIntrinsicID() == Intrinsic::coro_resume ||
                 F->getIntrinsicID() == Intrinsic::coro_destroy ||
                 F->getIntrinsicID() == Intrinsic::coro_await_suspend_void ||

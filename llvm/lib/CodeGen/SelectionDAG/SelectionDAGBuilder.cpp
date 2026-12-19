@@ -3562,6 +3562,35 @@ void SelectionDAGBuilder::visitInvoke(const InvokeInst &I) {
           // so dtor-funclet not removed by opts
           EHPadMBB->setMachineBlockAddressTaken();
       break;
+    case Intrinsic::trapping_load:
+    case Intrinsic::trapping_store:
+    case Intrinsic::trapping_memcpy:
+    case Intrinsic::trapping_memmove:
+    case Intrinsic::trapping_memset:
+    case Intrinsic::trapping_sdiv:
+    case Intrinsic::trapping_udiv:
+    case Intrinsic::trapping_srem:
+    case Intrinsic::trapping_urem:
+    case Intrinsic::trapping_alloca_anchor:
+    case Intrinsic::trapping_barrier:
+    case Intrinsic::trapping_masked_load:
+    case Intrinsic::trapping_masked_store:
+    case Intrinsic::trapping_masked_gather:
+    case Intrinsic::trapping_masked_scatter:
+    case Intrinsic::trapping_masked_expandload:
+    case Intrinsic::trapping_masked_compressstore: {
+      if (EHPadMBB)
+        EHPadMBB->setMachineBlockAddressTaken();
+      MCSymbol *BeginLabel = nullptr;
+      if (EHPadBB) {
+        (void)getRoot();
+        DAG.setRoot(lowerStartEH(getControlRoot(), EHPadBB, BeginLabel));
+      }
+      visitTrappingIntrinsic(I, Fn->getIntrinsicID());
+      if (EHPadBB)
+        DAG.setRoot(lowerEndEH(getRoot(), &I, EHPadBB, BeginLabel));
+      break;
+    }
     case Intrinsic::seh_localunwind: {
       auto *CatchSwitch = dyn_cast<CatchSwitchInst>(EHPadBB->getTerminator());
       if (!CatchSwitch || CatchSwitch->getNumHandlers() == 0)
@@ -5263,8 +5292,9 @@ void SelectionDAGBuilder::visitStore(const StoreInst &I) {
   DAG.setRoot(StoreNode);
 }
 
-void SelectionDAGBuilder::visitMaskedStore(const CallInst &I,
-                                           bool IsCompressing) {
+void SelectionDAGBuilder::visitMaskedStore(const CallBase &I,
+                                           bool IsCompressing,
+                                           bool IsTrapping) {
   SDLoc sdl = getCurSDLoc();
 
   Value *Src0Operand = I.getArgOperand(0);
@@ -5282,6 +5312,8 @@ void SelectionDAGBuilder::visitMaskedStore(const CallInst &I,
   const auto &TLI = DAG.getTargetLoweringInfo();
 
   auto MMOFlags = MachineMemOperand::MOStore;
+  if (IsTrapping)
+    MMOFlags |= MachineMemOperand::MOVolatile;
   MMOFlags |= TLI.getTargetMMOFlags(I);
   if (I.hasMetadata(LLVMContext::MD_nontemporal))
     MMOFlags |= MachineMemOperand::MONonTemporal;
@@ -5291,15 +5323,16 @@ void SelectionDAGBuilder::visitMaskedStore(const CallInst &I,
   MachineMemOperand *MMO = DAG.getMachineFunction().getMachineMemOperand(
       MachinePointerInfo(PtrOperand), MMOFlags,
       LocationSize::upperBound(VT.getStoreSize()), Alignment,
-      MMOMetadata(I.getAAMetadata(), /*Ranges=*/nullptr, MemCacheHint));
+      MMOMetadata(IsTrapping ? AAMDNodes() : I.getAAMetadata(),
+                  /*Ranges=*/nullptr, MemCacheHint));
 
+  SDValue InChain = IsTrapping ? getRoot() : getMemoryRoot();
   SDValue StoreNode =
       !IsCompressing && TTI->hasConditionalLoadStoreForType(
                             I.getArgOperand(0)->getType(), /*IsStore=*/true)
-          ? TLI.visitMaskedStore(DAG, sdl, getMemoryRoot(), MMO, Ptr, Src0,
-                                 Mask)
-          : DAG.getMaskedStore(getMemoryRoot(), sdl, Src0, Ptr, Offset, Mask,
-                               VT, MMO, ISD::UNINDEXED, /*Truncating=*/false,
+          ? TLI.visitMaskedStore(DAG, sdl, InChain, MMO, Ptr, Src0, Mask)
+          : DAG.getMaskedStore(InChain, sdl, Src0, Ptr, Offset, Mask, VT, MMO,
+                               ISD::UNINDEXED, /*Truncating=*/false,
                                IsCompressing);
   DAG.setRoot(StoreNode);
   setValue(&I, StoreNode);
@@ -5375,7 +5408,8 @@ static bool getUniformBase(const Value *Ptr, SDValue &Base, SDValue &Index,
   return true;
 }
 
-void SelectionDAGBuilder::visitMaskedScatter(const CallInst &I) {
+void SelectionDAGBuilder::visitMaskedScatter(const CallBase &I,
+                                             bool IsTrapping) {
   SDLoc sdl = getCurSDLoc();
 
   // llvm.masked.scatter.*(Src0, Ptrs, Mask)
@@ -5393,9 +5427,12 @@ void SelectionDAGBuilder::visitMaskedScatter(const CallInst &I) {
                                     I.getParent(), VT.getScalarStoreSize());
 
   unsigned AS = Ptr->getType()->getScalarType()->getPointerAddressSpace();
+  MachineMemOperand::Flags MMOFlags = MachineMemOperand::MOStore;
+  if (IsTrapping)
+    MMOFlags |= MachineMemOperand::MOVolatile;
   MachineMemOperand *MMO = DAG.getMachineFunction().getMachineMemOperand(
-      MachinePointerInfo(AS), MachineMemOperand::MOStore,
-      LocationSize::beforeOrAfterPointer(), Alignment, I.getAAMetadata());
+      MachinePointerInfo(AS), MMOFlags, LocationSize::beforeOrAfterPointer(),
+      Alignment, IsTrapping ? AAMDNodes() : I.getAAMetadata());
   if (!UniformBase) {
     Base = DAG.getConstant(0, sdl, TLI.getPointerTy(DAG.getDataLayout()));
     Index = getValue(Ptr);
@@ -5410,14 +5447,16 @@ void SelectionDAGBuilder::visitMaskedScatter(const CallInst &I) {
     Index = DAG.getNode(ISD::SIGN_EXTEND, sdl, NewIdxVT, Index);
   }
 
-  SDValue Ops[] = { getMemoryRoot(), Src0, Mask, Base, Index, Scale };
+  SDValue InChain = IsTrapping ? getRoot() : getMemoryRoot();
+  SDValue Ops[] = {InChain, Src0, Mask, Base, Index, Scale};
   SDValue Scatter = DAG.getMaskedScatter(DAG.getVTList(MVT::Other), VT, sdl,
                                          Ops, MMO, ISD::SIGNED_SCALED, false);
   DAG.setRoot(Scatter);
   setValue(&I, Scatter);
 }
 
-void SelectionDAGBuilder::visitMaskedLoad(const CallInst &I, bool IsExpanding) {
+void SelectionDAGBuilder::visitMaskedLoad(const CallBase &I, bool IsExpanding,
+                                          bool IsTrapping) {
   SDLoc sdl = getCurSDLoc();
 
   Value *PtrOperand = I.getArgOperand(0);
@@ -5431,22 +5470,26 @@ void SelectionDAGBuilder::visitMaskedLoad(const CallInst &I, bool IsExpanding) {
   SDValue Offset = DAG.getPOISON(Ptr.getValueType());
 
   EVT VT = Src0.getValueType();
-  AAMDNodes AAInfo = I.getAAMetadata();
+  AAMDNodes AAInfo = IsTrapping ? AAMDNodes() : I.getAAMetadata();
   const MDNode *MemCacheHint = getMemCacheHint(I, /*OperandNo=*/0);
 
-  // Do not serialize masked loads of constant memory with anything.
+  // Do not serialize non-trapping masked loads of constant memory.
   MemoryLocation ML = MemoryLocation::getAfter(PtrOperand, AAInfo);
-  bool AddToChain = !BatchAA || !BatchAA->pointsToConstantMemory(ML);
-
-  SDValue InChain = AddToChain ? DAG.getRoot() : DAG.getEntryNode();
+  bool AddToChain =
+      IsTrapping || !BatchAA || !BatchAA->pointsToConstantMemory(ML);
 
   const auto &TLI = DAG.getTargetLoweringInfo();
+  SDValue InChain = IsTrapping
+                        ? TLI.prepareVolatileOrAtomicLoad(getRoot(), sdl, DAG)
+                        : (AddToChain ? DAG.getRoot() : DAG.getEntryNode());
 
   auto MMOFlags = MachineMemOperand::MOLoad;
+  if (IsTrapping)
+    MMOFlags |= MachineMemOperand::MOVolatile;
   MMOFlags |= TLI.getTargetMMOFlags(I);
   if (I.hasMetadata(LLVMContext::MD_nontemporal))
     MMOFlags |= MachineMemOperand::MONonTemporal;
-  if (I.hasMetadata(LLVMContext::MD_invariant_load))
+  if (!IsTrapping && I.hasMetadata(LLVMContext::MD_invariant_load))
     MMOFlags |= MachineMemOperand::MOInvariant;
 
   MachineMemOperand *MMO = DAG.getMachineFunction().getMachineMemOperand(
@@ -5466,7 +5509,9 @@ void SelectionDAGBuilder::visitMaskedLoad(const CallInst &I, bool IsExpanding) {
     Res = Load =
         DAG.getMaskedLoad(VT, sdl, InChain, Ptr, Offset, Mask, Src0, VT, MMO,
                           ISD::UNINDEXED, ISD::NON_EXTLOAD, IsExpanding);
-  if (AddToChain)
+  if (IsTrapping)
+    DAG.setRoot(Load.getValue(1));
+  else if (AddToChain)
     PendingLoads.push_back(Load.getValue(1));
   setValue(&I, Res);
 }
@@ -5503,7 +5548,8 @@ void SelectionDAGBuilder::visitSpeculativeLoad(const CallInst &I) {
   setValue(&I, Load);
 }
 
-void SelectionDAGBuilder::visitMaskedGather(const CallInst &I) {
+void SelectionDAGBuilder::visitMaskedGather(const CallBase &I,
+                                            bool IsTrapping) {
   SDLoc sdl = getCurSDLoc();
 
   // @llvm.masked.gather.*(Ptrs, Mask, Src0)
@@ -5515,17 +5561,21 @@ void SelectionDAGBuilder::visitMaskedGather(const CallInst &I) {
   EVT VT = TLI.getValueType(DAG.getDataLayout(), I.getType());
   Align Alignment = I.getParamAlign(0).valueOrOne();
 
-  SDValue Root = DAG.getRoot();
+  SDValue Root = IsTrapping
+                     ? TLI.prepareVolatileOrAtomicLoad(getRoot(), sdl, DAG)
+                     : DAG.getRoot();
   SDValue Base;
   SDValue Index;
   SDValue Scale;
   bool UniformBase = getUniformBase(Ptr, Base, Index, Scale, this,
                                     I.getParent(), VT.getScalarStoreSize());
   unsigned AS = Ptr->getType()->getScalarType()->getPointerAddressSpace();
+  MachineMemOperand::Flags MMOFlags = MachineMemOperand::MOLoad;
+  if (IsTrapping)
+    MMOFlags |= MachineMemOperand::MOVolatile;
   MachineMemOperand *MMO = DAG.getMachineFunction().getMachineMemOperand(
-      MachinePointerInfo(AS), MachineMemOperand::MOLoad,
-      LocationSize::beforeOrAfterPointer(), Alignment,
-      MMOMetadata(I.getAAMetadata()));
+      MachinePointerInfo(AS), MMOFlags, LocationSize::beforeOrAfterPointer(),
+      Alignment, MMOMetadata(IsTrapping ? AAMDNodes() : I.getAAMetadata()));
 
   if (!UniformBase) {
     Base = DAG.getConstant(0, sdl, TLI.getPointerTy(DAG.getDataLayout()));
@@ -5546,7 +5596,10 @@ void SelectionDAGBuilder::visitMaskedGather(const CallInst &I) {
       DAG.getMaskedGather(DAG.getVTList(VT, MVT::Other), VT, sdl, Ops, MMO,
                           ISD::SIGNED_SCALED, ISD::NON_EXTLOAD);
 
-  PendingLoads.push_back(Gather.getValue(1));
+  if (IsTrapping)
+    DAG.setRoot(Gather.getValue(1));
+  else
+    PendingLoads.push_back(Gather.getValue(1));
   setValue(&I, Gather);
 }
 
@@ -8275,6 +8328,25 @@ void SelectionDAGBuilder::visitIntrinsicCall(const CallInst &I,
   case Intrinsic::seh_scope_end:
     // ignore
     return;
+  case Intrinsic::trapping_load:
+  case Intrinsic::trapping_store:
+  case Intrinsic::trapping_memcpy:
+  case Intrinsic::trapping_memmove:
+  case Intrinsic::trapping_memset:
+  case Intrinsic::trapping_sdiv:
+  case Intrinsic::trapping_udiv:
+  case Intrinsic::trapping_srem:
+  case Intrinsic::trapping_urem:
+  case Intrinsic::trapping_alloca_anchor:
+  case Intrinsic::trapping_barrier:
+  case Intrinsic::trapping_masked_load:
+  case Intrinsic::trapping_masked_store:
+  case Intrinsic::trapping_masked_gather:
+  case Intrinsic::trapping_masked_scatter:
+  case Intrinsic::trapping_masked_expandload:
+  case Intrinsic::trapping_masked_compressstore:
+    visitTrappingIntrinsic(I, static_cast<Intrinsic::ID>(Intrinsic));
+    return;
   case Intrinsic::experimental_stackmap:
     visitStackmap(I);
     return;
@@ -9389,6 +9461,187 @@ void SelectionDAGBuilder::visitVectorPredicationIntrinsic(
         DAG.getNode(Opcode, DL, VTs, {OpValues[0], OpValues[2], OpValues[3]});
     setValue(&VPIntrin, Result);
     break;
+  }
+  }
+}
+
+void SelectionDAGBuilder::visitTrappingIntrinsic(const CallBase &I,
+                                                 Intrinsic::ID ID) {
+  SDLoc sdl = getCurSDLoc();
+  const TargetLowering &TLI = DAG.getTargetLoweringInfo();
+
+  switch (ID) {
+  default:
+    llvm_unreachable("Unexpected trapping intrinsic");
+  case Intrinsic::trapping_alloca_anchor:
+  case Intrinsic::trapping_barrier:
+    // Anchor / barrier only exists to preserve trapping semantics through IR
+    // optimization without emitting any machine instructions.
+    return;
+  case Intrinsic::trapping_masked_load:
+    visitMaskedLoad(I, /*IsExpanding=*/false, /*IsTrapping=*/true);
+    return;
+  case Intrinsic::trapping_masked_expandload:
+    visitMaskedLoad(I, /*IsExpanding=*/true, /*IsTrapping=*/true);
+    return;
+  case Intrinsic::trapping_masked_store:
+    visitMaskedStore(I, /*IsCompressing=*/false, /*IsTrapping=*/true);
+    return;
+  case Intrinsic::trapping_masked_compressstore:
+    visitMaskedStore(I, /*IsCompressing=*/true, /*IsTrapping=*/true);
+    return;
+  case Intrinsic::trapping_masked_gather:
+    visitMaskedGather(I, /*IsTrapping=*/true);
+    return;
+  case Intrinsic::trapping_masked_scatter:
+    visitMaskedScatter(I, /*IsTrapping=*/true);
+    return;
+  case Intrinsic::trapping_load: {
+    const Value *SV = I.getArgOperand(0);
+    Type *Ty = I.getType();
+    SmallVector<EVT, 4> ValueVTs, MemVTs;
+    SmallVector<TypeSize, 4> Offsets;
+    ComputeValueVTs(TLI, DAG.getDataLayout(), Ty, ValueVTs, &MemVTs, &Offsets);
+    unsigned NumValues = ValueVTs.size();
+    if (NumValues == 0)
+      return;
+
+    SDValue Ptr = getValue(SV);
+
+    Align Alignment = I.getParamAlign(0).valueOrOne();
+    AAMDNodes AAInfo = I.getAAMetadata();
+    MachineMemOperand::Flags MMOFlags =
+        MachineMemOperand::MOLoad | MachineMemOperand::MOVolatile;
+
+    SDValue Root = TLI.prepareVolatileOrAtomicLoad(getRoot(), sdl, DAG);
+    SmallVector<SDValue, 4> Values(NumValues);
+    for (unsigned i = 0; i != NumValues; ++i) {
+      MachinePointerInfo PtrInfo =
+          !Offsets[i].isScalable() || Offsets[i].isZero()
+              ? MachinePointerInfo(SV, Offsets[i].getKnownMinValue())
+              : MachinePointerInfo();
+      SDValue A = DAG.getObjectPtrOffset(sdl, Ptr, Offsets[i]);
+      SDValue L = DAG.getLoad(MemVTs[i], sdl, Root, A, PtrInfo, Alignment,
+                              MMOFlags, MMOMetadata(AAInfo));
+      Root = L.getValue(1);
+      if (MemVTs[i] != ValueVTs[i])
+        L = DAG.getPtrExtOrTrunc(L, sdl, ValueVTs[i]);
+      Values[i] = L;
+    }
+    DAG.setRoot(Root);
+    setValue(&I, DAG.getNode(ISD::MERGE_VALUES, sdl, DAG.getVTList(ValueVTs),
+                             Values));
+    return;
+  }
+  case Intrinsic::trapping_store: {
+    const Value *SrcV = I.getArgOperand(0);
+    const Value *PtrV = I.getArgOperand(1);
+    SmallVector<EVT, 4> ValueVTs, MemVTs;
+    SmallVector<TypeSize, 4> Offsets;
+    ComputeValueVTs(TLI, DAG.getDataLayout(), SrcV->getType(), ValueVTs,
+                    &MemVTs, &Offsets);
+    unsigned NumValues = ValueVTs.size();
+    if (NumValues == 0)
+      return;
+
+    SDValue Src = getValue(SrcV);
+    SDValue Ptr = getValue(PtrV);
+    Align Alignment = I.getParamAlign(1).valueOrOne();
+    AAMDNodes AAInfo = I.getAAMetadata();
+    MachineMemOperand::Flags MMOFlags =
+        MachineMemOperand::MOStore | MachineMemOperand::MOVolatile;
+
+    SDValue Root = getRoot();
+    for (unsigned i = 0; i != NumValues; ++i) {
+      MachinePointerInfo PtrInfo =
+          !Offsets[i].isScalable() || Offsets[i].isZero()
+              ? MachinePointerInfo(PtrV, Offsets[i].getKnownMinValue())
+              : MachinePointerInfo();
+      SDValue A = DAG.getObjectPtrOffset(sdl, Ptr, Offsets[i]);
+      SDValue Val = SDValue(Src.getNode(), Src.getResNo() + i);
+      if (MemVTs[i] != ValueVTs[i])
+        Val = DAG.getPtrExtOrTrunc(Val, sdl, MemVTs[i]);
+      Root = DAG.getStore(Root, sdl, Val, A, PtrInfo, Alignment, MMOFlags,
+                          MMOMetadata(AAInfo));
+    }
+    DAG.setRoot(Root);
+    return;
+  }
+  case Intrinsic::trapping_memcpy: {
+    SDValue Dst = getValue(I.getArgOperand(0));
+    SDValue Src = getValue(I.getArgOperand(1));
+    SDValue Size = getValue(I.getArgOperand(2));
+    Align DstAlign = I.getParamAlign(0).valueOrOne();
+    Align SrcAlign = I.getParamAlign(1).valueOrOne();
+    SDValue MC = DAG.getMemcpy(
+        getRoot(), sdl, Dst, Src, Size, DstAlign, SrcAlign, /*isVol=*/true,
+        /*AlwaysInline=*/false, /*CI=*/nullptr, /*OverrideTailCall=*/false,
+        MachinePointerInfo(I.getArgOperand(0)),
+        MachinePointerInfo(I.getArgOperand(1)), I.getAAMetadata(), BatchAA);
+    DAG.setRoot(MC);
+    return;
+  }
+  case Intrinsic::trapping_memmove: {
+    SDValue Dst = getValue(I.getArgOperand(0));
+    SDValue Src = getValue(I.getArgOperand(1));
+    SDValue Size = getValue(I.getArgOperand(2));
+    Align DstAlign = I.getParamAlign(0).valueOrOne();
+    Align SrcAlign = I.getParamAlign(1).valueOrOne();
+    SDValue MM = DAG.getMemmove(
+        getRoot(), sdl, Dst, Src, Size, DstAlign, SrcAlign, /*isVol=*/true,
+        /*CI=*/nullptr, /*OverrideTailCall=*/false,
+        MachinePointerInfo(I.getArgOperand(0)),
+        MachinePointerInfo(I.getArgOperand(1)), I.getAAMetadata(), BatchAA);
+    DAG.setRoot(MM);
+    return;
+  }
+  case Intrinsic::trapping_memset: {
+    SDValue Dst = getValue(I.getArgOperand(0));
+    SDValue Val = getValue(I.getArgOperand(1));
+    SDValue Size = getValue(I.getArgOperand(2));
+    Align DstAlign = I.getParamAlign(0).valueOrOne();
+    SDValue MS = DAG.getMemset(
+        getRoot(), sdl, Dst, Val, Size, DstAlign, /*isVol=*/true,
+        /*AlwaysInline=*/false, /*CI=*/nullptr,
+        MachinePointerInfo(I.getArgOperand(0)), I.getAAMetadata());
+    DAG.setRoot(MS);
+    return;
+  }
+  case Intrinsic::trapping_sdiv:
+  case Intrinsic::trapping_udiv:
+  case Intrinsic::trapping_srem:
+  case Intrinsic::trapping_urem: {
+    unsigned Opc = ID == Intrinsic::trapping_sdiv   ? ISD::TRAPPING_SDIV
+                   : ID == Intrinsic::trapping_udiv ? ISD::TRAPPING_UDIV
+                   : ID == Intrinsic::trapping_srem ? ISD::TRAPPING_SREM
+                                                    : ISD::TRAPPING_UREM;
+    SDValue LHS = getValue(I.getArgOperand(0));
+    SDValue RHS = getValue(I.getArgOperand(1));
+    EVT VT = LHS.getValueType();
+    SDValue Chain = getRoot();
+    if (VT.isFixedLengthVector()) {
+      unsigned NumElts = VT.getVectorNumElements();
+      EVT EltVT = VT.getVectorElementType();
+      SmallVector<SDValue, 8> Elts;
+      Elts.reserve(NumElts);
+      for (unsigned i = 0; i != NumElts; ++i) {
+        SDValue Idx = DAG.getVectorIdxConstant(i, sdl);
+        SDValue L = DAG.getNode(ISD::EXTRACT_VECTOR_ELT, sdl, EltVT, LHS, Idx);
+        SDValue R = DAG.getNode(ISD::EXTRACT_VECTOR_ELT, sdl, EltVT, RHS, Idx);
+        SDValue Res = DAG.getNode(Opc, sdl, DAG.getVTList(EltVT, MVT::Other),
+                                  Chain, L, R);
+        Elts.push_back(Res.getValue(0));
+        Chain = Res.getValue(1);
+      }
+      DAG.setRoot(Chain);
+      setValue(&I, DAG.getBuildVector(VT, sdl, Elts));
+      return;
+    }
+    SDValue Res =
+        DAG.getNode(Opc, sdl, DAG.getVTList(VT, MVT::Other), Chain, LHS, RHS);
+    DAG.setRoot(Res.getValue(1));
+    setValue(&I, Res.getValue(0));
+    return;
   }
   }
 }

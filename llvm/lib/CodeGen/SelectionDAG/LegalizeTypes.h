@@ -327,6 +327,7 @@ private:
   SDValue PromoteIntRes_SimpleIntBinOp(SDNode *N);
   SDValue PromoteIntRes_ZExtIntBinOp(SDNode *N);
   SDValue PromoteIntRes_SExtIntBinOp(SDNode *N);
+  SDValue PromoteIntRes_TRAPPING_DIVREM(SDNode *N);
   SDValue PromoteIntRes_ZExtMaskedIntBinOp(SDNode *N);
   SDValue PromoteIntRes_SExtMaskedIntBinOp(SDNode *N);
   SDValue PromoteIntRes_SExtOrZExtIntBinOp(SDNode *N);
@@ -479,6 +480,7 @@ private:
   void ExpandIntRes_SREM              (SDNode *N, SDValue &Lo, SDValue &Hi);
   void ExpandIntRes_UDIV              (SDNode *N, SDValue &Lo, SDValue &Hi);
   void ExpandIntRes_UREM              (SDNode *N, SDValue &Lo, SDValue &Hi);
+  void ExpandIntRes_TRAPPING_DIVREM   (SDNode *N, SDValue &Lo, SDValue &Hi);
   void ExpandIntRes_ShiftThroughStack (SDNode *N, SDValue &Lo, SDValue &Hi);
   void ExpandIntRes_Shift             (SDNode *N, SDValue &Lo, SDValue &Hi);
 

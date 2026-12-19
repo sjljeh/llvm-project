@@ -271,6 +271,14 @@ enum NodeType {
   SREM,
   UREM,
 
+  /// Chained integer division/remainder nodes that may trap (e.g. divide by
+  /// zero or signed overflow under Windows /EHa / SEH).  Operands are
+  /// (Chain, LHS, RHS) and results are (Result, OutChain).
+  TRAPPING_SDIV,
+  TRAPPING_UDIV,
+  TRAPPING_SREM,
+  TRAPPING_UREM,
+
   /// SMUL_LOHI/UMUL_LOHI - Multiply two integers of type iN, producing
   /// a signed/unsigned value of type i[2*N], and return the full value as
   /// two results, each of type iN.

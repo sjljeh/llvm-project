@@ -1180,7 +1180,7 @@ def : Pat<(atomic_fence (timm), (timm)), (MB)>;
 //   bits  5-0: base operation code
 
 multiclass IEEEFP3Op<bits<6> base, string mnem, RegisterClass RC,
-                     SDNode OpNode, SchedWrite itin, bit isComm = 0> {
+                     SDPatternOperator OpNode, SchedWrite itin, bit isComm = 0> {
   let OutOperandList = (outs RC:$RC), InOperandList = (ins RC:$RA, RC:$RB),
       hasSideEffects = 0, mayRaiseFPException = 1 in {
     // Default CodeGen /su (normal rounding) keeps the canonical record name.
@@ -1280,11 +1280,11 @@ multiclass IEEEFP2OpV<bits<6> base, string mnem, RegisterClass DstRC,
 // Floats (S_floating)
 let Predicates = [HasFIX] in
 defm SQRTS : IEEEFP2OpSU<0x14, 0x0B, "sqrts", F4RC, F4RC,
-                         [(set F4RC:$RC, (fsqrt F4RC:$RB))], s_fsqrts>;
-defm ADDS  : IEEEFP3Op<0x00, "adds", F4RC, fadd, s_fadd, 1>;
-defm SUBS  : IEEEFP3Op<0x01, "subs", F4RC, fsub, s_fadd>;
-defm MULS  : IEEEFP3Op<0x02, "muls", F4RC, fmul, s_fmul, 1>;
-defm DIVS  : IEEEFP3Op<0x03, "divs", F4RC, fdiv, s_fdivs>;
+                         [(set F4RC:$RC, (any_fsqrt F4RC:$RB))], s_fsqrts>;
+defm ADDS  : IEEEFP3Op<0x00, "adds", F4RC, any_fadd, s_fadd, 1>;
+defm SUBS  : IEEEFP3Op<0x01, "subs", F4RC, any_fsub, s_fadd>;
+defm MULS  : IEEEFP3Op<0x02, "muls", F4RC, any_fmul, s_fmul, 1>;
+defm DIVS  : IEEEFP3Op<0x03, "divs", F4RC, any_fdiv, s_fdivs>;
 
 let isCodeGenOnly = 1, OutOperandList = (outs F4RC:$RC),
     InOperandList = (ins F4RC:$RA, F4RC:$RB), hasSideEffects = 0 in {
@@ -1298,11 +1298,11 @@ def CPYSNS : FPForm<0x17, 0x021, "cpysn $RA,$RB,$RC",
 // Doubles (T_floating)
 let Predicates = [HasFIX] in
 defm SQRTT : IEEEFP2OpSU<0x14, 0x2B, "sqrtt", F8RC, F8RC,
-                         [(set F8RC:$RC, (fsqrt F8RC:$RB))], s_fsqrtt>;
-defm ADDT  : IEEEFP3Op<0x20, "addt", F8RC, fadd, s_fadd, 1>;
-defm SUBT  : IEEEFP3Op<0x21, "subt", F8RC, fsub, s_fadd>;
-defm MULT  : IEEEFP3Op<0x22, "mult", F8RC, fmul, s_fmul, 1>;
-defm DIVT  : IEEEFP3Op<0x23, "divt", F8RC, fdiv, s_fdivt>;
+                         [(set F8RC:$RC, (any_fsqrt F8RC:$RB))], s_fsqrtt>;
+defm ADDT  : IEEEFP3Op<0x20, "addt", F8RC, any_fadd, s_fadd, 1>;
+defm SUBT  : IEEEFP3Op<0x21, "subt", F8RC, any_fsub, s_fadd>;
+defm MULT  : IEEEFP3Op<0x22, "mult", F8RC, any_fmul, s_fmul, 1>;
+defm DIVT  : IEEEFP3Op<0x23, "divt", F8RC, any_fdiv, s_fdivt>;
 
 let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F8RC:$RA, F8RC:$RB),
     hasSideEffects = 0 in {
@@ -1613,12 +1613,12 @@ defm CVTQT : IEEEFP2OpBase<0x3E, "cvtqt", F8RC, F8RC,
 defm CVTTQ : IEEEFP2OpV<0x2F, "cvttq", F8RC, F8RC,
                         [(set F8RC:$RC, (Alpha_cvttq F8RC:$RB))], s_fadd>;
 defm CVTTS : IEEEFP2OpSU<0x16, 0x2C, "cvtts", F4RC, F8RC,
-                         [(set F4RC:$RC, (fpround F8RC:$RB))], s_fadd>;
+                         [(set F4RC:$RC, (any_fpround F8RC:$RB))], s_fadd>;
 
 let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F4RC:$RB), RA = 31,
     mayRaiseFPException = 1 in {
 def CVTST      : FPForm<0x16, 0x6AC, "cvtst/s $RB,$RC",
-                        [(set F8RC:$RC, (fpextend F4RC:$RB))], s_fadd>;
+                        [(set F8RC:$RC, (any_fpextend F4RC:$RB))], s_fadd>;
 def CVTST_NONE : FPForm<0x16, 0x2AC, "cvtst $RB,$RC", [], s_fadd>;
 }
 let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F8RC:$RB), RA = 31 in {

@@ -603,6 +603,8 @@ class VectorType;
                               const ARMSubtarget *ST) const;
     SDValue LowerINSERT_VECTOR_ELT(SDValue Op, SelectionDAG &DAG) const;
     SDValue LowerDivRem(SDValue Op, SelectionDAG &DAG) const;
+    void LowerTrappingDivRem(SDNode *N, SelectionDAG &DAG,
+                             SmallVectorImpl<SDValue> &Results) const;
     SDValue LowerDIV_Windows(SDValue Op, SelectionDAG &DAG, bool Signed) const;
     void ExpandDIV_Windows(SDValue Op, SelectionDAG &DAG, bool Signed,
                            SmallVectorImpl<SDValue> &Results) const;
@@ -721,6 +723,9 @@ class VectorType;
                       SDValue &ARMcc, SelectionDAG &DAG, const SDLoc &dl) const;
     SDValue getVFPCmp(SDValue LHS, SDValue RHS, SelectionDAG &DAG,
                       const SDLoc &dl, bool Signaling = false) const;
+    std::pair<SDValue, SDValue>
+    getStrictVFPCmp(SDValue Chain, SDValue LHS, SDValue RHS, SelectionDAG &DAG,
+                    const SDLoc &dl, bool Signaling = false) const;
 
     SDValue OptimizeVFPBrcond(SDValue Op, SelectionDAG &DAG) const;
 

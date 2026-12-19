@@ -4166,6 +4166,67 @@ bool SelectionDAGLegalize::ExpandNode(SDNode *Node) {
     }
     break;
   }
+  case ISD::TRAPPING_SDIV:
+  case ISD::TRAPPING_UDIV:
+  case ISD::TRAPPING_SREM:
+  case ISD::TRAPPING_UREM: {
+    EVT VT = Node->getValueType(0);
+    SDValue Chain = Node->getOperand(0);
+    SDValue LHS = Node->getOperand(1);
+    SDValue RHS = Node->getOperand(2);
+    unsigned Opc = Node->getOpcode();
+    bool IsSigned = (Opc == ISD::TRAPPING_SDIV || Opc == ISD::TRAPPING_SREM);
+    bool IsRem = (Opc == ISD::TRAPPING_SREM || Opc == ISD::TRAPPING_UREM);
+    unsigned NonTrapOpc = Opc == ISD::TRAPPING_SDIV   ? ISD::SDIV
+                          : Opc == ISD::TRAPPING_UDIV ? ISD::UDIV
+                          : Opc == ISD::TRAPPING_SREM ? ISD::SREM
+                                                      : ISD::UREM;
+    unsigned DivOpc = IsSigned ? ISD::SDIV : ISD::UDIV;
+    unsigned DivRemOpc = IsSigned ? ISD::SDIVREM : ISD::UDIVREM;
+
+    auto Action = TLI.getOperationAction(NonTrapOpc, VT);
+    bool CanExpandWithoutLibCall =
+        TLI.isOperationLegalOrCustom(DivRemOpc, VT) ||
+        (IsRem && TLI.isOperationLegalOrCustom(DivOpc, VT));
+
+    // Only emit a chained libcall when the target actually lowers NonTrapOpc
+    // via a libcall, not when it expands via DIVREM or DIV + MUL + SUB.
+    if (Action == TargetLowering::LibCall ||
+        (Action == TargetLowering::Expand && !CanExpandWithoutLibCall)) {
+      RTLIB::Libcall LC = Opc == ISD::TRAPPING_SDIV   ? RTLIB::getSDIV(VT)
+                          : Opc == ISD::TRAPPING_UDIV ? RTLIB::getUDIV(VT)
+                          : Opc == ISD::TRAPPING_SREM ? RTLIB::getSREM(VT)
+                                                      : RTLIB::getUREM(VT);
+      if (LC != RTLIB::UNKNOWN_LIBCALL &&
+          DAG.getLibcalls().getLibcallImpl(LC) != RTLIB::Unsupported) {
+        TargetLowering::MakeLibCallOptions CallOptions;
+        CallOptions.setIsSigned(IsSigned);
+        auto [Res, OutChain] =
+            TLI.makeLibCall(DAG, LC, VT, {LHS, RHS}, CallOptions, dl, Chain);
+        Results.push_back(Res);
+        Results.push_back(OutChain);
+        break;
+      }
+    }
+
+    // If the target expands SREM/UREM via SDIV/UDIV and has Legal/Custom
+    // TRAPPING_{S,U}DIV, reuse it to preserve the chain and trap behavior.
+    unsigned TrapDivOpc = IsSigned ? ISD::TRAPPING_SDIV : ISD::TRAPPING_UDIV;
+    if (IsRem && Action == TargetLowering::Expand &&
+        TLI.isOperationLegalOrCustom(TrapDivOpc, VT)) {
+      SDValue Div = DAG.getNode(TrapDivOpc, dl, DAG.getVTList(VT, MVT::Other),
+                                Chain, LHS, RHS);
+      SDValue Mul = DAG.getNode(ISD::MUL, dl, VT, Div.getValue(0), RHS);
+      SDValue Rem = DAG.getNode(ISD::SUB, dl, VT, LHS, Mul);
+      Results.push_back(Rem);
+      Results.push_back(Div.getValue(1));
+      break;
+    }
+
+    Results.push_back(DAG.getNode(NonTrapOpc, dl, VT, LHS, RHS));
+    Results.push_back(Chain);
+    break;
+  }
   case ISD::MULHU:
   case ISD::MULHS: {
     unsigned ExpandOpcode =

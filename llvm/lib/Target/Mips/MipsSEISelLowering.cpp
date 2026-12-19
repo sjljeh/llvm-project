@@ -393,6 +393,18 @@ MipsSETargetLowering::MipsSETargetLowering(const MipsTargetMachine &TM,
     setOperationAction(ISD::SELECT_CC, MVT::i64, Expand);
   }
 
+  if (!Subtarget.hasMips32r6() && !Subtarget.inMicroMipsMode()) {
+    for (unsigned Opc : {ISD::TRAPPING_SDIV, ISD::TRAPPING_UDIV,
+                         ISD::TRAPPING_SREM, ISD::TRAPPING_UREM})
+      setOperationAction(Opc, MVT::i32, Legal);
+  }
+  if (Subtarget.isGP64bit() && !Subtarget.isR5900() &&
+      !Subtarget.hasMips64r6() && !Subtarget.inMicroMipsMode()) {
+    for (unsigned Opc : {ISD::TRAPPING_SDIV, ISD::TRAPPING_UDIV,
+                         ISD::TRAPPING_SREM, ISD::TRAPPING_UREM})
+      setOperationAction(Opc, MVT::i64, Legal);
+  }
+
   if (Subtarget.isR5900()) {
     // R5900 FPU does not support IEEE 754 special values (NaN, infinity). Use
     // custom lowering to decide per-instruction: hardware when nnan+ninf flags

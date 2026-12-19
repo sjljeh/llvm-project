@@ -293,6 +293,12 @@ X86TargetLowering::X86TargetLowering(const X86TargetMachine &TM,
     setOperationAction(ISD::UDIV, VT, Expand);
     setOperationAction(ISD::SREM, VT, Expand);
     setOperationAction(ISD::UREM, VT, Expand);
+    if (VT != MVT::i64 || Subtarget.is64Bit()) {
+      setOperationAction(ISD::TRAPPING_SDIV, VT, Legal);
+      setOperationAction(ISD::TRAPPING_UDIV, VT, Legal);
+      setOperationAction(ISD::TRAPPING_SREM, VT, Legal);
+      setOperationAction(ISD::TRAPPING_UREM, VT, Legal);
+    }
   }
 
   setOperationAction(ISD::BR_JT            , MVT::Other, Expand);

@@ -636,6 +636,34 @@ static bool isSehTryBegin(const CallBase &Call) {
   return isIntrinsic(Call, Intrinsic::seh_try_begin);
 }
 
+static bool isTrappingIntrinsic(const CallBase &Call) {
+  const Function *CF = Call.getCalledFunction();
+  if (!CF || !CF->isIntrinsic())
+    return false;
+  switch (CF->getIntrinsicID()) {
+  case Intrinsic::trapping_load:
+  case Intrinsic::trapping_store:
+  case Intrinsic::trapping_memcpy:
+  case Intrinsic::trapping_memmove:
+  case Intrinsic::trapping_memset:
+  case Intrinsic::trapping_sdiv:
+  case Intrinsic::trapping_udiv:
+  case Intrinsic::trapping_srem:
+  case Intrinsic::trapping_urem:
+  case Intrinsic::trapping_alloca_anchor:
+  case Intrinsic::trapping_barrier:
+  case Intrinsic::trapping_masked_load:
+  case Intrinsic::trapping_masked_store:
+  case Intrinsic::trapping_masked_gather:
+  case Intrinsic::trapping_masked_scatter:
+  case Intrinsic::trapping_masked_expandload:
+  case Intrinsic::trapping_masked_compressstore:
+    return true;
+  default:
+    return false;
+  }
+}
+
 // Calculate the state a call-site is in.
 int WinEHStateFnPassImpl::getStateForCall(
     DenseMap<BasicBlock *, ColorVector> &BlockColors, WinEHFuncInfo &FuncInfo,
@@ -657,14 +685,15 @@ int WinEHStateFnPassImpl::getStateForCall(
                      : State;
   }
 
-  // Nounwind calls (such as memory intrinsics) and inline asm cannot unwind
-  // via IR edges, but can still hardware-fault under asynchronous SEH or C++
-  // /EHa. Preserve the active explicit EH scope state for them, translating
-  // the generic -1 base state to this personality's base state (e.g. -2 for
-  // _except_handler4).
+  // Nounwind calls (such as memory intrinsics), inline asm, and explicit
+  // trapping intrinsics cannot unwind via IR edges when emitted as plain calls,
+  // but can still hardware-fault under asynchronous SEH or C++ /EHa. Preserve
+  // the active explicit EH scope state for them, translating the generic -1
+  // base state to this personality's base state (e.g. -2 for _except_handler4).
   bool IsAsynchEH = isAsynchronousEHPersonality(Personality) ||
                     usesAsynchronousEH(*Call.getFunction());
-  if (IsAsynchEH && (Call.doesNotThrow() || Call.isInlineAsm())) {
+  if (IsAsynchEH &&
+      (Call.doesNotThrow() || Call.isInlineAsm() || isTrappingIntrinsic(Call))) {
     if (auto It = FuncInfo.BlockToStateMap.find(Call.getParent());
         It != FuncInfo.BlockToStateMap.end())
       return It->second < 0

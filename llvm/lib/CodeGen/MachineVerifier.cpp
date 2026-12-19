@@ -935,8 +935,11 @@ void MachineVerifier::visitMachineBundleBefore(const MachineInstr *MI) {
       FirstTerminator = MI;
   } else if (FirstTerminator) {
     // For GlobalISel, G_INVOKE_REGION_START is a terminator that we allow to
-    // precede non-terminators.
-    if (FirstTerminator->getOpcode() != TargetOpcode::G_INVOKE_REGION_START) {
+    // precede non-terminators. EH_LABEL is a zero-byte metadata label that
+    // FuncletLayout may place after a faulting terminator (such as ARM32
+    // t__brkdiv0 or an indirect memory jump) to close its SEH IP range.
+    if (!MI->isEHLabel() &&
+        FirstTerminator->getOpcode() != TargetOpcode::G_INVOKE_REGION_START) {
       report("Non-terminator instruction after the first terminator", MI);
       OS << "First terminator was:\t" << *FirstTerminator;
     }

@@ -81,6 +81,7 @@ enum NodeType : unsigned {
   /// Integer / FP compare producing a predicate register in PR_NO0 (never p0).
   CMP,
   FCMP,
+  STRICT_FCMP,
 
   /// Predicated conditional branch: (chain, pred_reg, dest_bb) -> chain.
   BR_COND,
@@ -287,6 +288,7 @@ private:
   SDValue lowerBR_CC(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerSELECT_CC(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerSETCC(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerStrictFSETCC(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerVASTART(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerVAARG(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerDYNAMIC_STACKALLOC(SDValue Op, SelectionDAG &DAG) const;

@@ -6353,6 +6353,136 @@ void X86DAGToDAGISel::Select(SDNode *Node) {
     return;
   }
 
+  case ISD::TRAPPING_SDIV:
+  case ISD::TRAPPING_UDIV:
+  case ISD::TRAPPING_SREM:
+  case ISD::TRAPPING_UREM: {
+    SDValue InChain = Node->getOperand(0);
+    SDValue N0 = Node->getOperand(1);
+    SDValue N1 = Node->getOperand(2);
+
+    bool isSigned =
+        Opcode == ISD::TRAPPING_SDIV || Opcode == ISD::TRAPPING_SREM;
+    bool isRem =
+        Opcode == ISD::TRAPPING_SREM || Opcode == ISD::TRAPPING_UREM;
+
+    unsigned ROpc;
+    if (!isSigned) {
+      switch (NVT.SimpleTy) {
+      default: llvm_unreachable("Unsupported VT!");
+      case MVT::i8:  ROpc = X86::DIV8r;  break;
+      case MVT::i16: ROpc = X86::DIV16r; break;
+      case MVT::i32: ROpc = X86::DIV32r; break;
+      case MVT::i64: ROpc = X86::DIV64r; break;
+      }
+    } else {
+      switch (NVT.SimpleTy) {
+      default: llvm_unreachable("Unsupported VT!");
+      case MVT::i8:  ROpc = X86::IDIV8r;  break;
+      case MVT::i16: ROpc = X86::IDIV16r; break;
+      case MVT::i32: ROpc = X86::IDIV32r; break;
+      case MVT::i64: ROpc = X86::IDIV64r; break;
+      }
+    }
+
+    unsigned LoReg, HiReg, ClrReg;
+    unsigned SExtOpcode;
+    switch (NVT.SimpleTy) {
+    default: llvm_unreachable("Unsupported VT!");
+    case MVT::i8:
+      LoReg = X86::AL;  ClrReg = HiReg = X86::AH;
+      SExtOpcode = 0;
+      break;
+    case MVT::i16:
+      LoReg = X86::AX;  ClrReg = HiReg = X86::DX;
+      SExtOpcode = X86::CWD;
+      break;
+    case MVT::i32:
+      LoReg = X86::EAX; ClrReg = HiReg = X86::EDX;
+      SExtOpcode = X86::CDQ;
+      break;
+    case MVT::i64:
+      LoReg = X86::RAX; ClrReg = HiReg = X86::RDX;
+      SExtOpcode = X86::CQO;
+      break;
+    }
+
+    SDValue Chain = InChain;
+    SDValue InGlue;
+    if (NVT == MVT::i8) {
+      unsigned Opc = isSigned ? X86::MOVSX16rr8 : X86::MOVZX16rr8;
+      MachineSDNode *Move = CurDAG->getMachineNode(Opc, dl, MVT::i16, N0);
+      SDValue Copy =
+          CurDAG->getCopyToReg(Chain, dl, X86::AX, SDValue(Move, 0), SDValue());
+      Chain = Copy.getValue(0);
+      InGlue = Copy.getValue(1);
+    } else {
+      SDValue Copy = CurDAG->getCopyToReg(Chain, dl, LoReg, N0, SDValue());
+      Chain = Copy.getValue(0);
+      InGlue = Copy.getValue(1);
+      if (isSigned) {
+        InGlue = SDValue(
+            CurDAG->getMachineNode(SExtOpcode, dl, MVT::Glue, InGlue), 0);
+      } else {
+        SDVTList VTs = CurDAG->getVTList(MVT::i32, MVT::i32);
+        SDValue ClrNode =
+            SDValue(CurDAG->getMachineNode(X86::MOV32r0, dl, VTs, {}), 0);
+        switch (NVT.SimpleTy) {
+        case MVT::i16:
+          ClrNode = SDValue(
+              CurDAG->getMachineNode(
+                  TargetOpcode::EXTRACT_SUBREG, dl, MVT::i16, ClrNode,
+                  CurDAG->getTargetConstant(X86::sub_16bit, dl, MVT::i32)),
+              0);
+          break;
+        case MVT::i32:
+          break;
+        case MVT::i64:
+          ClrNode = SDValue(
+              CurDAG->getMachineNode(
+                  TargetOpcode::SUBREG_TO_REG, dl, MVT::i64, ClrNode,
+                  CurDAG->getTargetConstant(X86::sub_32bit, dl, MVT::i32)),
+              0);
+          break;
+        default:
+          llvm_unreachable("Unexpected division source");
+        }
+        SDValue CopyClr =
+            CurDAG->getCopyToReg(Chain, dl, ClrReg, ClrNode, InGlue);
+        Chain = CopyClr.getValue(0);
+        InGlue = CopyClr.getValue(1);
+      }
+    }
+
+    InGlue = SDValue(CurDAG->getMachineNode(ROpc, dl, MVT::Glue, N1, InGlue),
+                     0);
+
+    if (isRem && HiReg == X86::AH) {
+      if (!SDValue(Node, 0).use_empty()) {
+        SDValue AHCopy = CurDAG->getRegister(X86::AH, MVT::i8);
+        unsigned AHExtOpcode =
+            isSigned ? X86::MOVSX32rr8_NOREX : X86::MOVZX32rr8_NOREX;
+        SDNode *RNode = CurDAG->getMachineNode(AHExtOpcode, dl, MVT::i32,
+                                               MVT::Glue, AHCopy, InGlue);
+        SDValue Result(RNode, 0);
+        InGlue = SDValue(RNode, 1);
+        Result =
+            CurDAG->getTargetExtractSubreg(X86::sub_8bit, dl, MVT::i8, Result);
+        ReplaceUses(SDValue(Node, 0), Result);
+      }
+      SDValue ChainCopy =
+          CurDAG->getCopyFromReg(Chain, dl, LoReg, NVT, InGlue);
+      ReplaceUses(SDValue(Node, 1), ChainCopy.getValue(1));
+    } else {
+      unsigned ResReg = isRem ? HiReg : LoReg;
+      SDValue Result = CurDAG->getCopyFromReg(Chain, dl, ResReg, NVT, InGlue);
+      ReplaceUses(SDValue(Node, 0), Result.getValue(0));
+      ReplaceUses(SDValue(Node, 1), Result.getValue(1));
+    }
+    CurDAG->RemoveDeadNode(Node);
+    return;
+  }
+
   case ISD::SDIVREM:
   case ISD::UDIVREM: {
     SDValue N0 = Node->getOperand(0);

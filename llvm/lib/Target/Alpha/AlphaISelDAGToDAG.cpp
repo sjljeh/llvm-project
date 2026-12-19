@@ -824,130 +824,144 @@ void AlphaDAGToDAGISel::Select(SDNode *N) {
     break;
   }
 
-  case ISD::SETCC:
-    if (N->getOperand(0).getNode()->getValueType(0).isFloatingPoint()) {
-      ISD::CondCode CC = cast<CondCodeSDNode>(N->getOperand(2))->get();
-      SDValue LHS = N->getOperand(0);
-      SDValue RHS = N->getOperand(1);
+  case ISD::STRICT_FSETCC:
+  case ISD::STRICT_FSETCCS:
+  case ISD::SETCC: {
+    bool IsStrict = N->isStrictFPOpcode();
+    SDValue LHS = N->getOperand(IsStrict ? 1 : 0);
+    if (LHS.getValueType().isFloatingPoint()) {
+      SDValue Chain = IsStrict ? N->getOperand(0) : SDValue();
+      SDValue RHS = N->getOperand(IsStrict ? 2 : 1);
+      ISD::CondCode CC =
+          cast<CondCodeSDNode>(N->getOperand(IsStrict ? 3 : 2))->get();
+      if (CC == ISD::SETTRUE || CC == ISD::SETTRUE2 || CC == ISD::SETFALSE ||
+          CC == ISD::SETFALSE2) {
+        SDValue Res = SDValue(
+            CurDAG->getMachineNode(
+                Alpha::LDA, dl, MVT::i64,
+                getI64Imm(
+                    (CC == ISD::SETTRUE || CC == ISD::SETTRUE2) ? 1 : 0),
+                CurDAG->getRegister(Alpha::R31, MVT::i64)),
+            0);
+        if (IsStrict) {
+          ReplaceUses(SDValue(N, 0), Res);
+          ReplaceUses(SDValue(N, 1), Chain);
+          CurDAG->RemoveDeadNode(N);
+        } else {
+          ReplaceNode(N, Res.getNode());
+        }
+        return;
+      }
       bool IsF32 = LHS.getValueType() == MVT::f32;
       unsigned CmpEqOpc = IsF32 ? Alpha::CMPTEQs : Alpha::CMPTEQ;
       unsigned CmpLtOpc = IsF32 ? Alpha::CMPTLTs : Alpha::CMPTLT;
       unsigned CmpLeOpc = IsF32 ? Alpha::CMPTLEs : Alpha::CMPTLE;
       unsigned CmpUnOpc = IsF32 ? Alpha::CMPTUNs : Alpha::CMPTUN;
-      SDNode *cmp = nullptr;
 
+      auto MakeFP = [&](unsigned Opc, SDValue A, SDValue B) -> SDValue {
+        if (IsStrict) {
+          SDNode *M =
+              CurDAG->getMachineNode(Opc, dl, MVT::f64, MVT::Other, A, B, Chain);
+          Chain = SDValue(M, 1);
+          return SDValue(M, 0);
+        }
+        return SDValue(CurDAG->getMachineNode(Opc, dl, MVT::f64, A, B), 0);
+      };
+
+      SDValue Cmp;
       switch (CC) {
       default:
         LLVM_DEBUG(N->dump(CurDAG));
         llvm_unreachable("Unknown FP comparison!");
       case ISD::SETEQ:
       case ISD::SETOEQ:
-        cmp = CurDAG->getMachineNode(CmpEqOpc, dl, MVT::f64, LHS, RHS);
+        Cmp = MakeFP(CmpEqOpc, LHS, RHS);
         break;
       case ISD::SETUEQ: {
-        SDNode *Eq =
-            CurDAG->getMachineNode(CmpEqOpc, dl, MVT::f64, LHS, RHS);
-        SDNode *Un =
-            CurDAG->getMachineNode(CmpUnOpc, dl, MVT::f64, LHS, RHS);
-        cmp = CurDAG->getMachineNode(Alpha::ADDT, dl, MVT::f64, SDValue(Eq, 0),
-                                     SDValue(Un, 0));
+        SDValue Eq = MakeFP(CmpEqOpc, LHS, RHS);
+        SDValue Un = MakeFP(CmpUnOpc, LHS, RHS);
+        Cmp = MakeFP(Alpha::ADDT, Eq, Un);
         break;
       }
       case ISD::SETLT:
       case ISD::SETOLT:
-        cmp = CurDAG->getMachineNode(CmpLtOpc, dl, MVT::f64, LHS, RHS);
+        Cmp = MakeFP(CmpLtOpc, LHS, RHS);
         break;
       case ISD::SETULT: {
         // !(RHS <= LHS) == (LHS < RHS) || unordered
-        SDNode *Ge =
-            CurDAG->getMachineNode(CmpLeOpc, dl, MVT::f64, RHS, LHS);
-        cmp = CurDAG->getMachineNode(Alpha::CMPTEQ, dl, MVT::f64,
-                                     SDValue(Ge, 0),
-                                     CurDAG->getRegister(Alpha::F31, MVT::f64));
+        SDValue Ge = MakeFP(CmpLeOpc, RHS, LHS);
+        Cmp = MakeFP(Alpha::CMPTEQ, Ge,
+                     CurDAG->getRegister(Alpha::F31, MVT::f64));
         break;
       }
       case ISD::SETLE:
       case ISD::SETOLE:
-        cmp = CurDAG->getMachineNode(CmpLeOpc, dl, MVT::f64, LHS, RHS);
+        Cmp = MakeFP(CmpLeOpc, LHS, RHS);
         break;
       case ISD::SETULE: {
         // !(RHS < LHS) == (LHS <= RHS) || unordered
-        SDNode *Gt =
-            CurDAG->getMachineNode(CmpLtOpc, dl, MVT::f64, RHS, LHS);
-        cmp = CurDAG->getMachineNode(Alpha::CMPTEQ, dl, MVT::f64,
-                                     SDValue(Gt, 0),
-                                     CurDAG->getRegister(Alpha::F31, MVT::f64));
+        SDValue Gt = MakeFP(CmpLtOpc, RHS, LHS);
+        Cmp = MakeFP(Alpha::CMPTEQ, Gt,
+                     CurDAG->getRegister(Alpha::F31, MVT::f64));
         break;
       }
       case ISD::SETGT:
       case ISD::SETOGT:
-        cmp = CurDAG->getMachineNode(CmpLtOpc, dl, MVT::f64, RHS, LHS);
+        Cmp = MakeFP(CmpLtOpc, RHS, LHS);
         break;
       case ISD::SETUGT: {
         // !(LHS <= RHS) == (LHS > RHS) || unordered
-        SDNode *Le =
-            CurDAG->getMachineNode(CmpLeOpc, dl, MVT::f64, LHS, RHS);
-        cmp = CurDAG->getMachineNode(Alpha::CMPTEQ, dl, MVT::f64,
-                                     SDValue(Le, 0),
-                                     CurDAG->getRegister(Alpha::F31, MVT::f64));
+        SDValue Le = MakeFP(CmpLeOpc, LHS, RHS);
+        Cmp = MakeFP(Alpha::CMPTEQ, Le,
+                     CurDAG->getRegister(Alpha::F31, MVT::f64));
         break;
       }
       case ISD::SETGE:
       case ISD::SETOGE:
-        cmp = CurDAG->getMachineNode(CmpLeOpc, dl, MVT::f64, RHS, LHS);
+        Cmp = MakeFP(CmpLeOpc, RHS, LHS);
         break;
       case ISD::SETUGE: {
         // !(LHS < RHS) == (LHS >= RHS) || unordered
-        SDNode *Lt =
-            CurDAG->getMachineNode(CmpLtOpc, dl, MVT::f64, LHS, RHS);
-        cmp = CurDAG->getMachineNode(Alpha::CMPTEQ, dl, MVT::f64,
-                                     SDValue(Lt, 0),
-                                     CurDAG->getRegister(Alpha::F31, MVT::f64));
+        SDValue Lt = MakeFP(CmpLtOpc, LHS, RHS);
+        Cmp = MakeFP(Alpha::CMPTEQ, Lt,
+                     CurDAG->getRegister(Alpha::F31, MVT::f64));
         break;
       }
       case ISD::SETONE: {
         // Ordered not-equal: (LHS < RHS) || (RHS < LHS); false on NaN.
-        SDNode *Lt1 =
-            CurDAG->getMachineNode(CmpLtOpc, dl, MVT::f64, LHS, RHS);
-        SDNode *Lt2 =
-            CurDAG->getMachineNode(CmpLtOpc, dl, MVT::f64, RHS, LHS);
-        cmp = CurDAG->getMachineNode(Alpha::ADDT, dl, MVT::f64, SDValue(Lt1, 0),
-                                     SDValue(Lt2, 0));
+        SDValue Lt1 = MakeFP(CmpLtOpc, LHS, RHS);
+        SDValue Lt2 = MakeFP(CmpLtOpc, RHS, LHS);
+        Cmp = MakeFP(Alpha::ADDT, Lt1, Lt2);
         break;
       }
       case ISD::SETNE:
       case ISD::SETUNE: {
         // !(LHS == RHS) is true on both unequal ordered values and NaN.
-        SDNode *Eq =
-            CurDAG->getMachineNode(CmpEqOpc, dl, MVT::f64, LHS, RHS);
-        cmp = CurDAG->getMachineNode(Alpha::CMPTEQ, dl, MVT::f64,
-                                     SDValue(Eq, 0),
-                                     CurDAG->getRegister(Alpha::F31, MVT::f64));
+        SDValue Eq = MakeFP(CmpEqOpc, LHS, RHS);
+        Cmp = MakeFP(Alpha::CMPTEQ, Eq,
+                     CurDAG->getRegister(Alpha::F31, MVT::f64));
         break;
       }
       case ISD::SETO: {
-        SDNode *Un =
-            CurDAG->getMachineNode(CmpUnOpc, dl, MVT::f64, LHS, RHS);
-        cmp = CurDAG->getMachineNode(Alpha::CMPTEQ, dl, MVT::f64,
-                                     SDValue(Un, 0),
-                                     CurDAG->getRegister(Alpha::F31, MVT::f64));
+        SDValue Un = MakeFP(CmpUnOpc, LHS, RHS);
+        Cmp = MakeFP(Alpha::CMPTEQ, Un,
+                     CurDAG->getRegister(Alpha::F31, MVT::f64));
         break;
       }
       case ISD::SETUO:
-        cmp = CurDAG->getMachineNode(CmpUnOpc, dl, MVT::f64, LHS, RHS);
+        Cmp = MakeFP(CmpUnOpc, LHS, RHS);
         break;
       }
 
       SDValue IntCmp;
       if (Subtarget->hasFIX()) {
         IntCmp = SDValue(
-            CurDAG->getMachineNode(Alpha::FTOIT, dl, MVT::i64, SDValue(cmp, 0)),
-            0);
+            CurDAG->getMachineNode(Alpha::FTOIT, dl, MVT::i64, Cmp), 0);
       } else {
         int FI = MF->getFrameInfo().CreateStackObject(8, Align(8), false);
         SDValue TFI = CurDAG->getTargetFrameIndex(FI, MVT::i32);
         SDValue Zero = CurDAG->getRegister(Alpha::R31, MVT::i64);
-        SDValue StOps[] = {SDValue(cmp, 0), TFI, Zero, CurDAG->getEntryNode()};
+        SDValue StOps[] = {Cmp, TFI, Zero, CurDAG->getEntryNode()};
         SDValue St = SDValue(
             CurDAG->getMachineNode(Alpha::STT, dl, MVT::Other, StOps), 0);
         IntCmp = SDValue(
@@ -955,12 +969,20 @@ void AlphaDAGToDAGISel::Select(SDNode *N) {
                                    Zero, St),
             0);
       }
-      ReplaceNode(N, CurDAG->getMachineNode(
-                         Alpha::CMPULT, dl, MVT::i64,
-                         CurDAG->getRegister(Alpha::R31, MVT::i64), IntCmp));
+      SDNode *Res = CurDAG->getMachineNode(
+          Alpha::CMPULT, dl, MVT::i64,
+          CurDAG->getRegister(Alpha::R31, MVT::i64), IntCmp);
+      if (IsStrict) {
+        ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
+        ReplaceUses(SDValue(N, 1), Chain);
+        CurDAG->RemoveDeadNode(N);
+      } else {
+        ReplaceNode(N, Res);
+      }
       return;
     }
     break;
+  }
 
   case ISD::AND: {
     ConstantSDNode* SC = NULL;

@@ -1057,13 +1057,89 @@ def int_eh_recoverfp : DefaultAttrsIntrinsic<[llvm_ptr_ty],
 //    caused by HW exceptions under option -EHa.
 //  calls/invokes to these intrinsics will be discarded during a codegen pass
 //   after EH tables are generated
-def int_seh_try_begin : Intrinsic<[], [], [IntrWriteMem, IntrWillReturn]>;
-def int_seh_try_end : Intrinsic<[], [], [IntrWriteMem, IntrWillReturn]>;
-def int_seh_scope_begin : Intrinsic<[], [], [IntrWriteMem, IntrWillReturn]>;
-def int_seh_scope_end : Intrinsic<[], [], [IntrWriteMem, IntrWillReturn]>;
+def int_seh_try_begin : Intrinsic<[], [], [IntrWriteMem]>;
+def int_seh_try_end : Intrinsic<[], [], [IntrWriteMem]>;
+def int_seh_scope_begin : Intrinsic<[], [], [IntrWriteMem]>;
+def int_seh_scope_end : Intrinsic<[], [], [IntrWriteMem]>;
 
 // Unwind to a local SEH catchpad and continue execution in the current frame.
 def int_seh_localunwind : Intrinsic<[], [], [IntrNoReturn]>;
+
+//===----------- Asynchronous-EH / Trapping Operation Intrinsics ----------===//
+//
+// Explicit trapping memory and integer-division intrinsics for asynchronous
+// hardware-exception models (such as Windows /EHa and SEH __try).  These use
+// Intrinsic<...> rather than DefaultAttrsIntrinsic<...> so they omit both
+// IntrNoUnwind (mayThrow() == true) and IntrWillReturn (!willReturn()), making
+// every standard IR optimization pass preserve their trapping side effects by
+// default while allowing sound, opt-in optimizations in selected passes.
+
+def int_trapping_load
+    : Intrinsic<[llvm_any_ty], [llvm_anyptr_ty],
+                [Throws, IntrReadMem, NoCapture<ArgIndex<0>>]>;
+def int_trapping_store
+    : Intrinsic<[], [llvm_any_ty, llvm_anyptr_ty],
+                [Throws, NoCapture<ArgIndex<1>>]>;
+def int_trapping_memcpy
+    : Intrinsic<[], [llvm_anyptr_ty, llvm_anyptr_ty, llvm_anyint_ty],
+                [Throws, NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>]>;
+def int_trapping_memmove
+    : Intrinsic<[], [llvm_anyptr_ty, llvm_anyptr_ty, llvm_anyint_ty],
+                [Throws, NoCapture<ArgIndex<0>>, NoCapture<ArgIndex<1>>]>;
+def int_trapping_memset
+    : Intrinsic<[], [llvm_anyptr_ty, llvm_i8_ty, llvm_anyint_ty],
+                [Throws, NoCapture<ArgIndex<0>>]>;
+def int_trapping_sdiv
+    : Intrinsic<[llvm_anyint_ty], [LLVMMatchType<0>, LLVMMatchType<0>],
+                [Throws, IntrReadMem]>;
+def int_trapping_udiv
+    : Intrinsic<[llvm_anyint_ty], [LLVMMatchType<0>, LLVMMatchType<0>],
+                [Throws, IntrReadMem]>;
+def int_trapping_srem
+    : Intrinsic<[llvm_anyint_ty], [LLVMMatchType<0>, LLVMMatchType<0>],
+                [Throws, IntrReadMem]>;
+def int_trapping_urem
+    : Intrinsic<[llvm_anyint_ty], [LLVMMatchType<0>, LLVMMatchType<0>],
+                [Throws, IntrReadMem]>;
+// Keeps a potentially stack-overflow-trapping dynamic alloca alive through IR
+// optimization without emitting any machine instructions.
+def int_trapping_alloca_anchor
+    : Intrinsic<[], [llvm_anyptr_ty],
+                [Throws, IntrReadMem, NoCapture<ArgIndex<0>>]>;
+// Zero-codegen barrier marking a potentially trapping operation (such as a
+// strictfp constrained FP op, volatile/atomic access, or va_arg) as observable
+// and potentially unwinding to IR passes without emitting machine instructions.
+def int_trapping_barrier : Intrinsic<[], [], [Throws]>;
+def int_trapping_masked_load
+    : Intrinsic<[llvm_anyvector_ty],
+                [llvm_anyptr_ty, LLVMScalarOrSameVectorWidth<0, llvm_i1_ty>,
+                 LLVMMatchType<0>],
+                [Throws, IntrReadMem, NoCapture<ArgIndex<0>>]>;
+def int_trapping_masked_store
+    : Intrinsic<[],
+                [llvm_anyvector_ty, llvm_anyptr_ty,
+                 LLVMScalarOrSameVectorWidth<0, llvm_i1_ty>],
+                [Throws, NoCapture<ArgIndex<1>>]>;
+def int_trapping_masked_gather
+    : Intrinsic<[llvm_anyvector_ty],
+                [llvm_anyptr_same_width_ty<0>,
+                 LLVMScalarOrSameVectorWidth<0, llvm_i1_ty>, LLVMMatchType<0>],
+                [Throws, IntrReadMem]>;
+def int_trapping_masked_scatter
+    : Intrinsic<[],
+                [llvm_anyvector_ty, llvm_anyptr_same_width_ty<0>,
+                 LLVMScalarOrSameVectorWidth<0, llvm_i1_ty>],
+                [Throws]>;
+def int_trapping_masked_expandload
+    : Intrinsic<[llvm_anyvector_ty],
+                [llvm_anyptr_ty, LLVMScalarOrSameVectorWidth<0, llvm_i1_ty>,
+                 LLVMMatchType<0>],
+                [Throws, IntrReadMem, NoCapture<ArgIndex<0>>]>;
+def int_trapping_masked_compressstore
+    : Intrinsic<[],
+                [llvm_anyvector_ty, llvm_anyptr_ty,
+                 LLVMScalarOrSameVectorWidth<0, llvm_i1_ty>],
+                [Throws, NoCapture<ArgIndex<1>>]>;
 
 // Note: we treat stacksave/stackrestore as writemem because we don't otherwise
 // model their dependencies on allocas.

@@ -168,6 +168,55 @@ static void copyMetadataForScalarizedStore(StoreInst &Dest,
       ByteOffset);
 }
 
+static Instruction *createScalarizedLoad(IRBuilder<> &Builder, Type *Ty,
+                                         Value *Ptr, Align Alignment,
+                                         CallInst *CI, bool IsTrapping,
+                                         const DataLayout &DL,
+                                         unsigned SourcePtrOperand,
+                                         std::optional<size_t> ByteOffset,
+                                         const Twine &Name = "") {
+  if (IsTrapping) {
+    SmallVector<OperandBundleDef, 1> Bundles;
+    CI->getOperandBundlesAsDefs(Bundles);
+    Function *Fn = Intrinsic::getOrInsertDeclaration(
+        CI->getModule(), Intrinsic::trapping_load, {Ty, Ptr->getType()});
+    CallInst *Load = Builder.CreateCall(Fn, {Ptr}, Bundles, Name);
+    Load->addParamAttr(0,
+                       Attribute::getWithAlignment(CI->getContext(), Alignment));
+    return Load;
+  }
+  LoadInst *Load = Builder.CreateAlignedLoad(Ty, Ptr, Alignment, Name);
+  copyMetadataForScalarizedLoad(*Load, *CI, DL, SourcePtrOperand, ByteOffset);
+  return Load;
+}
+
+static Instruction *createScalarizedStore(IRBuilder<> &Builder, Value *Val,
+                                          Value *Ptr, Align Alignment,
+                                          CallInst *CI, bool IsTrapping,
+                                          const DataLayout &DL,
+                                          unsigned SourcePtrOperand,
+                                          std::optional<size_t> ByteOffset,
+                                          bool CopyDIAssignID = false) {
+  if (IsTrapping) {
+    SmallVector<OperandBundleDef, 1> Bundles;
+    CI->getOperandBundlesAsDefs(Bundles);
+    Function *Fn = Intrinsic::getOrInsertDeclaration(
+        CI->getModule(), Intrinsic::trapping_store,
+        {Val->getType(), Ptr->getType()});
+    CallInst *Store = Builder.CreateCall(Fn, {Val, Ptr}, Bundles);
+    Store->addParamAttr(
+        1, Attribute::getWithAlignment(CI->getContext(), Alignment));
+    if (CopyDIAssignID)
+      Store->copyMetadata(*CI, LLVMContext::MD_DIAssignID);
+    return Store;
+  }
+  StoreInst *Store = Builder.CreateAlignedStore(Val, Ptr, Alignment);
+  copyMetadataForScalarizedStore(*Store, *CI, DL, SourcePtrOperand, ByteOffset);
+  if (CopyDIAssignID)
+    Store->copyMetadata(*CI, LLVMContext::MD_DIAssignID);
+  return Store;
+}
+
 // Translate a masked load intrinsic like
 // <16 x i32 > @llvm.masked.load( <16 x i32>* %addr,
 //                               <16 x i1> %mask, <16 x i32> %passthru)
@@ -202,7 +251,7 @@ static void copyMetadataForScalarizedStore(StoreInst &Dest,
 //
 static void scalarizeMaskedLoad(const DataLayout &DL, bool HasBranchDivergence,
                                 CallInst *CI, DomTreeUpdater *DTU,
-                                bool &ModifiedDT) {
+                                bool &ModifiedDT, bool IsTrapping = false) {
   Value *Ptr = CI->getArgOperand(0);
   Value *Mask = CI->getArgOperand(1);
   Value *Src0 = CI->getArgOperand(2);
@@ -218,9 +267,9 @@ static void scalarizeMaskedLoad(const DataLayout &DL, bool HasBranchDivergence,
 
   // Short-cut if the mask is all-true.
   if (isa<Constant>(Mask) && cast<Constant>(Mask)->isAllOnesValue()) {
-    LoadInst *NewI = Builder.CreateAlignedLoad(VecType, Ptr, AlignVal);
-    copyMetadataForScalarizedLoad(*NewI, *CI, DL, /*SourcePtrOperand=*/0,
-                                  std::nullopt);
+    Instruction *NewI = createScalarizedLoad(
+        Builder, VecType, Ptr, AlignVal, CI, IsTrapping, DL,
+        /*SourcePtrOperand=*/0, std::nullopt);
     NewI->takeName(CI);
     CI->replaceAllUsesWith(NewI);
     CI->eraseFromParent();
@@ -239,10 +288,12 @@ static void scalarizeMaskedLoad(const DataLayout &DL, bool HasBranchDivergence,
     for (unsigned Idx = 0; Idx < VectorWidth; ++Idx) {
       if (cast<Constant>(Mask)->getAggregateElement(Idx)->isNullValue())
         continue;
-      Value *Gep = Builder.CreateConstInBoundsGEP1_32(EltTy, Ptr, Idx);
-      LoadInst *Load = Builder.CreateAlignedLoad(EltTy, Gep, AdjustedAlignVal);
-      copyMetadataForScalarizedLoad(
-          *Load, *CI, DL, /*SourcePtrOperand=*/0,
+      Value *Gep = IsTrapping
+                       ? Builder.CreateConstGEP1_32(EltTy, Ptr, Idx)
+                       : Builder.CreateConstInBoundsGEP1_32(EltTy, Ptr, Idx);
+      Instruction *Load = createScalarizedLoad(
+          Builder, EltTy, Gep, AdjustedAlignVal, CI, IsTrapping, DL,
+          /*SourcePtrOperand=*/0,
           Idx * DL.getTypeAllocSize(EltTy).getFixedValue());
       VResult = Builder.CreateInsertElement(VResult, Load, Idx);
     }
@@ -268,10 +319,9 @@ static void scalarizeMaskedLoad(const DataLayout &DL, bool HasBranchDivergence,
     BasicBlock *CondBlock = ThenTerm->getParent();
     CondBlock->setName("cond.load");
     Builder.SetInsertPoint(CondBlock->getTerminator());
-    LoadInst *Load = Builder.CreateAlignedLoad(VecType, Ptr, AlignVal,
-                                               CI->getName() + ".cond.load");
-    copyMetadataForScalarizedLoad(*Load, *CI, DL, /*SourcePtrOperand=*/0,
-                                  std::nullopt);
+    Instruction *Load = createScalarizedLoad(
+        Builder, VecType, Ptr, AlignVal, CI, IsTrapping, DL,
+        /*SourcePtrOperand=*/0, std::nullopt, CI->getName() + ".cond.load");
 
     BasicBlock *PostLoad = ThenTerm->getSuccessor(0);
     Builder.SetInsertPoint(PostLoad->begin());
@@ -332,10 +382,12 @@ static void scalarizeMaskedLoad(const DataLayout &DL, bool HasBranchDivergence,
     CondBlock->setName("cond.load");
 
     Builder.SetInsertPoint(CondBlock->getTerminator());
-    Value *Gep = Builder.CreateConstInBoundsGEP1_32(EltTy, Ptr, Idx);
-    LoadInst *Load = Builder.CreateAlignedLoad(EltTy, Gep, AdjustedAlignVal);
-    copyMetadataForScalarizedLoad(
-        *Load, *CI, DL, /*SourcePtrOperand=*/0,
+    Value *Gep = IsTrapping
+                     ? Builder.CreateConstGEP1_32(EltTy, Ptr, Idx)
+                     : Builder.CreateConstInBoundsGEP1_32(EltTy, Ptr, Idx);
+    Instruction *Load = createScalarizedLoad(
+        Builder, EltTy, Gep, AdjustedAlignVal, CI, IsTrapping, DL,
+        /*SourcePtrOperand=*/0,
         Idx * DL.getTypeAllocSize(EltTy).getFixedValue());
     Value *NewVResult = Builder.CreateInsertElement(VResult, Load, Idx);
 
@@ -387,7 +439,7 @@ static void scalarizeMaskedLoad(const DataLayout &DL, bool HasBranchDivergence,
 //   . . .
 static void scalarizeMaskedStore(const DataLayout &DL, bool HasBranchDivergence,
                                  CallInst *CI, DomTreeUpdater *DTU,
-                                 bool &ModifiedDT) {
+                                 bool &ModifiedDT, bool IsTrapping = false) {
   Value *Src = CI->getArgOperand(0);
   Value *Ptr = CI->getArgOperand(1);
   Value *Mask = CI->getArgOperand(2);
@@ -402,12 +454,10 @@ static void scalarizeMaskedStore(const DataLayout &DL, bool HasBranchDivergence,
 
   // Short-cut if the mask is all-true.
   if (isa<Constant>(Mask) && cast<Constant>(Mask)->isAllOnesValue()) {
-    StoreInst *Store = Builder.CreateAlignedStore(Src, Ptr, AlignVal);
+    Instruction *Store = createScalarizedStore(
+        Builder, Src, Ptr, AlignVal, CI, IsTrapping, DL,
+        /*SourcePtrOperand=*/1, std::nullopt, /*CopyDIAssignID=*/true);
     Store->takeName(CI);
-    copyMetadataForScalarizedStore(*Store, *CI, DL, /*SourcePtrOperand=*/1,
-                                   std::nullopt);
-    // This is a one-to-one replacement, so the assignment link remains valid.
-    Store->copyMetadata(*CI, LLVMContext::MD_DIAssignID);
     CI->eraseFromParent();
     return;
   }
@@ -422,12 +472,12 @@ static void scalarizeMaskedStore(const DataLayout &DL, bool HasBranchDivergence,
       if (cast<Constant>(Mask)->getAggregateElement(Idx)->isNullValue())
         continue;
       Value *OneElt = Builder.CreateExtractElement(Src, Idx);
-      Value *Gep = Builder.CreateConstInBoundsGEP1_32(EltTy, Ptr, Idx);
-      StoreInst *Store =
-          Builder.CreateAlignedStore(OneElt, Gep, AdjustedAlignVal);
-      copyMetadataForScalarizedStore(
-          *Store, *CI, DL, /*SourcePtrOperand=*/1,
-          Idx * DL.getTypeAllocSize(EltTy).getFixedValue());
+      Value *Gep = IsTrapping
+                       ? Builder.CreateConstGEP1_32(EltTy, Ptr, Idx)
+                       : Builder.CreateConstInBoundsGEP1_32(EltTy, Ptr, Idx);
+      createScalarizedStore(Builder, OneElt, Gep, AdjustedAlignVal, CI,
+                            IsTrapping, DL, /*SourcePtrOperand=*/1,
+                            Idx * DL.getTypeAllocSize(EltTy).getFixedValue());
     }
     CI->eraseFromParent();
     return;
@@ -450,12 +500,10 @@ static void scalarizeMaskedStore(const DataLayout &DL, bool HasBranchDivergence,
     CondBlock->setName("cond.store");
     Builder.SetInsertPoint(CondBlock->getTerminator());
 
-    StoreInst *Store = Builder.CreateAlignedStore(Src, Ptr, AlignVal);
+    Instruction *Store = createScalarizedStore(
+        Builder, Src, Ptr, AlignVal, CI, IsTrapping, DL,
+        /*SourcePtrOperand=*/1, std::nullopt, /*CopyDIAssignID=*/true);
     Store->takeName(CI);
-    copyMetadataForScalarizedStore(*Store, *CI, DL, /*SourcePtrOperand=*/1,
-                                   std::nullopt);
-    // This is a one-to-one replacement, so the assignment link remains valid.
-    Store->copyMetadata(*CI, LLVMContext::MD_DIAssignID);
 
     CI->eraseFromParent();
     ModifiedDT = true;
@@ -510,12 +558,12 @@ static void scalarizeMaskedStore(const DataLayout &DL, bool HasBranchDivergence,
 
     Builder.SetInsertPoint(CondBlock->getTerminator());
     Value *OneElt = Builder.CreateExtractElement(Src, Idx);
-    Value *Gep = Builder.CreateConstInBoundsGEP1_32(EltTy, Ptr, Idx);
-    StoreInst *Store =
-        Builder.CreateAlignedStore(OneElt, Gep, AdjustedAlignVal);
-    copyMetadataForScalarizedStore(
-        *Store, *CI, DL, /*SourcePtrOperand=*/1,
-        Idx * DL.getTypeAllocSize(EltTy).getFixedValue());
+    Value *Gep = IsTrapping
+                     ? Builder.CreateConstGEP1_32(EltTy, Ptr, Idx)
+                     : Builder.CreateConstInBoundsGEP1_32(EltTy, Ptr, Idx);
+    createScalarizedStore(Builder, OneElt, Gep, AdjustedAlignVal, CI,
+                          IsTrapping, DL, /*SourcePtrOperand=*/1,
+                          Idx * DL.getTypeAllocSize(EltTy).getFixedValue());
 
     // Create "else" block, fill it in the next iteration
     BasicBlock *NewIfBlock = ThenTerm->getSuccessor(0);
@@ -559,7 +607,8 @@ static void scalarizeMaskedStore(const DataLayout &DL, bool HasBranchDivergence,
 // ret <16 x i32> %Result
 static void scalarizeMaskedGather(const DataLayout &DL,
                                   bool HasBranchDivergence, CallInst *CI,
-                                  DomTreeUpdater *DTU, bool &ModifiedDT) {
+                                  DomTreeUpdater *DTU, bool &ModifiedDT,
+                                  bool IsTrapping = false) {
   Value *Ptrs = CI->getArgOperand(0);
   Value *Mask = CI->getArgOperand(1);
   Value *Src0 = CI->getArgOperand(2);
@@ -582,10 +631,9 @@ static void scalarizeMaskedGather(const DataLayout &DL,
       if (cast<Constant>(Mask)->getAggregateElement(Idx)->isNullValue())
         continue;
       Value *Ptr = Builder.CreateExtractElement(Ptrs, Idx, "Ptr" + Twine(Idx));
-      LoadInst *Load =
-          Builder.CreateAlignedLoad(EltTy, Ptr, AlignVal, "Load" + Twine(Idx));
-      copyMetadataForScalarizedLoad(*Load, *CI, DL, /*SourcePtrOperand=*/0,
-                                    /*ByteOffset=*/0);
+      Instruction *Load = createScalarizedLoad(
+          Builder, EltTy, Ptr, AlignVal, CI, IsTrapping, DL,
+          /*SourcePtrOperand=*/0, /*ByteOffset=*/0, "Load" + Twine(Idx));
       VResult =
           Builder.CreateInsertElement(VResult, Load, Idx, "Res" + Twine(Idx));
     }
@@ -643,10 +691,9 @@ static void scalarizeMaskedGather(const DataLayout &DL,
 
     Builder.SetInsertPoint(CondBlock->getTerminator());
     Value *Ptr = Builder.CreateExtractElement(Ptrs, Idx, "Ptr" + Twine(Idx));
-    LoadInst *Load =
-        Builder.CreateAlignedLoad(EltTy, Ptr, AlignVal, "Load" + Twine(Idx));
-    copyMetadataForScalarizedLoad(*Load, *CI, DL, /*SourcePtrOperand=*/0,
-                                  /*ByteOffset=*/0);
+    Instruction *Load = createScalarizedLoad(
+        Builder, EltTy, Ptr, AlignVal, CI, IsTrapping, DL,
+        /*SourcePtrOperand=*/0, /*ByteOffset=*/0, "Load" + Twine(Idx));
     Value *NewVResult =
         Builder.CreateInsertElement(VResult, Load, Idx, "Res" + Twine(Idx));
 
@@ -698,7 +745,8 @@ static void scalarizeMaskedGather(const DataLayout &DL,
 //   . . .
 static void scalarizeMaskedScatter(const DataLayout &DL,
                                    bool HasBranchDivergence, CallInst *CI,
-                                   DomTreeUpdater *DTU, bool &ModifiedDT) {
+                                   DomTreeUpdater *DTU, bool &ModifiedDT,
+                                   bool IsTrapping = false) {
   Value *Src = CI->getArgOperand(0);
   Value *Ptrs = CI->getArgOperand(1);
   Value *Mask = CI->getArgOperand(2);
@@ -724,10 +772,8 @@ static void scalarizeMaskedScatter(const DataLayout &DL,
       Value *OneElt =
           Builder.CreateExtractElement(Src, Idx, "Elt" + Twine(Idx));
       Value *Ptr = Builder.CreateExtractElement(Ptrs, Idx, "Ptr" + Twine(Idx));
-      StoreInst *Store = Builder.CreateAlignedStore(OneElt, Ptr, AlignVal);
-      copyMetadataForScalarizedStore(*Store, *CI, DL,
-                                     /*SourcePtrOperand=*/1,
-                                     /*ByteOffset=*/0);
+      createScalarizedStore(Builder, OneElt, Ptr, AlignVal, CI, IsTrapping, DL,
+                            /*SourcePtrOperand=*/1, /*ByteOffset=*/0);
     }
     CI->eraseFromParent();
     return;
@@ -781,10 +827,8 @@ static void scalarizeMaskedScatter(const DataLayout &DL,
     Builder.SetInsertPoint(CondBlock->getTerminator());
     Value *OneElt = Builder.CreateExtractElement(Src, Idx, "Elt" + Twine(Idx));
     Value *Ptr = Builder.CreateExtractElement(Ptrs, Idx, "Ptr" + Twine(Idx));
-    StoreInst *Store = Builder.CreateAlignedStore(OneElt, Ptr, AlignVal);
-    copyMetadataForScalarizedStore(*Store, *CI, DL,
-                                   /*SourcePtrOperand=*/1,
-                                   /*ByteOffset=*/0);
+    createScalarizedStore(Builder, OneElt, Ptr, AlignVal, CI, IsTrapping, DL,
+                          /*SourcePtrOperand=*/1, /*ByteOffset=*/0);
 
     // Create "else" block, fill it in the next iteration
     BasicBlock *NewIfBlock = ThenTerm->getSuccessor(0);
@@ -799,7 +843,8 @@ static void scalarizeMaskedScatter(const DataLayout &DL,
 
 static void scalarizeMaskedExpandLoad(const DataLayout &DL,
                                       bool HasBranchDivergence, CallInst *CI,
-                                      DomTreeUpdater *DTU, bool &ModifiedDT) {
+                                      DomTreeUpdater *DTU, bool &ModifiedDT,
+                                      bool IsTrapping = false) {
   Value *Ptr = CI->getArgOperand(0);
   Value *Mask = CI->getArgOperand(1);
   Value *PassThru = CI->getArgOperand(2);
@@ -836,12 +881,14 @@ static void scalarizeMaskedExpandLoad(const DataLayout &DL,
         ShuffleMask[Idx] = Idx + VectorWidth;
       } else {
         Value *NewPtr =
-            Builder.CreateConstInBoundsGEP1_32(EltTy, Ptr, MemIndex);
-        LoadInst *Load = Builder.CreateAlignedLoad(
-            EltTy, NewPtr, AdjustedAlignment, "Load" + Twine(Idx));
-        copyMetadataForScalarizedLoad(
-            *Load, *CI, DL, /*SourcePtrOperand=*/0,
-            MemIndex * DL.getTypeAllocSize(EltTy).getFixedValue());
+            IsTrapping
+                ? Builder.CreateConstGEP1_32(EltTy, Ptr, MemIndex)
+                : Builder.CreateConstInBoundsGEP1_32(EltTy, Ptr, MemIndex);
+        Instruction *Load = createScalarizedLoad(
+            Builder, EltTy, NewPtr, AdjustedAlignment, CI, IsTrapping, DL,
+            /*SourcePtrOperand=*/0,
+            MemIndex * DL.getTypeAllocSize(EltTy).getFixedValue(),
+            "Load" + Twine(Idx));
         InsertElt = Load;
         ShuffleMask[Idx] = Idx;
         ++MemIndex;
@@ -903,15 +950,16 @@ static void scalarizeMaskedExpandLoad(const DataLayout &DL,
     CondBlock->setName("cond.load");
 
     Builder.SetInsertPoint(CondBlock->getTerminator());
-    LoadInst *Load = Builder.CreateAlignedLoad(EltTy, Ptr, AdjustedAlignment);
-    copyMetadataForScalarizedLoad(*Load, *CI, DL, /*SourcePtrOperand=*/0,
-                                  std::nullopt);
+    Instruction *Load = createScalarizedLoad(
+        Builder, EltTy, Ptr, AdjustedAlignment, CI, IsTrapping, DL,
+        /*SourcePtrOperand=*/0, std::nullopt);
     Value *NewVResult = Builder.CreateInsertElement(VResult, Load, Idx);
 
     // Move the pointer if there are more blocks to come.
     Value *NewPtr;
     if ((Idx + 1) != VectorWidth)
-      NewPtr = Builder.CreateConstInBoundsGEP1_32(EltTy, Ptr, 1);
+      NewPtr = IsTrapping ? Builder.CreateConstGEP1_32(EltTy, Ptr, 1)
+                          : Builder.CreateConstInBoundsGEP1_32(EltTy, Ptr, 1);
 
     // Create "else" block, fill it in the next iteration
     BasicBlock *NewIfBlock = ThenTerm->getSuccessor(0);
@@ -944,7 +992,8 @@ static void scalarizeMaskedExpandLoad(const DataLayout &DL,
 static void scalarizeMaskedCompressStore(const DataLayout &DL,
                                          bool HasBranchDivergence, CallInst *CI,
                                          DomTreeUpdater *DTU,
-                                         bool &ModifiedDT) {
+                                         bool &ModifiedDT,
+                                         bool IsTrapping = false) {
   Value *Src = CI->getArgOperand(0);
   Value *Ptr = CI->getArgOperand(1);
   Value *Mask = CI->getArgOperand(2);
@@ -972,11 +1021,12 @@ static void scalarizeMaskedCompressStore(const DataLayout &DL,
         continue;
       Value *OneElt =
           Builder.CreateExtractElement(Src, Idx, "Elt" + Twine(Idx));
-      Value *NewPtr = Builder.CreateConstInBoundsGEP1_32(EltTy, Ptr, MemIndex);
-      StoreInst *Store =
-          Builder.CreateAlignedStore(OneElt, NewPtr, AdjustedAlignment);
-      copyMetadataForScalarizedStore(
-          *Store, *CI, DL, /*SourcePtrOperand=*/1,
+      Value *NewPtr =
+          IsTrapping ? Builder.CreateConstGEP1_32(EltTy, Ptr, MemIndex)
+                     : Builder.CreateConstInBoundsGEP1_32(EltTy, Ptr, MemIndex);
+      createScalarizedStore(
+          Builder, OneElt, NewPtr, AdjustedAlignment, CI, IsTrapping, DL,
+          /*SourcePtrOperand=*/1,
           MemIndex * DL.getTypeAllocSize(EltTy).getFixedValue());
       ++MemIndex;
     }
@@ -1031,15 +1081,14 @@ static void scalarizeMaskedCompressStore(const DataLayout &DL,
 
     Builder.SetInsertPoint(CondBlock->getTerminator());
     Value *OneElt = Builder.CreateExtractElement(Src, Idx);
-    StoreInst *Store =
-        Builder.CreateAlignedStore(OneElt, Ptr, AdjustedAlignment);
-    copyMetadataForScalarizedStore(*Store, *CI, DL, /*SourcePtrOperand=*/1,
-                                   std::nullopt);
+    createScalarizedStore(Builder, OneElt, Ptr, AdjustedAlignment, CI,
+                          IsTrapping, DL, /*SourcePtrOperand=*/1, std::nullopt);
 
     // Move the pointer if there are more blocks to come.
     Value *NewPtr;
     if ((Idx + 1) != VectorWidth)
-      NewPtr = Builder.CreateConstInBoundsGEP1_32(EltTy, Ptr, 1);
+      NewPtr = IsTrapping ? Builder.CreateConstGEP1_32(EltTy, Ptr, 1)
+                          : Builder.CreateConstInBoundsGEP1_32(EltTy, Ptr, 1);
 
     // Create "else" block, fill it in the next iteration
     BasicBlock *NewIfBlock = ThenTerm->getSuccessor(0);
@@ -1249,6 +1298,7 @@ static bool optimizeCallInst(CallInst *CI, bool &ModifiedDT,
       scalarizeMaskedVectorHistogram(DL, CI, DTU, ModifiedDT);
       return true;
     case Intrinsic::masked_load:
+    case Intrinsic::trapping_masked_load:
       // Scalarize unsupported vector masked load
       if (TTI.isLegalMaskedLoad(
               CI->getType(), CI->getParamAlign(0).valueOrOne(),
@@ -1258,9 +1308,12 @@ static bool optimizeCallInst(CallInst *CI, bool &ModifiedDT,
                   ? TTI::MaskKind::ConstantMask
                   : TTI::MaskKind::VariableOrConstantMask))
         return false;
-      scalarizeMaskedLoad(DL, HasBranchDivergence, CI, DTU, ModifiedDT);
+      scalarizeMaskedLoad(DL, HasBranchDivergence, CI, DTU, ModifiedDT,
+                          II->getIntrinsicID() ==
+                              Intrinsic::trapping_masked_load);
       return true;
     case Intrinsic::masked_store:
+    case Intrinsic::trapping_masked_store:
       if (TTI.isLegalMaskedStore(
               CI->getArgOperand(0)->getType(),
               CI->getParamAlign(1).valueOrOne(),
@@ -1270,41 +1323,54 @@ static bool optimizeCallInst(CallInst *CI, bool &ModifiedDT,
                   ? TTI::MaskKind::ConstantMask
                   : TTI::MaskKind::VariableOrConstantMask))
         return false;
-      scalarizeMaskedStore(DL, HasBranchDivergence, CI, DTU, ModifiedDT);
+      scalarizeMaskedStore(DL, HasBranchDivergence, CI, DTU, ModifiedDT,
+                           II->getIntrinsicID() ==
+                               Intrinsic::trapping_masked_store);
       return true;
-    case Intrinsic::masked_gather: {
+    case Intrinsic::masked_gather:
+    case Intrinsic::trapping_masked_gather: {
       Align Alignment = CI->getParamAlign(0).valueOrOne();
       Type *LoadTy = CI->getType();
       if (TTI.isLegalMaskedGather(LoadTy, Alignment) &&
           !TTI.forceScalarizeMaskedGather(cast<VectorType>(LoadTy), Alignment))
         return false;
-      scalarizeMaskedGather(DL, HasBranchDivergence, CI, DTU, ModifiedDT);
+      scalarizeMaskedGather(DL, HasBranchDivergence, CI, DTU, ModifiedDT,
+                            II->getIntrinsicID() ==
+                                Intrinsic::trapping_masked_gather);
       return true;
     }
-    case Intrinsic::masked_scatter: {
+    case Intrinsic::masked_scatter:
+    case Intrinsic::trapping_masked_scatter: {
       Align Alignment = CI->getParamAlign(1).valueOrOne();
       Type *StoreTy = CI->getArgOperand(0)->getType();
       if (TTI.isLegalMaskedScatter(StoreTy, Alignment) &&
           !TTI.forceScalarizeMaskedScatter(cast<VectorType>(StoreTy),
                                            Alignment))
         return false;
-      scalarizeMaskedScatter(DL, HasBranchDivergence, CI, DTU, ModifiedDT);
+      scalarizeMaskedScatter(DL, HasBranchDivergence, CI, DTU, ModifiedDT,
+                             II->getIntrinsicID() ==
+                                 Intrinsic::trapping_masked_scatter);
       return true;
     }
     case Intrinsic::masked_expandload:
+    case Intrinsic::trapping_masked_expandload:
       if (TTI.isLegalMaskedExpandLoad(
               CI->getType(),
               CI->getAttributes().getParamAttrs(0).getAlignment().valueOrOne()))
         return false;
-      scalarizeMaskedExpandLoad(DL, HasBranchDivergence, CI, DTU, ModifiedDT);
+      scalarizeMaskedExpandLoad(DL, HasBranchDivergence, CI, DTU, ModifiedDT,
+                                II->getIntrinsicID() ==
+                                    Intrinsic::trapping_masked_expandload);
       return true;
     case Intrinsic::masked_compressstore:
+    case Intrinsic::trapping_masked_compressstore:
       if (TTI.isLegalMaskedCompressStore(
               CI->getArgOperand(0)->getType(),
               CI->getAttributes().getParamAttrs(1).getAlignment().valueOrOne()))
         return false;
-      scalarizeMaskedCompressStore(DL, HasBranchDivergence, CI, DTU,
-                                   ModifiedDT);
+      scalarizeMaskedCompressStore(
+          DL, HasBranchDivergence, CI, DTU, ModifiedDT,
+          II->getIntrinsicID() == Intrinsic::trapping_masked_compressstore);
       return true;
     }
   }
