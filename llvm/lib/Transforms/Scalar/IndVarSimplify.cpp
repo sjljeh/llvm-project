@@ -49,6 +49,7 @@
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstrTypes.h"
@@ -1176,6 +1177,7 @@ bool IndVarSimplify::sinkUnusedInvariants(Loop *L) {
 
   bool MadeAnyChanges = false;
   SmallVector<Value *, 16> SunkInsts;
+  DenseMap<BasicBlock *, ColorVector> BlockColors;
   for (Instruction &I : llvm::make_early_inc_range(llvm::reverse(*Preheader))) {
 
     // Skip BB Terminator.
@@ -1195,12 +1197,14 @@ bool IndVarSimplify::sinkUnusedInvariants(Loop *L) {
     if (I.mayHaveSideEffects() || I.mayReadFromMemory())
       continue;
 
-    // Don't sink convergent calls. Not every thread that executes the
-    // preheader necessarily reaches the exit block (e.g. a thread may be
-    // terminated inside the loop), so sinking could change the set of threads
-    // that execute the call together.
-    if (auto *CI = dyn_cast<CallInst>(&I); CI && CI->isConvergent())
-      continue;
+    // Don't sink convergent calls, and don't sink calls across EH funclet
+    // boundaries where the required "funclet" operand bundle would become
+    // missing or mismatched.
+    if (auto *CB = dyn_cast<CallBase>(&I)) {
+      if (CB->isConvergent() ||
+          !isLegalToMoveCallAcrossEHFunclets(*CB, *ExitBlock, BlockColors))
+        continue;
+    }
 
     // Skip eh pad instructions.
     if (I.isEHPad())

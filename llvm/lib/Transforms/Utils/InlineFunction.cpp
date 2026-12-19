@@ -34,6 +34,7 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Analysis/VectorUtils.h"
 #include "llvm/IR/Argument.h"
+#include "llvm/IR/AsyncEH.h"
 #include "llvm/IR/AttributeMask.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
@@ -570,8 +571,24 @@ static BasicBlock *HandleCallsInBlockInlinedThroughInvoke(
     // instructions require no special handling.
     CallInst *CI = dyn_cast<CallInst>(&I);
 
-    if (!CI || CI->doesNotThrow())
+    if (!CI || CI->isMustTailCall())
       continue;
+
+    // Under synchronous EH, nounwind calls cannot unwind. Under asynchronous EH
+    // (explicit SEH personalities or /EHa), nounwind only rules out synchronous
+    // C++ exceptions, not SEH exceptions (e.g., RaiseException or hardware
+    // faults in an extern "C" callee), so non-intrinsic calls that may fault
+    // must still be converted to invokes targeting UnwindEdge.
+    if (CI->doesNotThrow()) {
+      Function *Caller = BB->getParent();
+      if (!Caller->hasPersonalityFn() || canSimplifyInvokeNoUnwind(Caller))
+        continue;
+      if (auto *Callee = CI->getCalledFunction();
+          Callee && Callee->isIntrinsic())
+        continue;
+      if (!mayFaultUnderAsyncEH(*CI))
+        continue;
+    }
 
     // We do not need to (and in fact, cannot) convert possibly throwing calls
     // to @llvm.experimental_deoptimize (resp. @llvm.experimental.guard) into
@@ -2662,6 +2679,49 @@ llvm::InlineResult llvm::CanInlineCallSite(const CallBase &CB,
       return InlineResult::failure("incompatible GC");
   }
 
+  // MSVC C++ EH represents noexcept as a function-wide flag. It cannot be
+  // preserved when a marked callee is inlined into an unmarked caller, or when
+  // an exception escaping the callee would be caught or unwound locally instead
+  // of terminating.
+  auto HasMSVCXXNoexceptBoundary = [&]() {
+    bool IsAsyncEH = usesAsynchronousEH(*CalledFunc);
+    for (const BasicBlock &CalledBB : *CalledFunc) {
+      for (const Instruction &I : CalledBB) {
+        if (const auto *CI = dyn_cast<CallInst>(&I)) {
+          if (mayThrowInMSVCXXNoexcept(*CI))
+            return true;
+        } else if (IsAsyncEH && !isa<InvokeInst>(&I) && I.mayThrow()) {
+          return true;
+        }
+      }
+      const Instruction *Term = CalledBB.getTerminator();
+      if (const auto *CRI = dyn_cast<CleanupReturnInst>(Term)) {
+        if (CRI->unwindsToCaller())
+          return true;
+      } else if (const auto *CSI = dyn_cast<CatchSwitchInst>(Term)) {
+        if (CSI->unwindsToCaller())
+          return true;
+      }
+    }
+    return false;
+  };
+  if (CalledFunc->hasFnAttribute(MSVCXXNoexceptAttr)) {
+    if (!Caller->hasFnAttribute(MSVCXXNoexceptAttr))
+      return InlineResult::failure("incompatible Microsoft C++ EH noexcept");
+    if (HasMSVCXXNoexceptBoundary()) {
+      if (isa<InvokeInst>(CB))
+        return InlineResult::failure(
+            "Microsoft C++ EH noexcept callee at invoke");
+      // Under asynchronous EH (/EHa), a CallInst inside an active try/cleanup
+      // scope inherits that enclosing EH state rather than resetting to the
+      // function's base state.
+      if (usesAsynchronousEH(*Caller) &&
+          any_of(*Caller, [](const BasicBlock &BB) { return BB.isEHPad(); }))
+        return InlineResult::failure(
+            "Microsoft C++ EH noexcept callee in asynchronous EH caller");
+    }
+  }
+
   // Get the personality function from the callee if it contains a landing pad.
   Constant *CalledPersonality =
       CalledFunc->hasPersonalityFn()
@@ -2697,7 +2757,32 @@ llvm::InlineResult llvm::CanInlineCallSite(const CallBase &CB,
       // OK, the inlining site is legal.  What about the target function?
 
       if (IFI.CallSiteEHPad) {
+        if (isFuncletEHPersonality(Personality) &&
+            hasNonInAllocaDynamicAlloca(*CalledFunc)) {
+          // WinEH funclets cannot establish a local frame pointer (the frame
+          // pointer belongs to the parent function) and pre-reserve their
+          // outgoing call frame in the prologue. Inlining a non-inalloca
+          // dynamic alloca into a funclet breaks .xdata unwinding and corrupts
+          // the allocated buffer with outgoing call arguments/shadow space.
+          return InlineResult::failure("dynamic alloca in funclet-based EH");
+        }
         if (Personality == EHPersonality::MSVC_CXX) {
+          // An exception escaping a noexcept callee must terminate rather than
+          // unwind to an enclosing try/catch or cleanup in the caller. Inside a
+          // locally-unwinding funclet (such as a catch inside an outer try or
+          // cleanup), VCRuntime propagates exceptions out of the funclet to the
+          // enclosing handler instead of terminating, and the generic inliner
+          // would also replace escaping cleanuprets with unreachable.
+          if (CalledFunc->hasFnAttribute(MSVCXXNoexceptAttr) &&
+              HasMSVCXXNoexceptBoundary()) {
+            UnwindDestMemoTy FuncletUnwindMap;
+            Value *UnwindDest =
+                getUnwindDestToken(IFI.CallSiteEHPad, FuncletUnwindMap);
+            if (UnwindDest && !isa<ConstantTokenNone>(UnwindDest))
+              return InlineResult::failure(
+                  "Microsoft C++ EH noexcept callee in local-unwind funclet");
+          }
+
           // The MSVC personality cannot tolerate catches getting inlined into
           // cleanup funclets.
           if (isa<CleanupPadInst>(IFI.CallSiteEHPad)) {
@@ -2793,6 +2878,13 @@ void llvm::InlineFunctionImpl(CallBase &CB, InlineFunctionInfo &IFI,
                  CalledPersonality &&
              "CanInlineCallSite should have verified compatible personality");
   }
+
+  // Propagate async-exceptions before cloning and rewriting inlined calls into
+  // invokes so HandleCallsInBlockInlinedThroughInvoke sees async-EH semantics
+  // (e.g. nounwind calls that may hardware-fault) on Caller immediately.
+  if (MergeAttributes && CalledFunc->hasFnAttribute("async-exceptions") &&
+      !Caller->hasFnAttribute("async-exceptions"))
+    Caller->addFnAttr("async-exceptions");
 
   { // Scope to destroy VMap after cloning.
     ValueToValueMapTy VMap;
@@ -3067,7 +3159,13 @@ void llvm::InlineFunctionImpl(CallBase &CB, InlineFunctionInfo &IFI,
 
   // If the call to the callee cannot throw, set the 'nounwind' flag on any
   // calls that we inline.
-  bool MarkNoUnwind = CB.doesNotThrow();
+  // An MSVC C++ noexcept function is marked nounwind because its personality
+  // handler turns escaping exceptions into std::terminate(), not because calls
+  // inside it cannot throw. Marking cloned throwing calls nounwind would allow
+  // enclosing try/catch blocks in the caller to merge across them or middle-end
+  // passes to remove them.
+  bool MarkNoUnwind =
+      CB.doesNotThrow() && !CalledFunc->hasFnAttribute(MSVCXXNoexceptAttr);
 
   SmallVector<Value*,4> VarArgsToForward;
   SmallVector<AttributeSet, 4> VarArgsAttrs;
@@ -3145,10 +3243,16 @@ void llvm::InlineFunctionImpl(CallBase &CB, InlineFunctionInfo &IFI,
         //    f ->          g -> musttail f  ==>  f ->          f
         //    f ->          g ->     tail f  ==>  f ->          f
         //
-        // Inlined notail calls should remain notail calls.
+        // Inlined notail calls should remain notail calls. When inlining into
+        // an MSVC C++ noexcept caller, any potentially throwing cloned call
+        // must also be marked notail so tail-call elimination cannot pop the
+        // frame and bypass std::terminate().
         CallInst::TailCallKind ChildTCK = CI->getTailCallKind();
         if (ChildTCK != CallInst::TCK_NoTail)
           ChildTCK = std::min(CallSiteTailKind, ChildTCK);
+        if (Caller->hasFnAttribute(MSVCXXNoexceptAttr) &&
+            ChildTCK != CallInst::TCK_MustTail && mayThrowInMSVCXXNoexcept(*CI))
+          ChildTCK = CallInst::TCK_NoTail;
         CI->setTailCallKind(ChildTCK);
         InlinedMustTailCalls |= CI->isMustTailCall();
 
@@ -3158,6 +3262,11 @@ void llvm::InlineFunctionImpl(CallBase &CB, InlineFunctionInfo &IFI,
         // inlining, commonly when the callee is an intrinsic.
         if (MarkNoUnwind && !CI->doesNotThrow())
           CI->setDoesNotThrow();
+        else if (CalledFunc->hasFnAttribute(MSVCXXNoexceptAttr) &&
+                 CI->getAttributes().hasFnAttr(Attribute::NoUnwind) &&
+                 mayThrowInMSVCXXNoexcept(*CI)) {
+          CI->removeFnAttr(Attribute::NoUnwind);
+        }
       }
     }
   }

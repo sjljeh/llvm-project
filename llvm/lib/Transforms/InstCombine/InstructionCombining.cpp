@@ -70,6 +70,7 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/EHPersonalities.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/IRBuilder.h"
@@ -5595,9 +5596,14 @@ bool InstCombinerImpl::tryToSinkInstruction(Instruction *I,
   if (isa<CatchSwitchInst>(DestBlock->getTerminator()))
     return false;
 
-  // Do not sink convergent call instructions.
-  if (auto *CI = dyn_cast<CallInst>(I)) {
-    if (CI->isConvergent())
+  // Do not sink convergent call instructions, and do not sink calls across EH
+  // funclet boundaries where the required "funclet" operand bundle would become
+  // missing or mismatched.
+  if (auto *CB = dyn_cast<CallBase>(I)) {
+    if (CB->isConvergent())
+      return false;
+    DenseMap<BasicBlock *, ColorVector> BlockColors;
+    if (!isLegalToMoveCallAcrossEHFunclets(*CB, *DestBlock, BlockColors))
       return false;
   }
 

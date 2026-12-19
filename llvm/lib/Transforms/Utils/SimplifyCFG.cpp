@@ -38,6 +38,7 @@
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/AsyncEH.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -5676,6 +5677,25 @@ static bool removeEmptyCleanup(CleanupReturnInst *RI) {
   // If the cleanup return we are simplifying unwinds to the caller, this will
   // set UnwindDest to nullptr.
   BasicBlock *UnwindDest = RI->getUnwindDest();
+
+  // When an empty inner cleanuppad unwinds to an outer EH pad, do NOT retarget
+  // inner llvm.seh.scope.{begin,end} / llvm.seh.try.{begin,end} invokes to
+  // UnwindDest: doing so would turn an inner scope.end into a premature close
+  // of the enclosing outer EH scope. Drop the dead inner scope markers before
+  // merging PHIs and redirecting the remaining predecessors.
+  if (UnwindDest) {
+    for (BasicBlock *PredBB : llvm::make_early_inc_range(predecessors(BB))) {
+      auto *II = dyn_cast<InvokeInst>(PredBB->getTerminator());
+      if (!II || !isSEHScopeBoundary(*II))
+        continue;
+      removeUnwindEdge(PredBB);
+      ++NumInvokes;
+      if (auto *Call = dyn_cast<CallInst>(
+              std::prev(PredBB->getTerminator()->getIterator()));
+          Call && isSEHScopeBoundary(*Call))
+        Call->eraseFromParent();
+    }
+  }
 
   // We're about to remove BB from the control flow.  Before we do, sink any
   // PHINodes into the unwind destination.  Doing this before changing the
