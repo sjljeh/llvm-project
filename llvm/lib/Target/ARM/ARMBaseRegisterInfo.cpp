@@ -21,6 +21,7 @@
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineConstantPool.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
@@ -852,7 +853,17 @@ ARMBaseRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   int FrameIndex = MI.getOperand(FIOperandNum).getIndex();
   Register FrameReg;
 
-  int Offset = TFI->ResolveFrameIndexReference(MF, FrameIndex, FrameReg, SPAdj);
+  int Offset;
+  if (MF.getFrameInfo().isFuncletEntrySPObjectIndex(FrameIndex) &&
+      isInWinEHFunclet(MF, MBB)) {
+    // Inside a Windows ARM32 EH funclet, llvm.sponentry() (used by _setjmp)
+    // must yield the funclet's own entry SP (SP + FuncletFrameSize), not the
+    // parent function's entry SP.
+    FrameReg = ARM::SP;
+    Offset = TFI->getWinEHFuncletFrameSize(MF) + SPAdj;
+  } else {
+    Offset = TFI->ResolveFrameIndexReference(MF, FrameIndex, FrameReg, SPAdj);
+  }
 
   if (MI.getOpcode() == TargetOpcode::LOCAL_ESCAPE) {
     MachineOperand &FI = MI.getOperand(FIOperandNum);

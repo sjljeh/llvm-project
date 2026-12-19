@@ -420,6 +420,11 @@ class VectorType;
       return (MemVT.getSizeInBits() <= 32);
     }
 
+    bool needsFixedCatchObjects() const override;
+    std::pair<const char *, SDValue>
+    getWinSEHLocalUnwindCallInfo(SelectionDAG &DAG,
+                                 const SDLoc &DL) const override;
+
     bool isCheapToSpeculateCttz(Type *Ty) const override;
     bool isCheapToSpeculateCtlz(Type *Ty) const override;
 

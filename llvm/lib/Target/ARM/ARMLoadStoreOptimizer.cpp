@@ -1712,10 +1712,10 @@ static bool isMemoryOp(const MachineInstr &MI) {
 
   const MachineMemOperand &MMO = **MI.memoperands_begin();
 
-  // Don't touch volatile memory accesses - we may be changing their order.
-  // TODO: We could allow unordered and monotonic atomics here, but we need to
-  // make sure the resulting ldm/stm is correctly marked as atomic.
-  if (MMO.isVolatile() || MMO.isAtomic())
+  // Don't touch ordered/volatile memory accesses - we may be changing their
+  // order or fault behavior (including potentially faulting accesses under
+  // asynchronous EH).
+  if (MI.hasOrderedMemoryRef())
     return false;
 
   // Unaligned ldr/str is emulated by some kernels, but unaligned ldm/stm is
@@ -2307,9 +2307,8 @@ bool ARMPreAllocLoadStoreOpt::CanFormLdStDWord(
   // Make sure the base address satisfies i64 ld / st alignment requirement.
   // At the moment, we ignore the memoryoperand's value.
   // If we want to use AliasAnalysis, we should check it accordingly.
-  if (!Op0->hasOneMemOperand() ||
-      (*Op0->memoperands_begin())->isVolatile() ||
-      (*Op0->memoperands_begin())->isAtomic())
+  if (!Op0->hasOneMemOperand() || Op0->hasOrderedMemoryRef() ||
+      Op1->hasOrderedMemoryRef())
     return false;
 
   Align Alignment = (*Op0->memoperands_begin())->getAlign();

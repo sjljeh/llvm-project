@@ -89,7 +89,7 @@ entry:
 ; CHECK: mov sp, r4
 ; CHECK: mov r6, sp
 ; CHECK: $Mstack_realign$frame_escape_0 = 0
-; CHECK: ldr r0, [sp]
+; CHECK: ldr r0, [r6]
 ; CHECK: bl foo
 
   %o = alloca %struct.S, align 32

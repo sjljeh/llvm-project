@@ -3944,11 +3944,13 @@ ARMTargetLowering::LowerINTRINSIC_WO_CHAIN(SDValue Op, SelectionDAG &DAG,
     const auto *RegInfo = Subtarget->getRegisterInfo();
     Register BaseReg = RegInfo->getBaseRegister();
     MachineFunction &MF = DAG.getMachineFunction();
-    MachineBasicBlock &MBB = *MF.begin();
-    if (!MBB.isLiveIn(BaseReg))
-      MBB.addLiveIn(BaseReg);
+    Register VReg = MF.addLiveIn(BaseReg, &ARM::rGPRRegClass);
+    MF.getInfo<ARMFunctionInfo>()->setUsesEHRecoverFP(true);
     EVT PtrVT = getPointerTy(DAG.getDataLayout());
-    return DAG.getCopyFromReg(DAG.getEntryNode(), dl, BaseReg, PtrVT);
+    SDValue IncomingBP =
+        DAG.getCopyFromReg(DAG.getEntryNode(), dl, VReg, PtrVT);
+    return SDValue(DAG.getMachineNode(ARM::EH_RECOVERFP, dl, PtrVT, IncomingBP),
+                   0);
   }
   case Intrinsic::thread_pointer: {
     EVT PtrVT = getPointerTy(DAG.getDataLayout());
@@ -10345,6 +10347,7 @@ SDValue ARMTargetLowering::LowerSPONENTRY(SDValue Op, SelectionDAG &DAG) const {
 
   EVT VT = getPointerTy(DAG.getDataLayout());
   int FI = MFI.CreateFixedObject(4, 0, false);
+  MFI.setIsFuncletEntrySPObjectIndex(FI);
   return DAG.getFrameIndex(FI, VT);
 }
 
@@ -12016,6 +12019,19 @@ ARMTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
   default: {
     MI.print(errs());
     llvm_unreachable("Unexpected instr type to insert");
+  }
+
+  case ARM::CATCHRET: {
+    // Windows ARM32 __CxxFrameHandler3 expects the catch funclet to return the
+    // continuation address in r0. Materialize it before PEI inserts the
+    // epilogue and keep r0 live through CATCHRET.
+    MachineBasicBlock *TargetMBB = MI.getOperand(0).getMBB();
+    TargetMBB->setMachineBlockAddressTaken();
+    unsigned MovOpc = isThumb2 ? ARM::t2MOVi32imm : ARM::MOVi32imm;
+    BuildMI(*BB, MI, dl, TII->get(MovOpc), ARM::R0).addMBB(TargetMBB);
+    MI.addOperand(MachineOperand::CreateReg(ARM::R0, /*IsDef=*/false,
+                                            /*IsImplicit=*/true));
+    return BB;
   }
 
   // Thumb1 post-indexed loads are really just single-register LDMs.
@@ -22236,6 +22252,23 @@ bool ARMTargetLowering::canCreateUndefOrPoisonForTargetNode(
   }
   return TargetLowering::canCreateUndefOrPoisonForTargetNode(
       Op, DemandedElts, DAG, Kind, ConsiderFlags, Depth);
+}
+
+bool ARMTargetLowering::needsFixedCatchObjects() const {
+  return Subtarget->isTargetWindows();
+}
+
+std::pair<const char *, SDValue>
+ARMTargetLowering::getWinSEHLocalUnwindCallInfo(SelectionDAG &DAG,
+                                                const SDLoc &DL) const {
+  // On Windows ARM32, the CRT local-unwind helper is __jump_unwind and takes
+  // the parent's EstablisherFrame (entry SP), not r11 and not the current
+  // funclet's SP. Allocate a fixed frame object at offset 0 without setting
+  // IsFuncletEntrySP.
+  EVT PtrVT = getPointerTy(DAG.getDataLayout());
+  int FI = DAG.getMachineFunction().getFrameInfo().CreateFixedObject(4, 0,
+                                                                     false);
+  return {"__jump_unwind", DAG.getFrameIndex(FI, PtrVT)};
 }
 
 bool ARMTargetLowering::isCheapToSpeculateCttz(Type *Ty) const {

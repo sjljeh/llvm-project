@@ -1,11 +1,14 @@
-; RUN: llc -mtriple thumbv7-windows-msvc -o - %s
-; XFAIL: *
+; RUN: llc -mtriple thumbv7-windows-msvc -o - %s | FileCheck %s
 
-; FIXME: C++ EH is not supported on thumbv7-windows-msvc yet.
-
-; FIXME: Windows SEH for armv7 does not preserve the frame register R11 in
-; handlers. This may affect C++ EH when accessing arguments on the stack in
-; functions with stack realignment.
+; Verify Windows ARM32 __CxxFrameHandler3 C++ EH handles stack arguments and
+; catch funclets cleanly.
+; CHECK-LABEL: "?f@@YAXUX@@P6AXXZP6AXPAH@Z@Z":
+; CHECK: .seh_handler __CxxFrameHandler3, %unwind, %except
+; CHECK-LABEL: "?catch$2@?0??f@@YAXUX@@P6AXXZP6AXPAH@Z@Z@4HA":
+; CHECK: .seh_handler __CxxFrameHandler3, %unwind, %except
+; CHECK: blx r1
+; CHECK: .section .xdata,"dr"
+; CHECK: "$cppxdata$?f@@YAXUX@@P6AXXZP6AXPAH@Z@Z":
 
 ; C++ source:
 ; struct X { int x[100]; };

@@ -6767,7 +6767,14 @@ let isPseudo = 1 in {
 }
 
 // C++ Exception / SEH Pseudo Instructions
-let isTerminator = 1, isReturn = 1, isBarrier = 1, isCodeGenOnly = 1, hasNoSchedulingInfo = 1 in {
+let isTerminator = 1, isReturn = 1, isEHScopeReturn = 1, isBarrier = 1, isCodeGenOnly = 1, hasNoSchedulingInfo = 1 in {
   def CLEANUPRET : PseudoInst<(outs), (ins), NoItinerary, [(cleanupret bb)]>, Sched<[]>;
+  let usesCustomInserter = 1 in
   def CATCHRET : PseudoInst<(outs), (ins arm_br_target:$dst, arm_br_target:$src), NoItinerary, [(catchret bb:$dst, bb:$src)]>, Sched<[]>;
 }
+
+// Deferred llvm.eh.recoverfp pseudo so ARMFrameLowering spills/reloads the
+// incoming parent base pointer (r6) only when the filter itself needs a base
+// pointer (hasBasePointer(MF)), avoiding dead stack spills otherwise.
+let isCodeGenOnly = 1, hasNoSchedulingInfo = 1, hasSideEffects = 0, Size = 4 in
+def EH_RECOVERFP : PseudoInst<(outs rGPR:$dst), (ins rGPR:$src), NoItinerary, []>, Sched<[]>;

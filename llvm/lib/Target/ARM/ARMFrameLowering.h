@@ -48,6 +48,8 @@ public:
   bool isFPReserved(const MachineFunction &MF) const;
   bool requiresAAPCSFrameRecord(const MachineFunction &MF) const;
   bool hasReservedCallFrame(const MachineFunction &MF) const override;
+  bool hasReservedCallFrame(const MachineFunction &MF,
+                            const MachineBasicBlock &MBB) const override;
   bool canSimplifyCallFramePseudos(const MachineFunction &MF) const override;
   StackOffset getFrameIndexReference(const MachineFunction &MF, int FI,
                                      Register &FrameReg) const override;
@@ -55,6 +57,9 @@ public:
                                              int FI) const override;
   int ResolveFrameIndexReference(const MachineFunction &MF, int FI,
                                  Register &FrameReg, int SPAdj) const;
+  unsigned getWinEHFuncletFrameSize(const MachineFunction &MF) const;
+  std::optional<WinGSHandlerInfo>
+  getWinGSHandlerInfo(const MachineFunction &MF) const override;
 
   void getCalleeSaves(const MachineFunction &MF,
                       BitVector &SavedRegs) const override;
@@ -66,6 +71,8 @@ public:
   static void updateLRRestored(MachineFunction &MF);
 
   void processFunctionBeforeFrameFinalized(
+      MachineFunction &MF, RegScavenger *RS = nullptr) const override;
+  void processFunctionBeforeFrameIndicesReplaced(
       MachineFunction &MF, RegScavenger *RS = nullptr) const override;
 
   void adjustForSegmentedStacks(MachineFunction &MF,

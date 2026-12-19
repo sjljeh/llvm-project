@@ -41,13 +41,13 @@ invoke.cont:                                      ; preds = %entry
 ehcleanup:                                        ; preds = %entry
   %cp = cleanuppad within none []
 ; CHECK: .seh_proc {{.*}}dtor{{.*}}
+; CHECK: push {r4, r6}
 ; CHECK: push.w {r11, lr}
-; CHECK: mov r11, sp
-; CHECK: .seh_save_sp r11
+; CHECK-NOT: mov r11, sp
+; CHECK-NOT: bfc
 ; CHECK: .seh_endprologue
-; CHECK: bfc [[REG2:r[0-9]+]], #0, #6
-; CHECK: mov sp, [[REG2]]
 ; CHECK: add.w r0, r11, #{{[0-9]+}}
+; CHECK: mov r1, r6
 ; CHECK: adds r0, #44
 ; CHECK: bl g
 
