@@ -1,6 +1,6 @@
-; RUN: llc -mtriple=x86_64-pc-windows-msvc -O0 < %s | FileCheck %s --check-prefix=X64
-; RUN: llc -mtriple=x86_64-pc-windows-msvc -O2 < %s | FileCheck %s --check-prefix=X64
-; RUN: opt -passes=correlated-propagation -S < %s | FileCheck %s --check-prefix=CVP
+; RUN: opt -passes=lower-trapping-eh -mtriple=x86_64-pc-windows-msvc < %s | llc -mtriple=x86_64-pc-windows-msvc -O0 | FileCheck %s --check-prefix=X64
+; RUN: opt -passes=lower-trapping-eh -mtriple=x86_64-pc-windows-msvc < %s | llc -mtriple=x86_64-pc-windows-msvc -O2 | FileCheck %s --check-prefix=X64
+; RUN: opt -passes='lower-trapping-eh,function(correlated-propagation)' -mtriple=x86_64-pc-windows-msvc -S < %s | FileCheck %s --check-prefix=CVP
 
 ; Under asynchronous EH (even at -O0!),
 ; DAGCombiner::simplifyDivRem and chainless SelectionDAG::RemoveDeadNodes must
@@ -47,6 +47,6 @@ entry:
 ; X64: retq
 
 ; CVP-LABEL: define i32 @sdiv_zero_num(
-; CVP: sdiv i32 0, %b
+; CVP: call i32 @llvm.trapping.sdiv.i32(i32 0, i32 %b)
 ; CVP-LABEL: define i32 @udiv_zero_num(
-; CVP: udiv i32 0, %b
+; CVP: call i32 @llvm.trapping.udiv.i32(i32 0, i32 %b)

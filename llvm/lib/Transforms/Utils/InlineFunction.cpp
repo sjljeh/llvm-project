@@ -586,8 +586,6 @@ static BasicBlock *HandleCallsInBlockInlinedThroughInvoke(
       if (auto *Callee = CI->getCalledFunction();
           Callee && Callee->isIntrinsic())
         continue;
-      if (!mayFaultUnderAsyncEH(*CI))
-        continue;
     }
 
     // We do not need to (and in fact, cannot) convert possibly throwing calls
@@ -2688,10 +2686,37 @@ llvm::InlineResult llvm::CanInlineCallSite(const CallBase &CB,
     for (const BasicBlock &CalledBB : *CalledFunc) {
       for (const Instruction &I : CalledBB) {
         if (const auto *CI = dyn_cast<CallInst>(&I)) {
-          if (mayThrowInMSVCXXNoexcept(*CI))
+          if (mayThrowInMSVCXXNoexcept(*CI) || isa<ConstrainedFPIntrinsic>(CI))
             return true;
-        } else if (IsAsyncEH && !isa<InvokeInst>(&I) && I.mayThrow()) {
-          return true;
+          if (IsAsyncEH) {
+            if (const auto *MI = dyn_cast<AnyMemIntrinsic>(CI);
+                MI && (MI->isVolatile() || MI->isAtomic()))
+              return true;
+            if (const auto *II = dyn_cast<IntrinsicInst>(CI)) {
+              switch (II->getIntrinsicID()) {
+              case Intrinsic::masked_load:
+              case Intrinsic::masked_store:
+              case Intrinsic::masked_gather:
+              case Intrinsic::masked_scatter:
+              case Intrinsic::masked_expandload:
+              case Intrinsic::masked_compressstore:
+                return true;
+              default:
+                break;
+              }
+            }
+          }
+        } else if (IsAsyncEH) {
+          if (const auto *LI = dyn_cast<LoadInst>(&I)) {
+            if (LI->isVolatile() || LI->isAtomic())
+              return true;
+          } else if (const auto *SI = dyn_cast<StoreInst>(&I)) {
+            if (SI->isVolatile() || SI->isAtomic())
+              return true;
+          } else if (isa<AtomicRMWInst>(&I) || isa<AtomicCmpXchgInst>(&I) ||
+                     isa<VAArgInst>(&I)) {
+            return true;
+          }
         }
       }
       const Instruction *Term = CalledBB.getTerminator();

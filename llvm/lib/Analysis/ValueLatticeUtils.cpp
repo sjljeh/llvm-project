@@ -12,26 +12,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Analysis/ValueLatticeUtils.h"
-#include "llvm/IR/AsyncEH.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Instructions.h"
 using namespace llvm;
 
 bool llvm::canTrackArgumentsInterprocedurally(Function *F) {
-  if (!F->hasExactDefinition() || !F->hasLocalLinkage() ||
-      F->hasAddressTaken())
-    return false;
-  // Do not propagate constants (such as zero divisors or null pointers) from
-  // asynchronous-EH callers into a callee that does not preserve hardware
-  // faults under asynchronous EH.
-  if (!usesAsynchronousEH(*F) &&
-      any_of(F->users(), [F](const User *U) {
-        const auto *CB = dyn_cast<CallBase>(U);
-        return CB && CB->getCalledFunction() == F &&
-               usesAsynchronousEH(*CB->getFunction());
-      }))
-    return false;
-  return true;
+  return F->hasExactDefinition() && F->hasLocalLinkage() &&
+         !F->hasAddressTaken();
 }
 
 bool llvm::canTrackReturnsInterprocedurally(Function *F) {

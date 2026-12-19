@@ -7866,10 +7866,6 @@ bool SelectionDAG::isUndef(unsigned Opcode, ArrayRef<SDValue> Ops) {
   case ISD::UDIV:
   case ISD::SREM:
   case ISD::UREM: {
-    // Under asynchronous EH, integer division/remainder by zero raises a
-    // catchable hardware exception and must not be folded to undef.
-    if (MF && MF->usesAsynchronousEH())
-      return false;
     // If a divisor is zero/undef or any element of a divisor vector is
     // zero/undef, the whole op is undef.
     assert(Ops.size() == 2 && "Div/rem should have 2 operands");

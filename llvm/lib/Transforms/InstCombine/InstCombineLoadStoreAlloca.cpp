@@ -1557,26 +1557,22 @@ Instruction *InstCombinerImpl::visitStoreInst(StoreInst &SI) {
 
   // If the RHS is an alloca with a single use, zapify the store, making the
   // alloca dead.
-  // Under asynchronous EH, do not delete stores that may hardware-fault
-  // (e.g. out-of-bounds GEP off an alloca or store to a constant global).
-  if (!SI.mayThrow()) {
-    if (Ptr->hasOneUse()) {
-      if (isa<AllocaInst>(Ptr))
-        return eraseInstFromFunction(SI);
-      if (GetElementPtrInst *GEP = dyn_cast<GetElementPtrInst>(Ptr)) {
-        if (isa<AllocaInst>(GEP->getOperand(0))) {
-          if (GEP->getOperand(0)->hasOneUse())
-            return eraseInstFromFunction(SI);
-        }
+  if (Ptr->hasOneUse()) {
+    if (isa<AllocaInst>(Ptr))
+      return eraseInstFromFunction(SI);
+    if (GetElementPtrInst *GEP = dyn_cast<GetElementPtrInst>(Ptr)) {
+      if (isa<AllocaInst>(GEP->getOperand(0))) {
+        if (GEP->getOperand(0)->hasOneUse())
+          return eraseInstFromFunction(SI);
       }
     }
-
-    // If we have a store to a location which is known constant, we can conclude
-    // that the store must be storing the constant value (else the memory
-    // wouldn't be constant), and this must be a noop.
-    if (!isModSet(AA->getModRefInfoMask(Ptr)))
-      return eraseInstFromFunction(SI);
   }
+
+  // If we have a store to a location which is known constant, we can conclude
+  // that the store must be storing the constant value (else the memory
+  // wouldn't be constant), and this must be a noop.
+  if (!isModSet(AA->getModRefInfoMask(Ptr)))
+    return eraseInstFromFunction(SI);
 
   // Do really simple DSE, to catch cases where there are several consecutive
   // stores to the same location, separated by a few arithmetic operations. This
@@ -1610,11 +1606,9 @@ Instruction *InstCombinerImpl::visitStoreInst(StoreInst &SI) {
 
     // If this is a load, we have to stop.  However, if the loaded value is from
     // the pointer we're loading and is producing the pointer we're storing,
-    // then *this* store is dead (X = load P; store X -> P), unless the store
-    // itself may throw (e.g. writing to read-only memory under async EH).
+    // then *this* store is dead (X = load P; store X -> P).
     if (LoadInst *LI = dyn_cast<LoadInst>(BBI)) {
-      if (!SI.mayThrow() && LI == Val &&
-          equivalentAddressValues(LI->getOperand(0), Ptr)) {
+      if (LI == Val && equivalentAddressValues(LI->getOperand(0), Ptr)) {
         assert(SI.isUnordered() && "can't eliminate ordering operation");
         return eraseInstFromFunction(SI);
       }

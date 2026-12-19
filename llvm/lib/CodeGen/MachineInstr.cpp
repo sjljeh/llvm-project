@@ -1637,43 +1637,6 @@ bool MachineInstr::mayAlias(AAResults *AA, const MachineInstr &Other,
 /// reference is not available. Return false if it is known to have no ordered
 /// memory references.
 bool MachineInstr::hasOrderedMemoryRef() const {
-  // Under asynchronous EH (/EHa or explicit SEH __try), potentially faulting
-  // instructions (memory accesses other than invariant loads or compiler
-  // regalloc spill slots, and trapping FP operations) act as ordered memory
-  // references so MachineLICM, MachineSink, DeadMachineInstructionElim,
-  // ScheduleDAGInstrs, and LoadStoreOptimizer preserve fault ordering and
-  // prevent hoisting/sinking across async-EH state boundaries.
-  if (const MachineBasicBlock *MBB = getParent()) {
-    if (const MachineFunction *MF = MBB->getParent();
-        MF && MF->usesAsynchronousEH()) {
-      // Under asynchronous EH (/EHa), unconstrained FP ops are lowered with
-      // NoFPExcept even though hardware FP traps may be unmasked at runtime,
-      // so check MCID::MayRaiseFPException directly rather than
-      // mayRaiseFPException().
-      if (hasProperty(MCID::MayRaiseFPException))
-        return true;
-      if ((mayLoad() || mayStore()) && !getFlag(FrameSetup) &&
-          !getFlag(FrameDestroy)) {
-        if (isDereferenceableInvariantLoad())
-          return false;
-        if (memoperands_empty())
-          return true;
-        const MachineFrameInfo &MFI = MF->getFrameInfo();
-        bool AllSpillSlots = llvm::all_of(
-            memoperands(), [&MFI](const MachineMemOperand *MMO) {
-              if (!MMO->isUnordered())
-                return false;
-              const auto *FSP = dyn_cast_or_null<FixedStackPseudoSourceValue>(
-                  MMO->getPseudoValue());
-              return FSP && !MFI.isFixedObjectIndex(FSP->getFrameIndex()) &&
-                     MFI.isSpillSlotObjectIndex(FSP->getFrameIndex());
-            });
-        if (!AllSpillSlots)
-          return true;
-      }
-    }
-  }
-
   // An instruction known never to access memory won't have a volatile access.
   if (!mayStore() &&
       !mayLoad() &&
@@ -1714,12 +1677,7 @@ bool MachineInstr::isDereferenceableInvariantLoad() const {
       // but the caller code would need updated to expect that.
       return false;
     if (MMO->isStore()) return false;
-    // Under asynchronous EH, dereferenceable + !invariant.load pointers (such
-    // as C++ vtable loads off a potentially null/dangling object) may still
-    // fault; only constant PseudoSourceValues (e.g. constant pool / GOT) are
-    // guaranteed non-faulting.
-    if (MMO->isInvariant() && MMO->isDereferenceable() &&
-        !getParent()->getParent()->usesAsynchronousEH())
+    if (MMO->isInvariant() && MMO->isDereferenceable())
       continue;
 
     // A load from a constant PseudoSourceValue is invariant.
@@ -1762,13 +1720,8 @@ bool MachineInstr::hasUnmodeledSideEffects() const {
 }
 
 bool MachineInstr::isLoadFoldBarrier() const {
-  if (mayStore() || isCall() || (hasUnmodeledSideEffects() && !isPseudoProbe()))
-    return true;
-  if (const MachineBasicBlock *MBB = getParent())
-    if (const MachineFunction *MF = MBB->getParent();
-        MF && MF->usesAsynchronousEH())
-      return hasOrderedMemoryRef();
-  return false;
+  return mayStore() || isCall() ||
+         (hasUnmodeledSideEffects() && !isPseudoProbe());
 }
 
 /// allDefsAreDead - Return true if all the defs of this instruction are dead.

@@ -1,4 +1,4 @@
-; RUN: opt -passes=dse -S < %s | FileCheck %s
+; RUN: opt -passes='lower-trapping-eh,dse' -S < %s | FileCheck %s
 
 ; Under asynchronous EH, DSEState::isRemovable must check
 ; !SI->mayThrow() on StoreInst and !MI->mayThrow() on MemSetInst so faulting
@@ -33,13 +33,13 @@ entry:
 }
 
 ; CHECK-LABEL: define void @dse_malloc_store_free(
-; CHECK: store i32 42, ptr %p
+; CHECK: call void @llvm.trapping.store.i32.p0(i32 42, ptr align 4 %p)
 ; CHECK: ret void
 
 ; CHECK-LABEL: define void @dse_malloc_memset_free(
-; CHECK: call void @llvm.memset.p0.i64(ptr %p
+; CHECK: call void @llvm.trapping.memset.p0.i64(ptr %p
 ; CHECK: ret void
 
 ; CHECK-LABEL: define void @dse_oob_alloca_store(
-; CHECK: store i32 7, ptr %gep
+; CHECK: call void @llvm.trapping.store.i32.p0(i32 7, ptr align 4 %gep)
 ; CHECK: ret void

@@ -1,4 +1,4 @@
-; RUN: opt -passes=dse -S < %s | FileCheck %s
+; RUN: opt -passes='lower-trapping-eh,dse' -S < %s | FileCheck %s
 
 ; Under asynchronous EH, even in a callee without a personality
 ; function, a hardware fault can invoke a caller's SEH Phase-1 filter BEFORE
@@ -26,11 +26,11 @@ entry:
 }
 
 ; CHECK-LABEL: define void @escaped_alloca_before_fault(
-; CHECK: store ptr %a, ptr @g
-; CHECK: store i32 42, ptr %a
-; CHECK: load i32, ptr %bad
+; CHECK: call void @llvm.trapping.store.p0.p0(ptr %a, ptr align 8 @g)
+; CHECK: store volatile i32 42, ptr %a
+; CHECK: call i32 @llvm.trapping.load.i32.p0(ptr align 4 %bad)
 
 ; CHECK-LABEL: define void @escaped_byval_before_fault(
-; CHECK: store ptr %a, ptr @g
-; CHECK: store i32 42, ptr %a
-; CHECK: load i32, ptr %bad
+; CHECK: call void @llvm.trapping.store.p0.p0(ptr %a, ptr align 8 @g)
+; CHECK: call void @llvm.trapping.store.i32.p0(i32 42, ptr align 4 %a)
+; CHECK: call i32 @llvm.trapping.load.i32.p0(ptr align 4 %bad)

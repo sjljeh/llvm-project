@@ -646,7 +646,7 @@ bool llvm::hoistRegion(DomTreeNode *N, const LICMDependencies &Deps,
       // Attempt to remove floating point division out of the loop by
       // converting it to a reciprocal multiplication.
       if (I.getOpcode() == Instruction::FDiv && I.hasAllowReciprocal() &&
-          !I.mayThrow() && CurLoop->isLoopInvariant(I.getOperand(1))) {
+          CurLoop->isLoopInvariant(I.getOperand(1))) {
         auto Divisor = I.getOperand(1);
         auto One = llvm::ConstantFP::get(Divisor->getType(), 1.0);
         auto ReciprocalDivisor = BinaryOperator::CreateFDiv(One, Divisor);
@@ -1461,11 +1461,6 @@ static bool isSafeToExecuteUnconditionally(
     const Loop *CurLoop, const LoopSafetyInfo *SafetyInfo,
     OptimizationRemarkEmitter *ORE, const Instruction *CtxI,
     AssumptionCache *AC, bool AllowSpeculation) {
-  // Never hoist a potentially throwing instruction (e.g. faulting load/div/FP
-  // under asynchronous EH): hoisting it out of the loop can move the fault
-  // above earlier stores in the loop body or across an SEH scope boundary.
-  if (Inst.mayThrow())
-    return false;
   if (AllowSpeculation &&
       isSafeToSpeculativelyExecute(&Inst, CtxI, AC, DT, TLI))
     return true;
@@ -2559,7 +2554,7 @@ static bool isReassociableOp(Instruction *I, unsigned IntOpcode,
 /// actually occurred.
 static bool hoistMulAddAssociation(const ScalarOptions &Opts, Instruction &I,
                                    Loop &L, const LICMDependencies &Deps) {
-  if (I.mayThrow() || !isReassociableOp(&I, Instruction::Mul, Instruction::FMul))
+  if (!isReassociableOp(&I, Instruction::Mul, Instruction::FMul))
     return false;
   Value *VariantOp = I.getOperand(0);
   Value *InvariantOp = I.getOperand(1);
@@ -2661,14 +2656,13 @@ static bool hoistMulAddAssociation(const ScalarOptions &Opts, Instruction &I,
 static bool hoistBOAssociation(Instruction &I, Loop &L,
                                const LICMDependencies &Deps) {
   auto *BO = dyn_cast<BinaryOperator>(&I);
-  if (!BO || BO->mayThrow() || !BO->isAssociative())
+  if (!BO || !BO->isAssociative())
     return false;
 
   Instruction::BinaryOps Opcode = BO->getOpcode();
   bool LVInRHS = L.isLoopInvariant(BO->getOperand(0));
   auto *BO0 = dyn_cast<BinaryOperator>(BO->getOperand(LVInRHS));
-  if (!BO0 || BO0->mayThrow() || BO0->getOpcode() != Opcode ||
-      !BO0->isAssociative() ||
+  if (!BO0 || BO0->getOpcode() != Opcode || !BO0->isAssociative() ||
       BO0->hasNUsesOrMore(BO0->getType()->isIntegerTy() ? 2 : 3))
     return false;
 

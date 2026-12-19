@@ -1,6 +1,6 @@
-; RUN: opt -S -passes='sroa,early-cse,dse,gvn,loop-mssa(licm),sink' < %s | FileCheck %s
-; RUN: opt -S -passes='mem2reg,early-cse,dse,gvn,loop-mssa(licm),sink' < %s | FileCheck %s
-; RUN: opt -S -passes='loop-vectorize,slp-vectorizer' < %s | FileCheck %s --check-prefix=VEC
+; RUN: opt -S -passes='lower-trapping-eh,function(sroa,early-cse,dse,gvn,loop-mssa(licm),sink)' < %s | FileCheck %s
+; RUN: opt -S -passes='lower-trapping-eh,function(mem2reg,early-cse,dse,gvn,loop-mssa(licm),sink)' < %s | FileCheck %s
+; RUN: opt -S -passes='lower-trapping-eh,function(loop-vectorize,slp-vectorizer)' < %s | FileCheck %s --check-prefix=VEC
 
 declare i32 @__CxxFrameHandler3(...)
 declare void @llvm.seh.try.begin() nounwind
@@ -15,13 +15,13 @@ define i32 @sroa_dse_earlycse_gvn(ptr %p) #0 personality ptr @__CxxFrameHandler3
 ; CHECK-LABEL: define i32 @sroa_dse_earlycse_gvn(
 ; CHECK:       %obs = alloca i32, align 4
 ; CHECK-NOT:   %reg = alloca
-; CHECK:       store i32 0, ptr %obs
+; CHECK:       store volatile i32 0, ptr %obs
 ; CHECK:       invoke void @llvm.seh.try.begin()
-; CHECK:       store i32 1, ptr %obs
-; CHECK:       load i32, ptr %p
-; CHECK:       store i32 2, ptr %obs
+; CHECK:       store volatile i32 1, ptr %obs
+; CHECK:       call i32 @llvm.trapping.load.i32.p0(ptr align 4 %p)
+; CHECK:       store volatile i32 2, ptr %obs
 ; CHECK:       catch:
-; CHECK:       load i32, ptr %obs
+; CHECK:       load volatile i32, ptr %obs
 ; CHECK:       catchret from %cp to label %done
 entry:
   %obs = alloca i32, align 4
@@ -64,10 +64,10 @@ define i32 @licm_async_loop(ptr %p, i32 %n) #0 personality ptr @__CxxFrameHandle
 ; CHECK-LABEL: define i32 @licm_async_loop(
 ; CHECK:       invoke void @llvm.seh.try.begin()
 ; CHECK:       loop:
-; CHECK:       store i32 %next, ptr %cnt
-; CHECK:       load i32, ptr %p
+; CHECK:       store volatile i32 %next, ptr %cnt
+; CHECK:       call i32 @llvm.trapping.load.i32.p0(ptr align 4 %p)
 ; CHECK:       catch:
-; CHECK:       load i32, ptr %cnt
+; CHECK:       load volatile i32, ptr %cnt
 entry:
   %cnt = alloca i32, align 4
   store i32 0, ptr %cnt, align 4
@@ -110,7 +110,7 @@ done:
 define double @sink_fdiv_try(double %a, double %b, i1 %c) #0 personality ptr @__CxxFrameHandler3 {
 ; CHECK-LABEL: define double @sink_fdiv_try(
 ; CHECK:       {{^}}try:
-; CHECK-NEXT:  %d = fdiv double %a, %b
+; CHECK-NEXT:  %d = call double @llvm.experimental.constrained.fdiv.f64(double %a, double %b, metadata !"round.dynamic", metadata !"fpexcept.strict")
 ; CHECK-NEXT:  invoke void @llvm.seh.try.end()
 entry:
   invoke void @llvm.seh.try.begin()
@@ -146,15 +146,15 @@ done:
 define i32 @licm_escaped_alloca_and_lv(ptr noalias %p, ptr noalias %out) #0 personality ptr @__CxxFrameHandler3 {
 ; CHECK-LABEL: define i32 @licm_escaped_alloca_and_lv(
 ; CHECK:       loop:
-; CHECK:       store i32 %next, ptr %y
-; CHECK:       load i32, ptr %gep
+; CHECK:       store volatile i32 %next, ptr %y
+; CHECK:       call i32 @llvm.trapping.load.i32.p0(ptr align 4 %gep)
 ; CHECK:       catch:
-; CHECK:       load ptr, ptr %px
+; CHECK:       load volatile ptr, ptr %px
 ;
 ; VEC-LABEL: define i32 @licm_escaped_alloca_and_lv(
 ; VEC-NOT:   vector.body
 ; VEC-NOT:   load <
-; VEC:       load i32, ptr %gep
+; VEC:       call i32 @llvm.trapping.load.i32.p0(ptr align 4 %gep)
 entry:
   %x = alloca i32, align 4
   %y = alloca i32, align 4

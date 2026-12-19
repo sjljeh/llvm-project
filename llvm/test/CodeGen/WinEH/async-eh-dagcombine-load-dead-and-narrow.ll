@@ -1,4 +1,4 @@
-; RUN: llc -mtriple=x86_64-pc-windows-msvc -O2 < %s | FileCheck %s
+; RUN: opt -passes=lower-trapping-eh -mtriple=x86_64-pc-windows-msvc < %s | llc -mtriple=x86_64-pc-windows-msvc -O2 | FileCheck %s
 
 ; Under asynchronous EH, DAGCombiner::visitLOAD must NOT:
 ; (1) delete a load whose use simplifies away during SDAG combining

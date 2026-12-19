@@ -1,6 +1,6 @@
-; RUN: opt -S -passes='early-cse<memssa>,dse' < %s | FileCheck %s --check-prefix=DSE
-; RUN: opt -S -passes='gvn' < %s | FileCheck %s --check-prefix=GVN
-; RUN: opt -S -passes='jump-threading' < %s | FileCheck %s --check-prefix=JT
+; RUN: opt -S -passes='lower-trapping-eh,early-cse<memssa>,dse' < %s | FileCheck %s --check-prefix=DSE
+; RUN: opt -S -passes='lower-trapping-eh,gvn' < %s | FileCheck %s --check-prefix=GVN
+; RUN: opt -S -passes='lower-trapping-eh,jump-threading' < %s | FileCheck %s --check-prefix=JT
 
 declare i32 @__CxxFrameHandler3(...)
 declare void @llvm.seh.try.begin() nounwind
@@ -12,9 +12,9 @@ declare void @use_i32(i32) nounwind
 ; NOT eliminated when running under early-cse<memssa>,dse.
 define i32 @dse_bug10_memoryuse_load_barrier(ptr %p) #0 personality ptr @__CxxFrameHandler3 {
 ; DSE-LABEL: define i32 @dse_bug10_memoryuse_load_barrier(
-; DSE:         store i32 1, ptr %obs
-; DSE:         %v = load i32, ptr %p
-; DSE:         store i32 2, ptr %obs
+; DSE:         store volatile i32 1, ptr %obs
+; DSE:         %v = call i32 @llvm.trapping.load.i32.p0(ptr align 4 %p)
+; DSE:         store volatile i32 2, ptr %obs
 entry:
   %obs = alloca i32, align 4
   store i32 0, ptr %obs, align 4
@@ -45,8 +45,8 @@ done:
 ; (load P; store V, P) under async EH because P may be PAGE_READONLY.
 define void @dse_bug11_store_is_noop_readonly(ptr %p) #0 {
 ; DSE-LABEL: define void @dse_bug11_store_is_noop_readonly(
-; DSE:         %v = load i32, ptr %p, align 4
-; DSE-NEXT:    store i32 %v, ptr %p, align 4
+; DSE:         %v = call i32 @llvm.trapping.load.i32.p0(ptr align 4 %p)
+; DSE-NEXT:    call void @llvm.trapping.store.i32.p0(i32 %v, ptr align 4 %p)
   %v = load i32, ptr %p, align 4
   store i32 %v, ptr %p, align 4
   ret void
@@ -58,7 +58,7 @@ define void @dse_bug11_store_is_noop_readonly(ptr %p) #0 {
 define void @dse_bug11_dom_cond_readonly(ptr %p) #0 {
 ; DSE-LABEL: define void @dse_bug11_dom_cond_readonly(
 ; DSE:       then:
-; DSE-NEXT:    store i32 42, ptr %p, align 4
+; DSE-NEXT:    call void @llvm.trapping.store.i32.p0(i32 42, ptr align 4 %p)
 entry:
   %v = load i32, ptr %p, align 4
   %cmp = icmp eq i32 %v, 42
@@ -79,12 +79,12 @@ define void @bug12_cleanuppad_memory_barrier(ptr %p) #0 personality ptr @__CxxFr
 ; DSE-LABEL: define void @bug12_cleanuppad_memory_barrier(
 ; DSE:       ehcleanup:
 ; DSE-NEXT:    %cp = cleanuppad within none []
-; DSE-NEXT:    %ov = load i32, ptr %obs, align 4
+; DSE-NEXT:    %ov = load volatile i32, ptr %obs, align 4
 ; DSE-NEXT:    call void @use_i32(i32 %ov)
 ; GVN-LABEL: define void @bug12_cleanuppad_memory_barrier(
 ; GVN:       ehcleanup:
 ; GVN-NEXT:    %cp = cleanuppad within none []
-; GVN-NEXT:    %ov = load i32, ptr %obs, align 4
+; GVN-NEXT:    %ov = load volatile i32, ptr %obs, align 4
 ; GVN-NEXT:    call void @use_i32(i32 %ov)
 entry:
   %obs = alloca i32, align 4
@@ -114,8 +114,8 @@ exit:
 define i32 @jt_no_hoist_faulting_load_above_store(ptr %p, ptr %out, i1 %c) #0 {
 ; JT-LABEL: define i32 @jt_no_hoist_faulting_load_above_store(
 ; JT:       merge:
-; JT:         store i32 1, ptr %out, align 4
-; JT:         %v2 = load i32, ptr %p, align 4
+; JT:         call void @llvm.trapping.store.i32.p0(i32 1, ptr align 4 %out)
+; JT:         %v2 = call i32 @llvm.trapping.load.i32.p0(ptr align 4 %p)
 entry:
   br i1 %c, label %left, label %right
 

@@ -1,5 +1,5 @@
-; RUN: llc -mtriple=alpha-pc-windows-msvc -O2 -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,A32
-; RUN: llc -mtriple=alpha64-pc-windows-msvc -O2 -verify-machineinstrs < %s | FileCheck %s --check-prefixes=CHECK,A64
+; RUN: opt -mtriple=alpha-pc-windows-msvc -passes=lower-trapping-eh -S < %s | llc -mtriple=alpha-pc-windows-msvc -O2 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,A32
+; RUN: opt -mtriple=alpha64-pc-windows-msvc -passes=lower-trapping-eh -S < %s | llc -mtriple=alpha64-pc-windows-msvc -O2 -verify-machineinstrs | FileCheck %s --check-prefixes=CHECK,A64
 
 ; Verify Alpha32 and Alpha64 WinEH backend hooks:
 ; 1. ISD::BlockAddress + llvm.seh.localunwind -> __jump_unwind(ParentCFA, TargetPc).

@@ -230,9 +230,12 @@ static bool isStateStoreNeeded(CallBase &Call) {
   if (isSehScopeBegin(Call) || isSehScopeEnd(Call) || isSehTryBegin(Call) ||
       isSehTryEnd(Call))
     return true;
+  if (!Call.doesNotThrow())
+    return true;
   if (usesAsynchronousEH(*Call.getFunction()))
-    return mayFaultUnderAsyncEH(Call);
-  return !Call.doesNotThrow();
+    return !isa<IntrinsicInst>(&Call) || isa<ConstrainedFPIntrinsic>(&Call) ||
+           isa<MemIntrinsic>(&Call);
+  return false;
 }
 
 bool AlphaWinEHStateImpl::run(Function &F) {

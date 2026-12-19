@@ -1,6 +1,6 @@
-; RUN: llc -mtriple=x86_64-pc-windows-msvc < %s | FileCheck %s --check-prefix=X64
-; RUN: llc -mtriple=i686-pc-windows-msvc < %s | FileCheck %s --check-prefix=X86
-; RUN: %if aarch64-registered-target %{ llc -mtriple=aarch64-pc-windows-msvc < %s | FileCheck %s --check-prefix=ARM64 %}
+; RUN: opt -passes=lower-trapping-eh -mtriple=x86_64-pc-windows-msvc < %s | llc -mtriple=x86_64-pc-windows-msvc | FileCheck %s --check-prefix=X64
+; RUN: opt -passes=lower-trapping-eh -mtriple=i686-pc-windows-msvc < %s | llc -mtriple=i686-pc-windows-msvc | FileCheck %s --check-prefix=X86
+; RUN: %if aarch64-registered-target %{ opt -passes=lower-trapping-eh -mtriple=aarch64-pc-windows-msvc < %s | llc -mtriple=aarch64-pc-windows-msvc | FileCheck %s --check-prefix=ARM64 %}
 
 declare i32 @__CxxFrameHandler3(...)
 declare void @llvm.seh.try.begin() nounwind

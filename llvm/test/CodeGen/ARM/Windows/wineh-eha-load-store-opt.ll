@@ -1,4 +1,4 @@
-; RUN: llc -mtriple=thumbv7-pc-windows-msvc -O2 < %s | FileCheck %s
+; RUN: opt -mtriple=thumbv7-pc-windows-msvc -passes=lower-trapping-eh -S < %s | llc -mtriple=thumbv7-pc-windows-msvc -O2 | FileCheck %s
 
 declare i32 @__CxxFrameHandler3(...)
 declare void @llvm.seh.try.begin() nounwind

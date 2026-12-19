@@ -1,4 +1,4 @@
-; RUN: opt -passes=argpromotion -S %s | FileCheck %s
+; RUN: opt -passes='lower-trapping-eh,argpromotion' -S %s | FileCheck %s
 
 ; Do not promote pointer arguments of a callee invoked from an asynchronous-EH
 ; caller (such as Windows SEH __try): hoisting a non-volatile load from the
@@ -12,7 +12,7 @@ declare i32 @llvm.eh.exceptioncode(token)
 
 define internal i32 @load_ptr(ptr %p) noinline nounwind {
 ; CHECK-LABEL: define internal i32 @load_ptr(ptr %p)
-; CHECK-NEXT:    %v = load i32, ptr %p, align 4
+; CHECK-NEXT:    %v = call i32 @llvm.trapping.load.i32.p0(ptr align 4 %p)
 ; CHECK-NEXT:    ret i32 %v
   %v = load i32, ptr %p, align 4
   ret i32 %v

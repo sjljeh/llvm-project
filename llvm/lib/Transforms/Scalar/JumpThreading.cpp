@@ -1362,11 +1362,6 @@ bool JumpThreadingPass::simplifyPartiallyRedundantLoad(LoadInst *LoadI) {
     return *GuaranteedToTransfer;
   };
 
-  // Do not hoist a potentially throwing load (e.g. under asynchronous EH) into
-  // an unavailable predecessor above earlier non-aliasing stores in LoadBB.
-  if (PredsScanned.size() != AvailablePreds.size() && LoadI->mayThrow())
-    return false;
-
   // If there is exactly one predecessor where the value is unavailable, the
   // already computed 'OneUnavailablePred' block is it.  If it ends in an
   // unconditional branch, we know that it isn't a critical edge.

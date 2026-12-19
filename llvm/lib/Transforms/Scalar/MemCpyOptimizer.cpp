@@ -33,7 +33,6 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
-#include "llvm/IR/AsyncEH.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
@@ -275,9 +274,8 @@ void MemsetRanges::addRange(int64_t Start, int64_t Size, Value *Ptr,
 static bool mayBeVisibleThroughUnwinding(Value *V, Instruction *Start,
                                          Instruction *End) {
   assert(Start->getParent() == End->getParent() && "Must be in same block");
-  const Function *F = Start->getFunction();
   // Function can't unwind, so it also can't be visible through unwinding.
-  if (!usesAsynchronousEH(*F) && F->doesNotThrow())
+  if (Start->getFunction()->doesNotThrow())
     return false;
 
   // Object is not visible on unwind.

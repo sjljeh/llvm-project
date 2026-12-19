@@ -1,5 +1,5 @@
-; RUN: opt -passes=early-cse -S < %s | FileCheck %s
-; RUN: opt -passes=gvn -S < %s | FileCheck %s
+; RUN: opt -passes='lower-trapping-eh,early-cse' -S < %s | FileCheck %s
+; RUN: opt -passes='lower-trapping-eh,gvn' -S < %s | FileCheck %s
 
 ; Under asynchronous EH, EarlyCSE must NOT CSE a trapping FP
 ; division across an intervening call (such as `_controlfp` unmasking FP traps
@@ -17,6 +17,6 @@ entry:
 }
 
 ; CHECK-LABEL: define double @test_earlycse_fp_across_call(
-; CHECK: %r1 = fdiv double %a, %b
+; CHECK: %r1 = call double @llvm.experimental.constrained.fdiv.f64(double %a, double %b, metadata !"round.dynamic", metadata !"fpexcept.strict")
 ; CHECK: call void @unmask_fp_traps()
-; CHECK: %r2 = fdiv double %a, %b
+; CHECK: %r2 = call double @llvm.experimental.constrained.fdiv.f64(double %a, double %b, metadata !"round.dynamic", metadata !"fpexcept.strict")

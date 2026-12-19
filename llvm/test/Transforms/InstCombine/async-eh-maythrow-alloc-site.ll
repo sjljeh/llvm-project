@@ -1,4 +1,4 @@
-; RUN: opt -passes=instcombine -S < %s | FileCheck %s
+; RUN: opt -passes='lower-trapping-eh,instcombine' -S < %s | FileCheck %s
 
 ; Under asynchronous EH, isRemovableWrite and
 ; isAllocSiteRemovable must check mayThrow() so faulting memcpy/memset/stores
@@ -33,17 +33,17 @@ entry:
 }
 
 ; CHECK-LABEL: define void @memcpy_from_param_to_alloca(
-; CHECK: call void @llvm.memcpy.p0.p0.i64(
+; CHECK: call void @llvm.trapping.memcpy.p0.p0.i64(
 ; CHECK: ret void
 
 ; CHECK-LABEL: define void @malloc_store_free(
 ; CHECK: call ptr @malloc(
-; CHECK: store i32 42, ptr
+; CHECK: call void @llvm.trapping.store.i32.p0(i32 42, ptr align 4
 ; CHECK: call void @free(
 ; CHECK: ret void
 
 ; CHECK-LABEL: define void @malloc_memset_free(
 ; CHECK: call ptr @malloc(
-; CHECK: call void @llvm.memset.p0.i64(
+; CHECK: call void @llvm.trapping.memset.p0.i64(
 ; CHECK: call void @free(
 ; CHECK: ret void

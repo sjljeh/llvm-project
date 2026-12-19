@@ -1,7 +1,7 @@
-; RUN: llc -mtriple=x86_64-pc-windows-msvc -O0 < %s | FileCheck %s --check-prefix=X64
-; RUN: llc -mtriple=x86_64-pc-windows-msvc -O2 < %s | FileCheck %s --check-prefix=X64
-; RUN: llc -mtriple=aarch64-pc-windows-msvc -O0 < %s | FileCheck %s --check-prefix=ARM64
-; RUN: llc -mtriple=aarch64-pc-windows-msvc -O2 < %s | FileCheck %s --check-prefix=ARM64
+; RUN: opt -passes=lower-trapping-eh -mtriple=x86_64-pc-windows-msvc < %s | llc -mtriple=x86_64-pc-windows-msvc -O0 | FileCheck %s --check-prefix=X64
+; RUN: opt -passes=lower-trapping-eh -mtriple=x86_64-pc-windows-msvc < %s | llc -mtriple=x86_64-pc-windows-msvc -O2 | FileCheck %s --check-prefix=X64
+; RUN: opt -passes=lower-trapping-eh -mtriple=aarch64-pc-windows-msvc < %s | llc -mtriple=aarch64-pc-windows-msvc -O0 | FileCheck %s --check-prefix=ARM64
+; RUN: opt -passes=lower-trapping-eh -mtriple=aarch64-pc-windows-msvc < %s | llc -mtriple=aarch64-pc-windows-msvc -O2 | FileCheck %s --check-prefix=ARM64
 
 ; Under asynchronous EH, DAGCombiner::visitSTORE must NOT eliminate
 ; self-stores (`*p = *p`, even at -O0) or `store undef, p`, since either can

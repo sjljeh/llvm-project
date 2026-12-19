@@ -43,7 +43,6 @@
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
-#include "llvm/IR/AsyncEH.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Argument.h"
@@ -851,12 +850,6 @@ static Function *promoteArguments(Function *F, FunctionAnalysisManager &FAM,
 
     // Can't change signature of musttail callee
     if (CB->isMustTailCall())
-      return nullptr;
-
-    // Do not hoist pointer loads out of a callee into an asynchronous-EH
-    // caller (e.g. SEH __try), where inserting non-volatile loads before an
-    // invoke can fold a caught fault (such as loading null) to poison.
-    if (usesAsynchronousEH(*CB->getFunction()))
       return nullptr;
 
     if (CB->getFunction() == F)

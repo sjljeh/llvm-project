@@ -3925,10 +3925,6 @@ void SelectionDAGBuilder::visitBinary(const User &I, unsigned Opcode) {
   SDValue BinNodeValue = DAG.getNode(Opcode, getCurSDLoc(), Op1.getValueType(),
                                      Op1, Op2, Flags);
   setValue(&I, BinNodeValue);
-  if ((Opcode == ISD::UDIV || Opcode == ISD::SREM || Opcode == ISD::UREM) &&
-      isa<Instruction>(&I) && cast<Instruction>(&I)->mayThrow())
-    DAG.setRoot(DAG.getNode(ISD::FAKE_USE, getCurSDLoc(), MVT::Other,
-                            getRoot(), BinNodeValue));
 }
 
 void SelectionDAGBuilder::visitShift(const User &I, unsigned Opcode) {
@@ -3977,12 +3973,8 @@ void SelectionDAGBuilder::visitSDiv(const User &I) {
   SDNodeFlags Flags;
   Flags.setExact(isa<PossiblyExactOperator>(&I) &&
                  cast<PossiblyExactOperator>(&I)->isExact());
-  SDValue Res = DAG.getNode(ISD::SDIV, getCurSDLoc(), Op1.getValueType(), Op1,
-                            Op2, Flags);
-  setValue(&I, Res);
-  if (isa<Instruction>(&I) && cast<Instruction>(&I)->mayThrow())
-    DAG.setRoot(DAG.getNode(ISD::FAKE_USE, getCurSDLoc(), MVT::Other,
-                            getRoot(), Res));
+  setValue(&I, DAG.getNode(ISD::SDIV, getCurSDLoc(), Op1.getValueType(), Op1,
+                           Op2, Flags));
 }
 
 void SelectionDAGBuilder::visitICmp(const ICmpInst &I) {
@@ -5059,22 +5051,11 @@ void SelectionDAGBuilder::visitLoad(const LoadInst &I) {
   bool isVolatile = I.isVolatile();
   MachineMemOperand::Flags MMOFlags =
       TLI.getLoadMemOperandFlags(I, DAG.getDataLayout(), AC, LibInfo);
-  // Under asynchronous EH (/EHa / SEH), a potentially faulting load must be
-  // serialized on the DAG root so RemoveDeadNodes cannot drop it if its value
-  // uses fold away during DAG combining and so it cannot reorder across
-  // observable stores or faults. If it is already unused at IR level, mark it
-  // volatile as well.
-  bool IsAsyncThrowingLoad = !isVolatile && I.mayThrow();
-  if (IsAsyncThrowingLoad && I.use_empty()) {
-    isVolatile = true;
-    MMOFlags |= MachineMemOperand::MOVolatile;
-  }
 
   SDValue Root;
   bool ConstantMemory = false;
-  if (isVolatile || IsAsyncThrowingLoad)
-    // Serialize volatile and potentially faulting async-EH loads with other
-    // side effects.
+  if (isVolatile)
+    // Serialize volatile loads with other side effects.
     Root = getRoot();
   else if (NumValues > MaxParallelChains)
     Root = getMemoryRoot();
@@ -5149,7 +5130,7 @@ void SelectionDAGBuilder::visitLoad(const LoadInst &I) {
   if (!ConstantMemory) {
     SDValue Chain = DAG.getNode(ISD::TokenFactor, dl, MVT::Other,
                                 ArrayRef(Chains.data(), ChainI));
-    if (isVolatile || IsAsyncThrowingLoad)
+    if (isVolatile)
       DAG.setRoot(Chain);
     else
       PendingLoads.push_back(Chain);

@@ -1,5 +1,5 @@
-; RUN: llc -mtriple=x86_64-pc-windows-msvc -O2 < %s | FileCheck %s
-; RUN: llc -mtriple=x86_64-pc-windows-msvc -O2 -filetype=obj < %s -o %t.obj
+; RUN: opt -passes=lower-trapping-eh -mtriple=x86_64-pc-windows-msvc < %s | llc -mtriple=x86_64-pc-windows-msvc -O2 | FileCheck %s
+; RUN: opt -passes=lower-trapping-eh -mtriple=x86_64-pc-windows-msvc < %s | llc -mtriple=x86_64-pc-windows-msvc -O2 -filetype=obj -o %t.obj
 
 declare i32 @__C_specific_handler(...)
 declare i32 @__CxxFrameHandler4(...)

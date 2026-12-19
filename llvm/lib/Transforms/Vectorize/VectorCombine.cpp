@@ -2061,8 +2061,7 @@ bool VectorCombine::foldInsertElementsToStores(Instruction &I) {
   // have the same base address and block, have scalar elements whose type size
   // equals their store size, and no intervening operation modifies the updated
   // memory.
-  if (!Load->isSimple() || Load->mayThrow() || SI->mayThrow() ||
-      Load->getParent() != SI->getParent() ||
+  if (!Load->isSimple() || Load->getParent() != SI->getParent() ||
       !DL->typeSizeEqualsStoreSize(Load->getType()->getScalarType()) ||
       SrcAddr != SI->getPointerOperand()->stripPointerCasts())
     return false;
@@ -2196,12 +2195,8 @@ bool VectorCombine::scalarizeLoad(Instruction &I) {
   auto *VecTy = cast<VectorType>(LI->getType());
 
   // The isSimple() check could be isUnordered(), but for now we cowardly
-  // refuse to handle even unordered atomics. Under async EH, also bail out on
-  // mayThrow() loads (to preserve lane faults, prevent sinking across faults,
-  // and avoid infinite worklist re-queuing when LI cannot be trivially erased)
-  // and on dead loads with no uses.
-  if (!LI->isSimple() || LI->use_empty() || LI->mayThrow() ||
-      !DL->typeSizeEqualsStoreSize(VecTy->getScalarType()))
+  // refuse to handle even unordered atomics.
+  if (!LI->isSimple() || !DL->typeSizeEqualsStoreSize(VecTy->getScalarType()))
     return false;
 
   bool AllExtracts = true;
@@ -7184,17 +7179,6 @@ bool VectorCombine::foldShuffleOfAdjacentLoads(Instruction &I) {
   if (isMemModifiedBetween(Opts, std::next(FirstLoad->getIterator()),
                            LastLoad->getIterator(), FirstLoc, AA))
     return false;
-
-  // Do not sink a potentially faulting FirstLoad (e.g. under asynchronous EH)
-  // past intervening stores, calls, faulting operations, or SEH scope
-  // boundaries to merge with LastLoad.
-  if (FirstLoad->mayThrow()) {
-    for (const Instruction &Mid : make_range(std::next(FirstLoad->getIterator()),
-                                             LastLoad->getIterator())) {
-      if (Mid.mayWriteToMemory() || Mid.mayThrow())
-        return false;
-    }
-  }
 
   // case 1: wide load = LowLoad + HighLoad   ,
   //         shuffle 0th operand = LowLoad

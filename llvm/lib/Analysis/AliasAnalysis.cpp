@@ -36,10 +36,8 @@
 #include "llvm/Analysis/TypeBasedAliasAnalysis.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Argument.h"
-#include "llvm/IR/AsyncEH.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
-#include "llvm/IR/Function.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Type.h"
@@ -665,11 +663,6 @@ ModRefInfo AAResults::getModRefInfo(const Instruction *I,
     return getModRefInfo((const CatchPadInst *)I, Loc, AAQIP);
   case Instruction::CatchRet:
     return getModRefInfo((const CatchReturnInst *)I, Loc, AAQIP);
-  case Instruction::CleanupPad:
-  case Instruction::LandingPad:
-    if (!I->mayReadOrWriteMemory())
-      return ModRefInfo::NoModRef;
-    return Loc.Ptr ? getModRefInfoMask(Loc, AAQIP) : ModRefInfo::ModRef;
   default:
     assert(!I->mayReadOrWriteMemory() &&
            "Unhandled memory access instruction!");
@@ -973,53 +966,17 @@ bool llvm::isEscapeSource(const Value *V) {
   return false;
 }
 
-bool llvm::isNotVisibleOnUnwind(
-    const Value *Object, bool &RequiresNoCaptureBeforeUnwind,
-    const SmallPtrSetImpl<const BasicBlock *> *AsyncEHReachable) {
+bool llvm::isNotVisibleOnUnwind(const Value *Object,
+                                bool &RequiresNoCaptureBeforeUnwind) {
   RequiresNoCaptureBeforeUnwind = false;
 
-  // Alloca goes out of scope on unwind, except under asynchronous EH (/EHa or
-  // explicit SEH __try) when an in-function EH handler may observe the alloca
-  // if a hardware fault unwinds before the function returns, or when a Windows
-  // SEH Phase-1 filter in a caller inspects an escaped alloca before this frame
-  // is unwound.
-  if (const auto *AI = dyn_cast<AllocaInst>(Object)) {
-    const Function *F = AI->getFunction();
-    if (F) {
-      if (F->hasPersonalityFn()) {
-        if (AsyncEHReachable) {
-          if (isAllocaObservableInAsyncEH(*AI, *AsyncEHReachable,
-                                          /*AllowSingleEntryStore=*/false))
-            return false;
-        } else if (usesAsynchronousEH(*F) &&
-                   isAllocaObservableInAsyncEH(
-                       *AI, /*EHReachable=*/nullptr,
-                       /*AllowSingleEntryStore=*/false)) {
-          return false;
-        }
-      }
-      if (usesAsynchronousEH(*F))
-        RequiresNoCaptureBeforeUnwind = true;
-    }
+  // Alloca goes out of scope on unwind.
+  if (isa<AllocaInst>(Object))
     return true;
-  }
 
-  // Byval goes out of scope on unwind (except if an in-function async-EH
-  // handler may inspect it on hardware fault, or if a Windows SEH Phase-1
-  // filter in a caller inspects an escaped byval argument before this frame
-  // is unwound).
-  if (auto *A = dyn_cast<Argument>(Object)) {
-    const Function *F = A->getParent();
-    if (F) {
-      if (F->hasPersonalityFn() &&
-          (AsyncEHReachable ? !AsyncEHReachable->empty()
-                            : usesAsynchronousEH(*F)))
-        return false;
-      if (usesAsynchronousEH(*F))
-        RequiresNoCaptureBeforeUnwind = true;
-    }
+  // Byval goes out of scope on unwind.
+  if (auto *A = dyn_cast<Argument>(Object))
     return A->hasByValAttr() || A->hasAttribute(Attribute::DeadOnUnwind);
-  }
 
   // A noalias return is not accessible from any other code. If the pointer
   // does not escape prior to the unwind, then the caller cannot access the

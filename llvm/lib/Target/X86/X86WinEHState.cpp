@@ -791,14 +791,20 @@ bool WinEHStateFnPassImpl::isStateStoreNeeded(EHPersonality Personality,
     return true;
   }
 
-  // Under asynchronous EH (/EHa or explicit SEH __try), any call that can
-  // hardware-fault needs a state store.
+  // If the call may throw (including explicit @llvm.trapping.* intrinsics), it
+  // needs a state store.
+  if (!Call.doesNotThrow())
+    return true;
+
+  // Under asynchronous EH (/EHa or explicit SEH __try), non-intrinsic calls,
+  // constrained FP ops, trapping intrinsics, and volatile memory intrinsics
+  // can still hardware-fault.
   if (isAsynchronousEHPersonality(Personality) ||
       usesAsynchronousEH(*Call.getFunction()))
-    return mayFaultUnderAsyncEH(Call);
+    return !isa<IntrinsicInst>(&Call) || isa<ConstrainedFPIntrinsic>(&Call) ||
+           isa<AnyMemIntrinsic>(&Call) || isTrappingIntrinsic(Call);
 
-  // If the function throws, it needs a state store.
-  return !Call.doesNotThrow();
+  return false;
 }
 
 void WinEHStateFnPassImpl::addStateStores(Function &F,

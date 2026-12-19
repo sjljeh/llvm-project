@@ -935,14 +935,6 @@ uint32_t GVNValueTable::lookupOrAdd(Value *V) {
     return NextValueNumber++;
   }
 
-  // Under asynchronous EH, non-memory/non-call instructions that may trap
-  // (e.g. FP ops whose trapping depends on MXCSR/controlfp, or integer div)
-  // must not be CSE'd across calls or SEH scopes.
-  if (!isa<CallInst, LoadInst, StoreInst>(I) && I->mayThrow()) {
-    ValueNumbering[V] = NextValueNumber;
-    return NextValueNumber++;
-  }
-
   Expression Exp;
   switch (I->getOpcode()) {
     case Instruction::Call:
@@ -2030,12 +2022,6 @@ void GVNPassImpl::eliminatePartiallyRedundantLoad(
 bool GVNPassImpl::performLoadPRE(LoadInst *Load,
                                  AvailValInBlkVect &ValuesPerBlock,
                                  UnavailBlkVect &UnavailableBlocks) {
-  // Do not hoist a potentially throwing load (e.g. under asynchronous EH) into
-  // predecessors: doing so can move the fault above earlier non-aliasing stores
-  // in LoadBB (observable by EH handlers) or across an SEH scope boundary.
-  if (Load->mayThrow())
-    return false;
-
   // Okay, we have *some* definitions of the value.  This means that the value
   // is available in some of our (transitive) predecessors.  Lets think about
   // doing PRE of this load.  This will involve inserting a new load into the
@@ -2305,9 +2291,6 @@ bool GVNPassImpl::performLoadPRE(LoadInst *Load,
 bool GVNPassImpl::performLoopLoadPRE(LoadInst *Load,
                                      AvailValInBlkVect &ValuesPerBlock,
                                      UnavailBlkVect &UnavailableBlocks) {
-  if (Load->mayThrow())
-    return false;
-
   const Loop *L = LI->getLoopFor(Load->getParent());
   // TODO: Generalize to other loop blocks that dominate the latch.
   if (!L || L->getHeader() != Load->getParent())

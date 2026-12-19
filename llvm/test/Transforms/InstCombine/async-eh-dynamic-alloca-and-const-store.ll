@@ -1,5 +1,5 @@
-; RUN: opt -passes=instcombine -S < %s | FileCheck %s
-; RUN: opt -passes=sroa -S < %s | FileCheck %s --check-prefix=SROA
+; RUN: opt -passes='lower-trapping-eh,instcombine' -S < %s | FileCheck %s
+; RUN: opt -passes='lower-trapping-eh,sroa' -S < %s | FileCheck %s --check-prefix=SROA
 
 ; Under asynchronous EH:
 ; (1) InstCombine::visitAllocSite must NOT delete a dynamic alloca (which
@@ -26,7 +26,7 @@ entry:
 ; CHECK: ret i32 0
 
 ; CHECK-LABEL: define i32 @test_store_to_const_global(
-; CHECK: store i32 99, ptr @ro, align 4
+; CHECK: call void @llvm.trapping.store.i32.p0(i32 99, ptr align 4 @ro)
 ; CHECK: ret i32 1
 
 define i32 @test_sroa_dyn_alloca(i64 %n) "async-exceptions" {

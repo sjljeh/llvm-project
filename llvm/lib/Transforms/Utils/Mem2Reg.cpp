@@ -14,7 +14,6 @@
 #include "llvm/Transforms/Utils/Mem2Reg.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AssumptionCache.h"
-#include "llvm/IR/AsyncEH.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
@@ -39,11 +38,6 @@ static bool promoteMemoryToRegister(Function &F, DominatorTree &DT,
   BasicBlock &BB = F.getEntryBlock(); // Get the entry node for the function
   bool Changed = false;
 
-  const bool IsAsyncEH = F.hasPersonalityFn() && usesAsynchronousEH(F);
-  SmallPtrSet<const BasicBlock *, 16> AsyncEHReachable;
-  if (IsAsyncEH)
-    collectAsyncEHObservableBlocks(F, AsyncEHReachable);
-
   while (true) {
     Allocas.clear();
 
@@ -51,8 +45,7 @@ static bool promoteMemoryToRegister(Function &F, DominatorTree &DT,
     // the entry node
     for (BasicBlock::iterator I = BB.begin(), E = --BB.end(); I != E; ++I)
       if (AllocaInst *AI = dyn_cast<AllocaInst>(I)) // Is it an alloca?
-        if (isAllocaPromotable(AI) &&
-            (!IsAsyncEH || !isAllocaObservableInAsyncEH(*AI, AsyncEHReachable)))
+        if (isAllocaPromotable(AI))
           Allocas.push_back(AI);
 
     if (Allocas.empty())

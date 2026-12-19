@@ -1,4 +1,4 @@
-; RUN: llc -mtriple=x86_64-pc-windows-msvc -O2 < %s | FileCheck %s
+; RUN: opt -passes=lower-trapping-eh -mtriple=x86_64-pc-windows-msvc < %s | llc -mtriple=x86_64-pc-windows-msvc -O2 | FileCheck %s
 
 ; Under asynchronous EH, MachineInstr::hasOrderedMemoryRef and
 ; isDereferenceableInvariantLoad must NOT treat arbitrary `dereferenceable` +

@@ -60,7 +60,6 @@
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/ConstantRangeList.h"
 #include "llvm/IR/Constants.h"
-#include "llvm/IR/AsyncEH.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/Dominators.h"
@@ -907,10 +906,8 @@ struct DSEState {
   // the function returns.
   DenseMap<const Value *, bool> InvisibleToCallerAfterRet;
   DenseMap<const Value *, uint64_t> InvisibleToCallerAfterRetBounded;
-  // Keep track of blocks with throwing instructions not modeled as MemoryDefs.
+  // Keep track of blocks with throwing instructions not modeled in MemorySSA.
   SmallPtrSet<BasicBlock *, 16> ThrowingBlocks;
-  bool IsAsyncEH = false;
-  SmallPtrSet<const BasicBlock *, 16> AsyncEHReachable;
   // Keep track of blocks containing fallthrough `@llvm.coro.end.*` intrinsics.
   // These blocks should be treated as though they return.
   SmallPtrSet<BasicBlock *, 16> CoroEndBlocks;
@@ -980,8 +977,7 @@ struct DSEState {
                            Instruction *UseInst);
 
   /// Returns true if \p Def is not read before returning from the function.
-  bool isWriteAtEndOfFunction(MemoryDef *Def, const MemoryLocation &DefLoc,
-                              bool VisibleOnUnwind);
+  bool isWriteAtEndOfFunction(MemoryDef *Def, const MemoryLocation &DefLoc);
 
   /// If \p I is a memory  terminator like llvm.lifetime.end or free, return a
   /// pair with the MemoryLocation terminated by \p I and a boolean flag
@@ -1118,17 +1114,14 @@ DSEState::DSEState(const ScalarOptions &Opts, Function &F, AliasAnalysis &AA,
                    const TargetLibraryInfo &TLI, const CycleInfo &CI)
     : Opts(Opts), F(F), AA(AA), EA(DT, nullptr, &CI), BatchAA(AA, &EA),
       MSSA(MSSA), DT(DT), PDT(PDT), TLI(TLI), DL(F.getDataLayout()), CI(CI) {
-  // Collect blocks with throwing instructions not modeled as MemoryDefs and
+  // Collect blocks with throwing instructions not modeled in MemorySSA and
   // alloc-like objects.
-  IsAsyncEH = usesAsynchronousEH(F);
-  if (IsAsyncEH && F.hasPersonalityFn())
-    collectAsyncEHObservableBlocks(F, AsyncEHReachable);
   unsigned PO = 0;
   for (BasicBlock *BB : post_order(&F)) {
     PostOrderNumbers[BB] = PO++;
     for (Instruction &I : *BB) {
       MemoryAccess *MA = MSSA.getMemoryAccess(&I);
-      if (I.mayThrow() && !isa_and_nonnull<MemoryDef>(MA))
+      if (I.mayThrow() && !MA)
         ThrowingBlocks.insert(I.getParent());
       if (AnyCoroEndInst *CEI = dyn_cast<AnyCoroEndInst>(&I)) {
         if (CEI->isFallthrough())
@@ -1368,8 +1361,7 @@ bool DSEState::isInvisibleToCallerAfterRet(const Value *V, const Value *Ptr,
 
 bool DSEState::isInvisibleToCallerOnUnwind(const Value *V) {
   bool RequiresNoCaptureBeforeUnwind;
-  if (!isNotVisibleOnUnwind(V, RequiresNoCaptureBeforeUnwind,
-                            IsAsyncEH ? &AsyncEHReachable : nullptr))
+  if (!isNotVisibleOnUnwind(V, RequiresNoCaptureBeforeUnwind))
     return false;
   if (!RequiresNoCaptureBeforeUnwind)
     return true;
@@ -1418,16 +1410,14 @@ DSEState::getLocForInst(Instruction *I, bool ConsiderInitializesAttr) {
 bool DSEState::isRemovable(Instruction *I) {
   assert(getLocForWrite(I) && "Must have analyzable write");
 
-  // Don't remove volatile/atomic or potentially throwing stores (e.g. under
-  // async EH where a store to null/read-only/OOB memory may fault).
+  // Don't remove volatile/atomic stores.
   if (StoreInst *SI = dyn_cast<StoreInst>(I))
-    return SI->isUnordered() && !SI->mayThrow();
+    return SI->isUnordered();
 
   if (auto *CB = dyn_cast<CallBase>(I)) {
-    // Don't remove volatile or potentially throwing memory intrinsics
-    // (memcpy/memmove/memset may fault under async EH).
+    // Don't remove volatile memory intrinsics.
     if (auto *MI = dyn_cast<MemIntrinsic>(CB))
-      return !MI->isVolatile() && !MI->mayThrow();
+      return !MI->isVolatile();
 
     // Never remove dead lifetime intrinsics, e.g. because they are followed
     // by a free.
@@ -1435,7 +1425,7 @@ bool DSEState::isRemovable(Instruction *I) {
       return false;
 
     return CB->use_empty() && CB->willReturn() && CB->doesNotThrow() &&
-           !CB->mayThrow() && !CB->isTerminator();
+           !CB->isTerminator();
   }
 
   return false;
@@ -1461,32 +1451,10 @@ bool DSEState::isCompleteOverwrite(const MemoryLocation &DefLoc,
 }
 
 bool DSEState::isWriteAtEndOfFunction(MemoryDef *Def,
-                                      const MemoryLocation &DefLoc,
-                                      bool VisibleOnUnwind) {
+                                      const MemoryLocation &DefLoc) {
   LLVM_DEBUG(dbgs() << "  Check if def " << *Def << " ("
                     << *Def->getMemoryInst()
                     << ") is at the end the function \n");
-  if (VisibleOnUnwind) {
-    Instruction *DefI = Def->getMemoryInst();
-    BasicBlock *DefBB = DefI->getParent();
-    for (Instruction &I :
-         llvm::make_range(std::next(DefI->getIterator()), DefBB->end()))
-      if (I.mayThrow())
-        return false;
-    if (!ThrowingBlocks.empty()) {
-      SmallVector<BasicBlock *, 8> BBWorkList(successors(DefBB));
-      SmallPtrSet<BasicBlock *, 8> VisitedBBs;
-      while (!BBWorkList.empty()) {
-        BasicBlock *BB = BBWorkList.pop_back_val();
-        if (!VisitedBBs.insert(BB).second)
-          continue;
-        if (ThrowingBlocks.contains(BB))
-          return false;
-        BBWorkList.append(succ_begin(BB), succ_end(BB));
-      }
-    }
-  }
-
   SmallVector<MemoryAccess *, 4> WorkList;
   SmallPtrSet<MemoryAccess *, 8> Visited;
 
@@ -1511,8 +1479,6 @@ bool DSEState::isWriteAtEndOfFunction(MemoryDef *Def,
     // TODO: Checking for aliasing is expensive. Consider reducing the amount
     // of times this is called and/or caching it.
     Instruction *UseInst = cast<MemoryUseOrDef>(UseAccess)->getMemoryInst();
-    if (VisibleOnUnwind && UseInst->mayThrow())
-      return false;
     if (isReadClobber(DefLoc, UseInst)) {
       LLVM_DEBUG(dbgs() << "  ... hit read clobber " << *UseInst << ".\n");
       return false;
@@ -2123,8 +2089,7 @@ bool DSEState::eliminateDeadWritesAtEndOfFunction() {
       if (!isInvisibleToCallerAfterRet(UO, DefLoc->Ptr, DefLoc->Size))
         continue;
 
-      if (isWriteAtEndOfFunction(Def, *DefLoc,
-                                 !isInvisibleToCallerOnUnwind(UO))) {
+      if (isWriteAtEndOfFunction(Def, *DefLoc)) {
         // See through pointer-to-pointer bitcasts
         LLVM_DEBUG(dbgs() << "   ... MemoryDef is not accessed until the end "
                              "of the function\n");
@@ -2202,7 +2167,7 @@ bool DSEState::eliminateRedundantStoresViaDominatingConditions() {
       for (MemoryDef &Def :
            make_early_inc_range(make_isa_range<MemoryDef>(*Accesses))) {
         auto *SI = dyn_cast<StoreInst>(Def.getMemoryInst());
-        if (!SI || !SI->isUnordered() || SI->mayThrow())
+        if (!SI || !SI->isUnordered())
           continue;
 
         Instruction *LI = ActiveConditions.lookup(
@@ -2372,7 +2337,7 @@ bool DSEState::storeIsNoop(MemoryDef *Def, const Value *DefUO) {
   else
     return false;
 
-  if (!isRemovable(DefI) || DefI->mayThrow())
+  if (!isRemovable(DefI))
     return false;
 
   if (StoredConstant) {
@@ -2577,8 +2542,8 @@ DSEState::getInitializesArgMemLoc(const Instruction *I) {
 
   SmallVector<MemoryLocation, 1> Locations;
   for (const auto &[_, Args] : Arguments) {
-    auto IntersectedRanges = getIntersectedInitRangeList(
-        Args, CB->doesNotThrow() && !CB->mayThrow());
+    auto IntersectedRanges =
+        getIntersectedInitRangeList(Args, CB->doesNotThrow());
     if (IntersectedRanges.empty())
       continue;
 

@@ -1,4 +1,4 @@
-; RUN: opt -passes=licm -S < %s | FileCheck %s
+; RUN: opt -passes='lower-trapping-eh,function(loop-mssa(licm))' -S < %s | FileCheck %s
 
 ; Under asynchronous EH, LICM::hoistRegion must NOT hoist
 ; trapping FP ops (e.g. `fdiv arcp` reciprocal synthesis into loop preheader)
@@ -30,4 +30,4 @@ exit:
 ; CHECK: loop.ph:
 ; CHECK-NOT: fdiv
 ; CHECK: loop:
-; CHECK: fdiv arcp double %v, %d
+; CHECK: call double @llvm.experimental.constrained.fdiv.f64(double %v, double %d, metadata !"round.dynamic", metadata !"fpexcept.strict")

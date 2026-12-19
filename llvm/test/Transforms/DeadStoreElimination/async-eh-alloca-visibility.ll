@@ -1,4 +1,4 @@
-; RUN: opt -S -passes=dse < %s | FileCheck %s
+; RUN: opt -S -passes='lower-trapping-eh,dse' < %s | FileCheck %s
 
 declare i32 @__CxxFrameHandler3(...)
 declare void @may_fault(ptr)
@@ -14,13 +14,13 @@ declare void @escape(ptr)
 define i32 @dse_async_eh_alloca_visibility(ptr %p) "async-exceptions" personality ptr @__CxxFrameHandler3 {
 ; CHECK-LABEL: define i32 @dse_async_eh_alloca_visibility(
 ; CHECK-LABEL: entry:
-; CHECK:         store i32 1, ptr %obs
-; CHECK:         store i32 10, ptr %esc
+; CHECK:         store volatile i32 1, ptr %obs
+; CHECK:         store volatile i32 10, ptr %esc
 ; CHECK-NOT:     store i32 100, ptr %local
 ; CHECK:         call void @escape(ptr %esc)
-; CHECK:         store i32 0, ptr %p
-; CHECK:         store i32 2, ptr %obs
-; CHECK:         store i32 20, ptr %esc
+; CHECK:         call void @llvm.trapping.store.i32.p0(i32 0, ptr align 4 %p)
+; CHECK:         store volatile i32 2, ptr %obs
+; CHECK:         store volatile i32 20, ptr %esc
 ; CHECK:         store i32 200, ptr %local
 ; CHECK:         invoke void @may_fault(ptr %p)
 entry:

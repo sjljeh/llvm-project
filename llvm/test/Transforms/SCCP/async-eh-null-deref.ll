@@ -1,4 +1,4 @@
-; RUN: opt -passes='ipsccp,instcombine,simplifycfg' -S < %s | FileCheck %s
+; RUN: opt -passes='lower-trapping-eh,ipsccp,instcombine,simplifycfg' -S < %s | FileCheck %s
 
 ; When a non-/EHa TU is linked in Full LTO
 ; with an /EHa TU (module carries eh-asynch=1), functions from the non-/EHa TU
@@ -29,8 +29,8 @@ entry:
 
 ; CHECK-LABEL: define internal i32 @crash_read(
 ; CHECK-NOT: unreachable
-; CHECK: load i32, ptr null
+; CHECK: call i32 @llvm.trapping.load.i32.p0(ptr align 4 null)
 
 ; CHECK-LABEL: define internal void @crash_write(
 ; CHECK-NOT: unreachable
-; CHECK: store i32 42, ptr null
+; CHECK: call void @llvm.trapping.store.i32.p0(i32 42, ptr align 4 null)

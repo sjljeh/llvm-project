@@ -1,4 +1,4 @@
-; RUN: opt -passes=gvn -S < %s | FileCheck %s
+; RUN: opt -passes='lower-trapping-eh,gvn' -S < %s | FileCheck %s
 
 ; GVN::performLoopLoadPRE must NOT hoist a potentially-faulting
 ; load from a loop header into the preheader above an observable store.
@@ -34,7 +34,7 @@ exit:
 
 ; CHECK-LABEL: define i32 @test_gvn_loop_load_pre(
 ; CHECK: entry:
-; CHECK-NOT: load i32, ptr %p
+; CHECK-NOT: llvm.trapping.load
 ; CHECK: loop:
 ; CHECK: store i32 1, ptr %x
-; CHECK: load i32, ptr %p
+; CHECK: call i32 @llvm.trapping.load.i32.p0(ptr align 4 %p)

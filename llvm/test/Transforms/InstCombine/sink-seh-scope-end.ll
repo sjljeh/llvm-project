@@ -1,4 +1,4 @@
-; RUN: opt -passes=instcombine -S < %s | FileCheck %s
+; RUN: opt -passes='lower-trapping-eh,instcombine' -S < %s | FileCheck %s
 
 target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-pc-windows-msvc"
@@ -13,7 +13,7 @@ declare void @dtor()
 ; Potentially trapping load must NOT sink past invoke @llvm.seh.scope.end().
 ; CHECK-LABEL: define i32 @no_sink_load_across_scope_end(
 ; CHECK:       scope.body:
-; CHECK-NEXT:    %val = load i32, ptr %p, align 4
+; CHECK-NEXT:    %val = call i32 @llvm.trapping.load.i32.p0(ptr align 4 %p)
 ; CHECK-NEXT:    invoke void @llvm.seh.scope.end()
 ; CHECK:       cont:
 ; CHECK-NEXT:    ret i32 %val
@@ -39,7 +39,7 @@ ehcleanup:
 ; Potentially trapping sdiv must NOT sink past invoke @llvm.seh.scope.end().
 ; CHECK-LABEL: define i32 @no_sink_sdiv_across_scope_end(
 ; CHECK:       scope.body:
-; CHECK-NEXT:    %q = sdiv i32 100, %d
+; CHECK-NEXT:    %q = call i32 @llvm.trapping.sdiv.i32(i32 100, i32 %d)
 ; CHECK-NEXT:    invoke void @llvm.seh.scope.end()
 ; CHECK:       cont:
 ; CHECK-NEXT:    ret i32 %q
@@ -65,7 +65,7 @@ ehcleanup:
 ; Potentially trapping udiv must NOT sink past invoke @llvm.seh.try.end().
 ; CHECK-LABEL: define i32 @no_sink_udiv_across_try_end(
 ; CHECK:       try.body:
-; CHECK-NEXT:    %q = udiv i32 100, %d
+; CHECK-NEXT:    %q = call i32 @llvm.trapping.udiv.i32(i32 100, i32 %d)
 ; CHECK-NEXT:    invoke void @llvm.seh.try.end()
 ; CHECK:       cont:
 ; CHECK-NEXT:    ret i32 %q
@@ -117,7 +117,7 @@ ehcleanup:
 ; Multi-block sinking to a ret block must not sink sdiv across seh.scope.end.
 ; CHECK-LABEL: define i32 @no_multiblock_sink_sdiv(
 ; CHECK:       scope.body:
-; CHECK-NEXT:    %q = sdiv i32 100, %d
+; CHECK-NEXT:    %q = call i32 @llvm.trapping.sdiv.i32(i32 100, i32 %d)
 ; CHECK-NEXT:    br i1 %cond
 ; CHECK:       ret.bb:
 ; CHECK-NEXT:    ret i32 %q

@@ -1039,8 +1039,6 @@ static bool narrowUDivOrURem(BinaryOperator *Instr, const ConstantRange &XCR,
 bool CVPImpl::processUDivOrURem(BinaryOperator *Instr) {
   assert(Instr->getOpcode() == Instruction::UDiv ||
          Instr->getOpcode() == Instruction::URem);
-  if (Instr->mayThrow())
-    return false;
   ConstantRange XCR = LVI->getConstantRangeAtUse(Instr->getOperandUse(0),
                                                  /*UndefAllowed*/ false);
   // Allow undef for RHS, as we can assume it is division by zero UB.
@@ -1175,8 +1173,6 @@ bool CVPImpl::processSDiv(BinaryOperator *SDI, const ConstantRange &LCR,
 bool CVPImpl::processSDivOrSRem(BinaryOperator *Instr) {
   assert(Instr->getOpcode() == Instruction::SDiv ||
          Instr->getOpcode() == Instruction::SRem);
-  if (Instr->mayThrow())
-    return false;
   ConstantRange LCR =
       LVI->getConstantRangeAtUse(Instr->getOperandUse(0), /*AllowUndef*/ false);
   // Allow undef for RHS, as we can assume it is division by zero UB.

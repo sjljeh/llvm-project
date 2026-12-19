@@ -1200,7 +1200,7 @@ unsigned Function::getVScaleValue() const {
 }
 
 bool llvm::NullPointerIsDefined(const Function *F, unsigned AS) {
-  if (F && (F->nullPointerIsDefined() || usesAsynchronousEH(*F)))
+  if (F && F->nullPointerIsDefined())
     return true;
 
   if (AS != 0)

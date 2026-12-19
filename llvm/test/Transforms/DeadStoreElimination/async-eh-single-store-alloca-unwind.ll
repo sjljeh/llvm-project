@@ -1,4 +1,4 @@
-; RUN: opt -passes=dse -S < %s | FileCheck %s
+; RUN: opt -passes='lower-trapping-eh,dse' -S < %s | FileCheck %s
 
 ; Single-entry-store exemption in isAllocaObservableInAsyncEH
 ; is valid for Mem2Reg/SROA promotion, NOT for isNotVisibleOnUnwind: DSE must
@@ -38,5 +38,5 @@ exit:
 !0 = !{i32 2, !"eh-asynch", i32 1}
 
 ; CHECK-LABEL: define void @test_single_store_alloca_unwind(
-; CHECK: store i32 42, ptr %x, align 4
-; CHECK: load i32, ptr %p, align 4
+; CHECK: store volatile i32 42, ptr %x, align 4
+; CHECK: call i32 @llvm.trapping.load.i32.p0(ptr align 4 %p)

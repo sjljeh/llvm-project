@@ -1,4 +1,4 @@
-; RUN: opt -S -passes=licm < %s | FileCheck %s
+; RUN: opt -S -passes='lower-trapping-eh,function(loop-mssa(licm))' < %s | FileCheck %s
 
 declare i32 @llvm.ctpop.i32(i32)
 declare i32 @llvm.bswap.i32(i32)
@@ -26,9 +26,8 @@ define void @test_eha_speculative_intrinsics(i32 %n, i32 %x, i32 %y, double %d, 
 ; CHECK-DAG:     %sat = call i32 @llvm.sadd.sat.i32(i32 %shl, i32 %y)
 ; CHECK:         br label %loop
 ; CHECK-LABEL: then:
-; CHECK-DAG:     %sq = call double @llvm.sqrt.f64(double %d)
-; CHECK-DAG:     %fm = call double @llvm.fma.f64(double %sq, double %d, double 1.000000e+00)
-; CHECK-DAG:     %fx = call { double, i32 } @llvm.frexp.f64.i32(double %d)
+; CHECK-DAG:     %sq = call double @llvm.experimental.constrained.sqrt.f64(double %d, metadata !"round.dynamic", metadata !"fpexcept.strict")
+; CHECK-DAG:     %fm = call double @llvm.experimental.constrained.fma.f64(double %sq, double %d, double 1.000000e+00, metadata !"round.dynamic", metadata !"fpexcept.strict")
 ; CHECK-DAG:     %dv = call i32 @llvm.sdiv.fix.i32(i32 %x, i32 %y, i32 1)
 ; CHECK:         call void @sink(
 entry:
@@ -74,7 +73,7 @@ declare void @may_fault(ptr)
 define i32 @test_eha_store_promotion(i32 %n, ptr %p) "async-exceptions" personality ptr @__CxxFrameHandler3 {
 ; CHECK-LABEL: define i32 @test_eha_store_promotion(
 ; CHECK-LABEL: loop:
-; CHECK:         store i32 %o1, ptr %obs
+; CHECK:         store volatile i32 %o1, ptr %obs
 ; CHECK-NOT:     store i32 %l1, ptr %local
 ; CHECK:         call void @may_fault(ptr %p)
 ; CHECK-LABEL: loop.exit:

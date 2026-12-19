@@ -1,4 +1,4 @@
-; RUN: opt -passes=instcombine -S < %s | FileCheck %s
+; RUN: opt -passes='lower-trapping-eh,instcombine' -S < %s | FileCheck %s
 
 ; Local.cpp::wouldInstructionBeTriviallyDead must NOT delete
 ; potentially faulting instructions under async-EH:
@@ -25,4 +25,4 @@ entry:
 ; CHECK: call double @llvm.experimental.constrained.fdiv.f64
 
 ; CHECK-LABEL: define void @test_extern_weak_const_load_dead(
-; CHECK: load i32, ptr @weak_ro, align 4
+; CHECK: call i32 @llvm.trapping.load.i32.p0(ptr align 4 @weak_ro)

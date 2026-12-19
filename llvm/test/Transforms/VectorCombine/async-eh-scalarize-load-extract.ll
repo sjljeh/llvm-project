@@ -1,4 +1,4 @@
-; RUN: opt -passes=vector-combine -S < %s | FileCheck %s
+; RUN: opt -passes='lower-trapping-eh,vector-combine' -S < %s | FileCheck %s
 
 ; Under asynchronous EH, VectorCombine::scalarizeLoad must NOT
 ; scalarize a potentially faulting vector load (which previously dropped faults
@@ -16,6 +16,6 @@ entry:
 }
 
 ; CHECK-LABEL: define i32 @test_scalarize_load_extract(
-; CHECK: %v = load <4 x i32>, ptr %p, align 16
+; CHECK: %v = call <4 x i32> @llvm.trapping.load.v4i32.p0(ptr align 16 %p)
 ; CHECK: %e = extractelement <4 x i32> %v, i32 0
 ; CHECK: ret i32 %e

@@ -70,7 +70,6 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/EHPersonalities.h"
-#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/IRBuilder.h"
@@ -3744,7 +3743,7 @@ static bool isRemovableWrite(CallBase &CB, Value *UsedV,
     // TODO: remove implementation restriction
     return false;
 
-  if (!CB.willReturn() || CB.mayThrow())
+  if (!CB.willReturn() || !CB.doesNotThrow())
     return false;
 
   // If the only possible side effect of the call is writing to the alloca,
@@ -3823,7 +3822,7 @@ isAllocSiteRemovable(Instruction *AI, SmallVectorImpl<Instruction *> &Users,
           case Intrinsic::memcpy:
           case Intrinsic::memset: {
             MemIntrinsic *MI = cast<MemIntrinsic>(II);
-            if (MI->isVolatile() || MI->mayThrow())
+            if (MI->isVolatile())
               return std::nullopt;
             // Note: this could also be ModRef, but we can still interpret that
             // as just Mod in that case.
@@ -3873,7 +3872,7 @@ isAllocSiteRemovable(Instruction *AI, SmallVectorImpl<Instruction *> &Users,
 
       case Instruction::Store: {
         StoreInst *SI = cast<StoreInst>(I);
-        if (SI->isVolatile() || SI->mayThrow() || SI->getPointerOperand() != PI)
+        if (SI->isVolatile() || SI->getPointerOperand() != PI)
           return std::nullopt;
         if (isRefSet(Access))
           return std::nullopt;
@@ -3884,7 +3883,7 @@ isAllocSiteRemovable(Instruction *AI, SmallVectorImpl<Instruction *> &Users,
 
       case Instruction::Load: {
         LoadInst *LI = cast<LoadInst>(I);
-        if (LI->isVolatile() || LI->mayThrow() || LI->getPointerOperand() != PI)
+        if (LI->isVolatile() || LI->getPointerOperand() != PI)
           return std::nullopt;
         if (isModSet(Access))
           return std::nullopt;
@@ -3903,11 +3902,6 @@ isAllocSiteRemovable(Instruction *AI, SmallVectorImpl<Instruction *> &Users,
 
 Instruction *InstCombinerImpl::visitAllocSite(Instruction &MI) {
   assert(isa<AllocaInst>(MI) || isRemovableAlloc(&cast<CallBase>(MI)));
-
-  // Under asynchronous EH, a dynamic alloca (lowering to __chkstk) or a
-  // potentially throwing allocation must not be deleted.
-  if (MI.mayThrow())
-    return nullptr;
 
   // If we have a malloc call which is only used in any amount of comparisons to
   // null and free calls, delete the calls and replace the comparisons with true

@@ -1,5 +1,5 @@
-; RUN: opt -passes=ipsccp -S %s | FileCheck %s
-; RUN: opt -passes='ipsccp<func-spec>' -funcspec-min-function-size=1 -S %s | FileCheck %s --check-prefix=SPEC
+; RUN: opt -passes='lower-trapping-eh,ipsccp' -S %s | FileCheck %s
+; RUN: opt -passes='lower-trapping-eh,ipsccp<func-spec>' -funcspec-min-function-size=1 -S %s | FileCheck %s --check-prefix=SPEC
 
 ; Do not propagate constants (such as zero divisors or null pointers) from an
 ; asynchronous-EH caller (e.g. a function using SEH __try) into an internal
@@ -13,10 +13,10 @@ declare i32 @llvm.eh.exceptioncode(token)
 
 define internal i32 @helper_div(i32 %a, i32 %b) noinline nounwind {
 ; CHECK-LABEL: define internal i32 @helper_div(i32 %a, i32 %b)
-; CHECK-NEXT:    %q = sdiv i32 %a, %b
+; CHECK-NEXT:    %q = call i32 @llvm.trapping.sdiv.i32(i32 %a, i32 0)
 ; CHECK-NEXT:    ret i32 %q
 ; SPEC-LABEL: define internal i32 @helper_div(i32 %a, i32 %b)
-; SPEC-NEXT:    %q = sdiv i32 %a, %b
+; SPEC-NEXT:    %q = call i32 @llvm.trapping.sdiv.i32(i32 %a, i32 0)
 ; SPEC-NEXT:    ret i32 %q
   %q = sdiv i32 %a, %b
   ret i32 %q
@@ -24,10 +24,10 @@ define internal i32 @helper_div(i32 %a, i32 %b) noinline nounwind {
 
 define internal i32 @helper_null(ptr %p) noinline nounwind {
 ; CHECK-LABEL: define internal i32 @helper_null(ptr %p)
-; CHECK-NEXT:    %v = load i32, ptr %p, align 4
+; CHECK-NEXT:    %v = call i32 @llvm.trapping.load.i32.p0(ptr align 4 null)
 ; CHECK-NEXT:    ret i32 %v
 ; SPEC-LABEL: define internal i32 @helper_null(ptr %p)
-; SPEC-NEXT:    %v = load i32, ptr %p, align 4
+; SPEC-NEXT:    %v = call i32 @llvm.trapping.load.i32.p0(ptr align 4 null)
 ; SPEC-NEXT:    ret i32 %v
   %v = load i32, ptr %p, align 4
   ret i32 %v

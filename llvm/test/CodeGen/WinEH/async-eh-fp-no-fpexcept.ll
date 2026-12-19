@@ -1,5 +1,5 @@
-; RUN: llc -mtriple=x86_64-pc-windows-msvc -O2 -stop-after=finalize-isel < %s | FileCheck %s --check-prefix=MIR
-; RUN: llc -mtriple=x86_64-pc-windows-msvc -O2 < %s | FileCheck %s --check-prefix=ASM
+; RUN: opt -passes=lower-trapping-eh -mtriple=x86_64-pc-windows-msvc < %s | llc -mtriple=x86_64-pc-windows-msvc -O2 -stop-after=finalize-isel | FileCheck %s --check-prefix=MIR
+; RUN: opt -passes=lower-trapping-eh -mtriple=x86_64-pc-windows-msvc < %s | llc -mtriple=x86_64-pc-windows-msvc -O2 | FileCheck %s --check-prefix=ASM
 
 ; Under asynchronous EH, SelectionDAGISel must NOT stamp
 ; NoFPExcept on unconstrained FP instructions. Otherwise MI::mayRaiseFPException()

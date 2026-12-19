@@ -1,4 +1,4 @@
-; RUN: opt -passes=aggressive-instcombine -S < %s | FileCheck %s
+; RUN: opt -passes='lower-trapping-eh,aggressive-instcombine' -S < %s | FileCheck %s
 
 ; Under asynchronous EH, AggressiveInstCombine's
 ; foldConsecutiveLoads and mergePartStores must NOT hoist or reorder faulting
@@ -34,11 +34,11 @@ entry:
 }
 
 ; CHECK-LABEL: define i16 @test_fold_consecutive_loads(
-; CHECK: load i8, ptr %p
-; CHECK: store i32 1, ptr %stage
-; CHECK: load i8, ptr %p1
+; CHECK: call i8 @llvm.trapping.load.i8.p0(ptr align 1 %p)
+; CHECK: call void @llvm.trapping.store.i32.p0(i32 1, ptr align 4 %stage)
+; CHECK: call i8 @llvm.trapping.load.i8.p0(ptr align 1 %p1)
 
 ; CHECK-LABEL: define void @test_merge_part_stores(
-; CHECK: store i8 %b1, ptr %p1
+; CHECK: call void @llvm.trapping.store.i8.p0(i8 %b1, ptr align 1 %p1)
 ; CHECK: store i32 1, ptr %local
-; CHECK: store i8 %b0, ptr %p
+; CHECK: call void @llvm.trapping.store.i8.p0(i8 %b0, ptr align 1 %p)

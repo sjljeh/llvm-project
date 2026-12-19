@@ -17,7 +17,6 @@
 #include "llvm/Analysis/ValueLattice.h"
 #include "llvm/Analysis/ValueLatticeUtils.h"
 #include "llvm/Analysis/ValueTracking.h"
-#include "llvm/IR/AsyncEH.h"
 #include "llvm/Transforms/Scalar/SCCP.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/SCCPSolver.h"
@@ -865,13 +864,6 @@ bool FunctionSpecializer::findSpecializations(Function *F, unsigned FuncSize,
     // If the call site has attribute minsize set, that callsite won't be
     // specialized.
     if (CS.hasFnAttr(Attribute::MinSize))
-      continue;
-
-    // Do not specialize a non-async-EH callee for constants passed from an
-    // asynchronous-EH caller (e.g. null pointers or zero divisors inside SEH
-    // __try), where folding the specialized fault to UB would bypass the
-    // caller's handler.
-    if (!usesAsynchronousEH(*F) && usesAsynchronousEH(*CS.getFunction()))
       continue;
 
     // If the parent of the call site will never be executed, we don't need

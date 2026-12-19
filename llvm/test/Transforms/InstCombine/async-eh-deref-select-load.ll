@@ -1,4 +1,4 @@
-; RUN: opt -passes=instcombine -S < %s | FileCheck %s
+; RUN: opt -passes='lower-trapping-eh,instcombine' -S < %s | FileCheck %s
 
 ; Under asynchronous EH, Loads.cpp::isSafeToLoadUnconditionally
 ; must NOT trust `dereferenceable` on non-alloca pointers; InstCombine must not
@@ -13,5 +13,5 @@ entry:
 
 ; CHECK-LABEL: define i32 @test_deref_select_load(
 ; CHECK: %sel = select i1 %c, ptr %p1, ptr %p2
-; CHECK: %v = load i32, ptr %sel, align 4
+; CHECK: %v = call i32 @llvm.trapping.load.i32.p0(ptr align 4 %sel)
 ; CHECK: ret i32 %v
