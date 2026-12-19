@@ -106,6 +106,8 @@ public:
   void spillFPBP(MachineFunction &MF) const override;
 
   bool hasReservedCallFrame(const MachineFunction &MF) const override;
+  bool hasReservedCallFrame(const MachineFunction &MF,
+                            const MachineBasicBlock &MBB) const override;
   bool canSimplifyCallFramePseudos(const MachineFunction &MF) const override;
   bool needsFrameIndexResolution(const MachineFunction &MF) const override;
 
@@ -126,6 +128,9 @@ public:
                                 MachineBasicBlock::iterator MI) const override;
 
   unsigned getWinEHParentFrameOffset(const MachineFunction &MF) const override;
+
+  std::optional<WinGSHandlerInfo>
+  getWinGSHandlerInfo(const MachineFunction &MF) const override;
 
   void processFunctionBeforeFrameFinalized(MachineFunction &MF,
                                            RegScavenger *RS) const override;
@@ -281,7 +286,7 @@ private:
   void emitZeroCallUsedRegs(BitVector RegsToZero, MachineBasicBlock &MBB,
                             RegScavenger *RS) const override;
 
-  void adjustFrameForMsvcCxxEh(MachineFunction &MF) const;
+  void adjustFrameForMsvcCxxEh(MachineFunction &MF, bool NeedsUnwindHelp) const;
 
   /// Aligns the stack pointer by ANDing it with -MaxAlign.
   void BuildStackAlignAND(MachineBasicBlock &MBB,

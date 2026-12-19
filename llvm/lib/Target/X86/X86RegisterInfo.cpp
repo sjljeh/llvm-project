@@ -19,6 +19,7 @@
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/LiveRegMatrix.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
@@ -27,6 +28,8 @@
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TileShapeInfo.h"
 #include "llvm/CodeGen/VirtRegMap.h"
+#include "llvm/CodeGen/WinEHFuncInfo.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Type.h"
 #include "llvm/MC/MCContext.h"
@@ -501,6 +504,18 @@ X86RegisterInfo::getNoPreservedMask() const {
   return CSR_NoRegs_RegMask;
 }
 
+const uint32_t *
+X86RegisterInfo::getWinEHPadPreservedMask(const MachineFunction &MF) const {
+  // 32-bit x86 MSVC C++ EH (__CxxFrameHandler3) does not restore callee-saved
+  // GPRs when _JumpToContinuation resumes at a catch continuation in the parent
+  // function; treat EH pads as clobbering all registers.
+  const Function &F = MF.getFunction();
+  if (!Is64Bit && F.hasPersonalityFn() &&
+      classifyEHPersonality(F.getPersonalityFn()) == EHPersonality::MSVC_CXX)
+    return getNoPreservedMask();
+  return nullptr;
+}
+
 const uint32_t *X86RegisterInfo::getDarwinTLSCallPreservedMask() const {
   return CSR_64_TLS_Darwin_RegMask;
 }
@@ -936,6 +951,13 @@ X86RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
            "Return instruction can only reference SP relative frame objects");
     FIOffset =
         TFI->getFrameIndexReferenceSP(MF, FrameIndex, BasePtr, 0).getFixed();
+  } else if (TFI->Is64Bit &&
+             MF.getFrameInfo().isFuncletEntrySPObjectIndex(FrameIndex) &&
+             isInWinEHFunclet(MF, MBB)) {
+    // Win64 EH funclets have no FrameRegister in .xdata; their EstablisherFrame
+    // (needed by _setjmp) is the funclet's own post-prologue RSP.
+    BasePtr = X86::RSP;
+    FIOffset = 0;
   } else if (TFI->Is64Bit && (MBB.isEHFuncletEntry() || IsEHFuncletEpilogue)) {
     FIOffset = TFI->getWin64EHFrameIndexRef(MF, FrameIndex, BasePtr);
   } else {

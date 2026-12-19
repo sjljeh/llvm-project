@@ -167,6 +167,27 @@ static bool callHasRegMask(MachineInstr &MI) {
 static bool insertVZeroUpper(MachineBasicBlock::iterator I,
                              MachineBasicBlock &MBB,
                              const TargetInstrInfo *TII) {
+  // On Win64, never place VZEROUPPER between SEH_BeginEpilogue and a return /
+  // catchret / tail-call terminator; insert it before SEH_BeginEpilogue so
+  // Win64 Unwind V1/V2/V3 epilogue constraints remain valid.
+  if (I->isReturn() || I->isCall()) {
+    auto Scan = I;
+    while (Scan != MBB.begin()) {
+      --Scan;
+      if (Scan->isMetaInstruction()) {
+        if (Scan->getOpcode() == X86::SEH_EndEpilogue) {
+          while (Scan != MBB.begin() &&
+                 Scan->getOpcode() != X86::SEH_BeginEpilogue)
+            --Scan;
+          if (Scan->getOpcode() == X86::SEH_BeginEpilogue)
+            I = Scan;
+          break;
+        }
+        continue;
+      }
+      break;
+    }
+  }
   BuildMI(MBB, I, I->getDebugLoc(), TII->get(X86::VZEROUPPER));
   ++NumVZU;
   return true;

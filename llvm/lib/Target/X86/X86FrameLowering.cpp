@@ -18,7 +18,9 @@
 #include "X86MachineFunctionInfo.h"
 #include "X86Subtarget.h"
 #include "X86TargetMachine.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -30,6 +32,7 @@
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCObjectFileInfo.h"
@@ -64,6 +67,78 @@ bool llvm::requireWinX64UnwindV3(const MachineFunction &MF) {
          MF.getSubtarget<X86Subtarget>().hasEGPR();
 }
 
+unsigned
+llvm::estimateWinX64UnwindBlockAlignBytes(const MachineBasicBlock &MBB) {
+  Align A = MBB.getAlignment();
+  unsigned MaxPadding = A.value() - 1;
+  if (unsigned MaxBytes = MBB.getMaxBytesForAlignment())
+    MaxPadding = std::min(MaxPadding, MaxBytes);
+  return MaxPadding;
+}
+
+static bool inlineAsmHasUnboundedDirective(const char *Str,
+                                           const MCAsmInfo &MAI) {
+  StringRef Sep = MAI.getSeparatorString();
+  StringRef Comment = MAI.getCommentString();
+  bool AtStmtStart = true;
+  for (; *Str; ++Str) {
+    if (*Str == '\n') {
+      AtStmtStart = true;
+      continue;
+    }
+    if (!Sep.empty() && strncmp(Str, Sep.data(), Sep.size()) == 0) {
+      Str += Sep.size() - 1;
+      AtStmtStart = true;
+      continue;
+    }
+    if (!Comment.empty() && strncmp(Str, Comment.data(), Comment.size()) == 0) {
+      while (*Str && *Str != '\n')
+        ++Str;
+      if (!*Str)
+        break;
+      AtStmtStart = true;
+      continue;
+    }
+    if (!AtStmtStart || std::isspace(static_cast<unsigned char>(*Str)))
+      continue;
+    const char *P = Str;
+    while (*P && !std::isspace(static_cast<unsigned char>(*P)) && *P != ':' &&
+           *P != '\n' &&
+           (Sep.empty() || strncmp(P, Sep.data(), Sep.size()) != 0))
+      ++P;
+    if (*P == ':') {
+      Str = P;
+      continue;
+    }
+    if (*Str == '.')
+      return true;
+    AtStmtStart = false;
+  }
+  return false;
+}
+
+unsigned llvm::estimateWinX64UnwindInstBytes(const MachineInstr &MI,
+                                             const TargetInstrInfo &TII,
+                                             const MCAsmInfo &MAI) {
+  static constexpr unsigned MaxX86InstBytes = 15;
+  static constexpr unsigned UnboundedAsmDirectiveBytes = 32768;
+  if (MI.isInlineAsm()) {
+    const char *AsmStr =
+        MI.getOperand(InlineAsm::MIOp_AsmString).getSymbolName();
+    unsigned Len = TII.getInlineAsmLength(AsmStr, MAI, MaxX86InstBytes);
+    if (inlineAsmHasUnboundedDirective(AsmStr, MAI))
+      Len = std::max(Len, UnboundedAsmDirectiveBytes);
+    return Len;
+  }
+  if (MI.getOpcode() == TargetOpcode::PATCHABLE_FUNCTION_ENTER) {
+    const Function &F = MI.getParent()->getParent()->getFunction();
+    return F.getFnAttributeAsParsedInteger("patchable-function-entry", 0);
+  }
+  if (MI.isPseudo() || MI.isMetaInstruction())
+    return 0;
+  return MaxX86InstBytes;
+}
+
 static const TargetRegisterClass *
 getCalleeSavedSpillRC(MCRegister Reg, const X86Subtarget &STI,
                       const TargetRegisterInfo &TRI) {
@@ -91,6 +166,19 @@ bool X86FrameLowering::hasReservedCallFrame(const MachineFunction &MF) const {
   return !MF.getFrameInfo().hasVarSizedObjects() &&
          !MF.getInfo<X86MachineFunctionInfo>()->getHasPushSequences() &&
          !MF.getInfo<X86MachineFunctionInfo>()->hasPreallocatedCall();
+}
+
+bool X86FrameLowering::hasReservedCallFrame(
+    const MachineFunction &MF, const MachineBasicBlock &MBB) const {
+  if (hasReservedCallFrame(MF))
+    return true;
+  // Win64 EH funclets never execute dynamic allocas and always pre-allocate
+  // MaxCallFrameSize in their prologue (via getWinEHFuncletFrameSize).
+  // Restrict to Win64 non-push-sequence frames so 32-bit x86 cdecl push
+  // sequences still clean up pushed arguments via ADJCALLSTACKUP.
+  return STI.isTargetWin64() &&
+         !MF.getInfo<X86MachineFunctionInfo>()->getHasPushSequences() &&
+         isInWinEHFunclet(MF, MBB);
 }
 
 /// canSimplifyCallFramePseudos - If there is a reserved call frame, the
@@ -1384,7 +1472,17 @@ void X86FrameLowering::emitStackProbeCall(
   }
 }
 
-static unsigned calculateSetFPREG(uint64_t SPAdjust) {
+static unsigned calculateSetFPREG(const MachineFunction &MF,
+                                  uint64_t SPAdjust) {
+  // Microsoft CRT's __GSHandlerCheckCommon reads V3 FrameOffset directly from
+  // DispatcherContext->FunctionEntry->UnwindInfoAddress without walking
+  // UNW_FLAG_CHAININFO. Unlike V1/V2 (which carry FrameRegister/FrameOffset in
+  // the UNWIND_INFO header byte 3), V3 encodes SET_FPREG only in Fragment 0's
+  // prolog WOD stream, so chained V3 fragments (NumberOfPrologOps == 0) always
+  // report FrameOffset == 0 to __GSHandlerCheckCommon. Keeping FrameOffset == 0
+  // on V3 /GS frames ensures RBP == EstablisherFrame in every fragment.
+  if (MF.getFrameInfo().hasStackProtectorIndex() && requireWinX64UnwindV3(MF))
+    return 0;
   // Win64 ABI has a less restrictive limitation of 240; 128 works equally well
   // and might require smaller successive adjustments.
   const uint64_t Win64MaxSEHOffset = 128;
@@ -2211,17 +2309,18 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
   // responsible for adjusting the stack pointer.  Touching the stack at 4K
   // increments is necessary to ensure that the guard pages used by the OS
   // virtual memory manager are allocated in correct sequence.
-  uint64_t AlignedNumBytes = NumBytes;
-  if (IsWin64Prologue && !IsFunclet && TRI->hasStackRealignment(MF))
-    AlignedNumBytes = alignTo(AlignedNumBytes, MaxAlign);
+  uint64_t RealignSlack = 0;
+  if (IsWin64Prologue && !IsFunclet && TRI->hasStackRealignment(MF) &&
+      MaxAlign > getStackAlign().value())
+    RealignSlack = MaxAlign - getStackAlign().value();
+  uint64_t AlignedNumBytes = NumBytes + RealignSlack;
 
-  auto EmitSEHStackAlloc = [&]() {
-    BuildMI(MBB, MBBI, DL, TII.get(X86::SEH_StackAlloc))
-        .addImm(NumBytes)
+  auto EmitSEHStackAlloc = [&](MachineBasicBlock::iterator InsertPos,
+                               uint64_t Size) {
+    BuildMI(MBB, InsertPos, DL, TII.get(X86::SEH_StackAlloc))
+        .addImm(Size)
         .setMIFlag(MachineInstr::FrameSetup);
   };
-  if (NumBytes)
-    EmitSEHBefore(EmitSEHStackAlloc);
 
   if (AlignedNumBytes >= StackProbeSize && EmitStackProbeCall) {
     assert(!X86FI->getUsesRedZone() &&
@@ -2232,36 +2331,109 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
 
     if (isEAXAlive) {
       if (Is64Bit) {
-        // Save RAX
+        // Save RAX and describe its 8-byte stack allocation immediately at the
+        // push so unwinding a stack overflow inside __chkstk sees the exact RSP
+        // adjustment.
+        EmitSEHBefore([&]() { EmitSEHStackAlloc(MBBI, 8); });
         BuildMI(MBB, MBBI, DL, TII.get(X86::PUSH64r))
             .addReg(X86::RAX, RegState::Kill)
             .setMIFlag(MachineInstr::FrameSetup);
+        EmitSEHAfter([&]() { EmitSEHStackAlloc(MBBI, 8); });
       } else {
         // Save EAX
         BuildMI(MBB, MBBI, DL, TII.get(X86::PUSH32r))
             .addReg(X86::EAX, RegState::Kill)
             .setMIFlag(MachineInstr::FrameSetup);
+        EmitSEHAfter([&]() { EmitSEHStackAlloc(MBBI, 4); });
       }
     }
 
+    int64_t Alloc = 0;
+    const bool SeparateWin64RealignProbe =
+        Is64Bit && RealignSlack > 0 && STI.isTargetWin64() &&
+        !STI.isTargetWindowsCoreCLR();
     if (Is64Bit) {
       // Handle the 64-bit Windows ABI case where we need to call __chkstk.
       // Function prologue is responsible for adjusting the stack pointer.
-      int64_t Alloc = isEAXAlive ? NumBytes - 8 : NumBytes;
-      BuildMI(MBB, MBBI, DL, TII.get(X86::getMOVriOpcode(Is64Bit, Alloc)),
+      Alloc = isEAXAlive ? NumBytes - 8 : NumBytes;
+      int64_t ProbeAlloc =
+          SeparateWin64RealignProbe ? Alloc + RealignSlack : Alloc;
+      BuildMI(MBB, MBBI, DL, TII.get(X86::getMOVriOpcode(Is64Bit, ProbeAlloc)),
               X86::RAX)
-          .addImm(Alloc)
+          .addImm(ProbeAlloc)
           .setMIFlag(MachineInstr::FrameSetup);
     } else {
       // Allocate NumBytes-4 bytes on stack in case of isEAXAlive.
       // We'll also use 4 already allocated bytes for EAX.
+      Alloc = isEAXAlive ? NumBytes - 4 : NumBytes;
       BuildMI(MBB, MBBI, DL, TII.get(X86::MOV32ri), X86::EAX)
-          .addImm(isEAXAlive ? NumBytes - 4 : NumBytes)
+          .addImm(Alloc)
           .setMIFlag(MachineInstr::FrameSetup);
     }
 
-    // Call __chkstk, __chkstk_ms, or __alloca.
-    emitStackProbe(MF, MBB, MBBI, DL, true);
+    if (SeparateWin64RealignProbe) {
+      // Probe Alloc + RealignSlack via __chkstk without modifying RSP, then
+      // subtract only Alloc from RSP so post-prologue `and $-MaxAlign, %rsp`
+      // cannot skip a guard page while prologue offsets and SEH_StackAlloc
+      // still match Alloc exactly.
+      bool IsLargeCodeModel = MF.getTarget().getCodeModel() == CodeModel::Large;
+      if (IsLargeCodeModel && STI.useIndirectThunkCalls())
+        report_fatal_error(
+            "Emitting stack probe calls on 64-bit with the large "
+            "code model and indirect thunks not yet implemented.");
+      StringRef Symbol = STI.getTargetLowering()->getStackProbeSymbolName(MF);
+      MachineInstrBuilder CI;
+      if (IsLargeCodeModel) {
+        BuildMI(MBB, MBBI, DL, TII.get(X86::MOV64ri), X86::R11)
+            .addExternalSymbol(MF.createExternalSymbolName(Symbol))
+            .setMIFlag(MachineInstr::FrameSetup);
+        CI = BuildMI(MBB, MBBI, DL, TII.get(X86::CALL64r)).addReg(X86::R11);
+      } else {
+        CI = BuildMI(MBB, MBBI, DL, TII.get(X86::CALL64pcrel32))
+                 .addExternalSymbol(MF.createExternalSymbolName(Symbol));
+      }
+      CI.addReg(X86::RAX, RegState::Implicit)
+          .addReg(X86::RSP, RegState::Implicit)
+          .addReg(X86::RAX, RegState::Define | RegState::Implicit |
+                                RegState::Dead)
+          .addReg(X86::RSP, RegState::Define | RegState::Implicit)
+          .addReg(X86::EFLAGS,
+                  RegState::Define | RegState::Implicit | RegState::Dead)
+          .setMIFlag(MachineInstr::FrameSetup);
+
+      if (Alloc > 0) {
+        if (isInt<32>(Alloc)) {
+          EmitSEHBefore([&]() { EmitSEHStackAlloc(MBBI, Alloc); });
+          emitSPUpdate(MBB, MBBI, DL, -Alloc, /*InEpilogue=*/false);
+          EmitSEHAfter([&]() { EmitSEHStackAlloc(MBBI, Alloc); });
+        } else {
+          BuildMI(MBB, MBBI, DL, TII.get(X86::MOV64ri), X86::RAX)
+              .addImm(Alloc)
+              .setMIFlag(MachineInstr::FrameSetup);
+          EmitSEHBefore([&]() { EmitSEHStackAlloc(MBBI, Alloc); });
+          BuildMI(MBB, MBBI, DL, TII.get(X86::SUB64rr), X86::RSP)
+              .addReg(X86::RSP)
+              .addReg(X86::RAX)
+              .setOperandDead(3)
+              .setMIFlag(MachineInstr::FrameSetup);
+          EmitSEHAfter([&]() { EmitSEHStackAlloc(MBBI, Alloc); });
+        }
+      }
+    } else {
+      // Call __chkstk, __chkstk_ms, or __alloca.
+      emitStackProbe(MF, MBB, MBBI, DL, true);
+
+      if (Alloc > 0) {
+        // emitStackProbe placed the SP-modifying instruction (SUB64rr RSP, RAX
+        // on Win64 or STACKALLOC_W_PROBING on CoreCLR) at std::prev(MBBI).
+        // Emit SEH_StackAlloc immediately before (V3) or after (V1/V2) that
+        // instruction so a stack overflow inside __chkstk does not prematurely
+        // unwind Alloc bytes.
+        MachineBasicBlock::iterator SPSubPos = std::prev(MBBI);
+        EmitSEHBefore([&]() { EmitSEHStackAlloc(SPSubPos, Alloc); });
+        EmitSEHAfter([&]() { EmitSEHStackAlloc(MBBI, Alloc); });
+      }
+    }
 
     if (isEAXAlive) {
       // Restore RAX/EAX
@@ -2276,11 +2448,10 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
       MBB.insert(MBBI, MI);
     }
   } else if (NumBytes) {
+    EmitSEHBefore([&]() { EmitSEHStackAlloc(MBBI, NumBytes); });
     emitSPUpdate(MBB, MBBI, DL, -(int64_t)NumBytes, /*InEpilogue=*/false);
+    EmitSEHAfter([&]() { EmitSEHStackAlloc(MBBI, NumBytes); });
   }
-
-  if (NumBytes)
-    EmitSEHAfter(EmitSEHStackAlloc);
 
   int SEHFrameOffset = 0;
   Register SPOrEstablisher;
@@ -2317,18 +2488,24 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
     // Set RBP to a small fixed offset from RSP. In the funclet case, we base
     // this calculation on the incoming establisher, which holds the value of
     // RSP from the parent frame at the end of the prologue.
-    SEHFrameOffset = calculateSetFPREG(ParentFrameNumBytes);
+    SEHFrameOffset = calculateSetFPREG(MF, ParentFrameNumBytes);
 
     // If this is not a funclet, emit the CFI describing our frame pointer.
     if (NeedsWinCFI && !IsFunclet) {
       assert(!NeedsWinFPO && "this setframe incompatible with FPO data");
       HasWinCFI = true;
       if (isAsynchronousEHPersonality(Personality) || MF.hasEHFunclets()) {
-        if (TRI->hasBasePointer(MF))
-          MF.getWinEHFuncInfo()->SEHSetFrameOffset =
-              getWinEHParentFrameOffset(MF);
-        else
+        if (TRI->hasStackRealignment(MF) || TRI->hasBasePointer(MF)) {
+          // When the stack is dynamically realigned (or a base pointer is
+          // used) after the Win64 prologue, LOCAL_ESCAPE offsets are relative
+          // to EstablisherFrame & -MaxAlign rather than RBP.
+          MF.getWinEHFuncInfo()->SEHSetFrameOffset = 0;
+          MF.getWinEHFuncInfo()->SEHFrameAlignMask =
+              TRI->hasStackRealignment(MF) ? -int64_t(MaxAlign) : -1;
+        } else {
           MF.getWinEHFuncInfo()->SEHSetFrameOffset = SEHFrameOffset;
+          MF.getWinEHFuncInfo()->SEHFrameAlignMask = -1;
+        }
       }
     }
 
@@ -2711,7 +2888,7 @@ void X86FrameLowering::emitEpilogue(MachineFunction &MF,
 
   unsigned SEHFrameOffset = 0;
   if (IsWin64Prologue && HasFP)
-    SEHFrameOffset = calculateSetFPREG(SEHStackAllocAmt);
+    SEHFrameOffset = calculateSetFPREG(MF, SEHStackAllocAmt);
 
   // AfterPop is the position to insert .cfi_restore.
   MachineBasicBlock::iterator AfterPop = MBBI;
@@ -2790,7 +2967,10 @@ void X86FrameLowering::emitEpilogue(MachineFunction &MF,
   }
   MBBI = FirstCSPop;
 
-  if (IsFunclet && Terminator->getOpcode() == X86::CATCHRET)
+  const bool DeferCatchRetForV3 =
+      IsWin64UnwindV3 && NeedsWin64CFI && MF.hasWinCFI();
+  if (!DeferCatchRetForV3 && IsFunclet &&
+      Terminator->getOpcode() == X86::CATCHRET)
     emitCatchRetReturnValue(MBB, FirstCSPop, &*Terminator);
 
   if (MBBI != MBB.end())
@@ -2800,7 +2980,7 @@ void X86FrameLowering::emitEpilogue(MachineFunction &MF,
   if (NumBytes || MFI.hasVarSizedObjects())
     NumBytes = mergeSPAdd(MBB, MBBI, NumBytes, true);
 
-  if (IsWin64UnwindV3 && NeedsWin64CFI && MF.hasWinCFI()) {
+  if (DeferCatchRetForV3) {
     // Find the XMM restores that were tagged with FrameDestroy, now that we
     // know the offset we can emit the SEH pseudos for them.
     auto EpilogStart = MBBI;
@@ -2808,6 +2988,10 @@ void X86FrameLowering::emitEpilogue(MachineFunction &MF,
       auto ScanIt = MBBI;
       while (ScanIt != MBB.begin()) {
         auto PI = std::prev(ScanIt);
+        if (PI->isDebugInstr() || PI->isMetaInstruction()) {
+          ScanIt = PI;
+          continue;
+        }
         int FI;
         if (PI->getFlag(MachineInstr::FrameDestroy) &&
             TII.isLoadFromStackSlot(*PI, FI)) {
@@ -2833,6 +3017,11 @@ void X86FrameLowering::emitEpilogue(MachineFunction &MF,
         break;
       }
     }
+
+    // Place CATCHRET return-value materialization (lea/xor) before
+    // SEH_BeginEpilogue so it stays outside the V3 epilogue instruction stream.
+    if (IsFunclet && Terminator->getOpcode() == X86::CATCHRET)
+      emitCatchRetReturnValue(MBB, EpilogStart, &*Terminator);
 
     // For V3, SEH_BeginEpilogue must be emitted before any epilog SEH pseudos.
     BuildMI(MBB, EpilogStart, DL, TII.get(X86::SEH_BeginEpilogue))
@@ -2999,8 +3188,9 @@ StackOffset X86FrameLowering::getFrameIndexReference(const MachineFunction &MF,
       FrameSize += SlotSize;
     uint64_t NumBytes = FrameSize - CSSize;
 
-    uint64_t SEHFrameOffset = calculateSetFPREG(NumBytes);
-    if (FI && FI == X86FI->getFAIndex())
+    uint64_t SEHFrameOffset = calculateSetFPREG(MF, NumBytes);
+    if (FI &&
+        (FI == X86FI->getFAIndex() || MFI.isFuncletEntrySPObjectIndex(FI)))
       return StackOffset::getFixed(-SEHFrameOffset);
 
     // FPDelta is the offset from the "traditional" FP location of the old base
@@ -3387,6 +3577,46 @@ void X86FrameLowering::emitCatchRetReturnValue(MachineBasicBlock &MBB,
          "SEH should not use CATCHRET");
   const DebugLoc &DL = CatchRet->getDebugLoc();
   MachineBasicBlock *CatchRetTarget = CatchRet->getOperand(0).getMBB();
+
+  const Function &F = MBB.getParent()->getFunction();
+  if (STI.is64Bit() && isMSVCXXFrameHandler4(F.getPersonalityFn())) {
+    if (const WinEHFuncInfo *EHInfo = MBB.getParent()->getWinEHFuncInfo()) {
+      auto ScopeIt = EHInfo->EHScopeMembership.find(&MBB);
+      if (ScopeIt != EHInfo->EHScopeMembership.end()) {
+        const WinEHHandlerType *OwningHandler = nullptr;
+        for (const WinEHTryBlockMapEntry &TBME : EHInfo->TryBlockMap) {
+          for (const WinEHHandlerType &Handler : TBME.HandlerArray) {
+            auto *HandlerMBB =
+                dyn_cast_if_present<MachineBasicBlock *>(Handler.Handler);
+            if (!HandlerMBB || HandlerMBB->getNumber() != ScopeIt->second)
+              continue;
+            OwningHandler = &Handler;
+            break;
+          }
+          if (OwningHandler)
+            break;
+        }
+
+        if (OwningHandler && OwningHandler->Continuations.size() <= 2) {
+          auto It = llvm::find(OwningHandler->Continuations, CatchRetTarget);
+          if (It != OwningHandler->Continuations.end()) {
+            unsigned ContinuationIndex =
+                It - OwningHandler->Continuations.begin();
+            if (ContinuationIndex == 0)
+              BuildMI(MBB, MBBI, DL, TII.get(X86::XOR32rr), X86::EAX)
+                  .addReg(X86::EAX, RegState::Undef)
+                  .addReg(X86::EAX, RegState::Undef);
+            else
+              BuildMI(MBB, MBBI, DL, TII.get(X86::MOV32ri), X86::EAX)
+                  .addImm(ContinuationIndex);
+
+            CatchRetTarget->setMachineBlockAddressTaken();
+            return;
+          }
+        }
+      }
+    }
+  }
 
   // Fill EAX/RAX with the address of the target block.
   if (STI.is64Bit()) {
@@ -4091,7 +4321,7 @@ bool X86FrameLowering::adjustStackWithPops(MachineBasicBlock &MBB,
 MachineBasicBlock::iterator X86FrameLowering::eliminateCallFramePseudoInstr(
     MachineFunction &MF, MachineBasicBlock &MBB,
     MachineBasicBlock::iterator I) const {
-  bool reserveCallFrame = hasReservedCallFrame(MF);
+  bool reserveCallFrame = hasReservedCallFrame(MF, MBB);
   unsigned Opcode = I->getOpcode();
   bool isDestroy = Opcode == TII.getCallFrameDestroyOpcode();
   DebugLoc DL = I->getDebugLoc(); // copy DebugLoc as I will be erased.
@@ -4528,44 +4758,73 @@ void X86FrameLowering::processFunctionBeforeFrameFinalized(
     MF.getFrameInfo().ensureMaxAlignment(Align(SlotSize));
 
   // If this function isn't doing Win64-style C++ EH, we don't need to do
-  // anything.
-  if (STI.is64Bit() && MF.hasEHFunclets() &&
+  // anything. Funclet-free noexcept functions under __CxxFrameHandler3 still
+  // emit FuncInfo3 metadata and require an initialized UnwindHelp slot (-2).
+  if (STI.is64Bit() && MF.getFunction().hasPersonalityFn() &&
       classifyEHPersonality(MF.getFunction().getPersonalityFn()) ==
           EHPersonality::MSVC_CXX) {
-    adjustFrameForMsvcCxxEh(MF);
+    bool NeedsUnwindHelp = needsMSVCXXUnwindHelp(MF);
+    if (MF.hasEHFunclets() || NeedsUnwindHelp)
+      adjustFrameForMsvcCxxEh(MF, NeedsUnwindHelp);
   }
 }
 
-void X86FrameLowering::adjustFrameForMsvcCxxEh(MachineFunction &MF) const {
-  // Win64 C++ EH needs to allocate the UnwindHelp object at some fixed offset
-  // relative to RSP after the prologue.  Find the offset of the last fixed
-  // object, so that we can allocate a slot immediately following it. If there
-  // were no fixed objects, use offset -SlotSize, which is immediately after the
-  // return address. Fixed objects have negative frame indices.
+std::optional<TargetFrameLowering::WinGSHandlerInfo>
+X86FrameLowering::getWinGSHandlerInfo(const MachineFunction &MF) const {
+  if (!STI.is64Bit())
+    return std::nullopt;
+  WinGSHandlerInfo Info;
+  if (TRI->hasStackRealignment(MF)) {
+    uint64_t Alignment = calculateMaxStackAlign(MF);
+    // __GSHandlerCheckCommon negates Alignment as a 32-bit int and
+    // sign-extends it to a 64-bit mask, requiring a power of 2 <= 2^30.
+    if (Alignment == 0 || Alignment > 0x40000000ULL)
+      return std::nullopt;
+    Info.AlignInfo = {0, static_cast<uint32_t>(Alignment)};
+  }
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  int FI = MFI.getStackProtectorIndex();
+  Register UnusedReg;
+  StackOffset Off = getFrameIndexReferencePreferSP(
+      MF, FI, UnusedReg, /*IgnoreSPUpdates=*/true);
+  if (Off.getScalable() || Off.getFixed() < 0 || !isInt<32>(Off.getFixed()) ||
+      (Off.getFixed() & 7) != 0)
+    return std::nullopt;
+  Info.CookieOffset = static_cast<int32_t>(Off.getFixed());
+  return Info;
+}
+
+void X86FrameLowering::adjustFrameForMsvcCxxEh(MachineFunction &MF,
+                                               bool NeedsUnwindHelp) const {
+  // Catch objects need fixed offsets. FrameHandler3 also needs an UnwindHelp
+  // object at a fixed offset relative to RSP after the prologue.
   MachineFrameInfo &MFI = MF.getFrameInfo();
   WinEHFuncInfo &EHInfo = *MF.getWinEHFuncInfo();
-  int64_t MinFixedObjOffset = -SlotSize;
+  int64_t MinFixedObjOffset = -int64_t(SlotSize);
   for (int I = MFI.getObjectIndexBegin(); I < 0; ++I)
     MinFixedObjOffset = std::min(MinFixedObjOffset, MFI.getObjectOffset(I));
 
-  for (WinEHTryBlockMapEntry &TBME : EHInfo.TryBlockMap) {
-    for (WinEHHandlerType &H : TBME.HandlerArray) {
-      int FrameIndex = H.CatchObj.FrameIndex;
-      if ((FrameIndex != INT_MAX) && MFI.getObjectOffset(FrameIndex) == 0) {
-        // Ensure alignment.
-        unsigned Align = MFI.getObjectAlign(FrameIndex).value();
-        MinFixedObjOffset -= std::abs(MinFixedObjOffset) % Align;
-        MinFixedObjOffset -= MFI.getObjectSize(FrameIndex);
-        MFI.setObjectOffset(FrameIndex, MinFixedObjOffset);
-      }
+  int64_t CurrentOffset = -MinFixedObjOffset;
+  bool HasCatchObj =
+      layoutWinEHFixedObjects(MF, CurrentOffset, getStackAlign());
+
+  if (!NeedsUnwindHelp) {
+    // Under FrameHandler4, dispCatchObj == 0 means no catch object. When no
+    // UnwindHelp slot, CSR save, or local sits below the catch objects, the
+    // lowest catch object can land at offset 0 from EstablisherFrame
+    // (post-prologue RSP). Reserve an 8-byte padding slot below all catch
+    // objects so every CatchObjOffset is strictly positive.
+    if (HasCatchObj) {
+      int64_t PadOffset = alignTo(CurrentOffset + SlotSize, Align(8));
+      MFI.CreateFixedObject(SlotSize, -PadOffset, /*IsImmutable=*/false);
     }
+    return;
   }
 
-  // Ensure alignment.
-  MinFixedObjOffset -= std::abs(MinFixedObjOffset) % 8;
-  int64_t UnwindHelpOffset = MinFixedObjOffset - SlotSize;
+  // Ensure 8-byte alignment for UnwindHelp.
+  int64_t UnwindHelpOffset = alignTo(CurrentOffset + SlotSize, Align(8));
   int UnwindHelpFI =
-      MFI.CreateFixedObject(SlotSize, UnwindHelpOffset, /*IsImmutable=*/false);
+      MFI.CreateFixedObject(SlotSize, -UnwindHelpOffset, /*IsImmutable=*/false);
   EHInfo.UnwindHelpFrameIdx = UnwindHelpFI;
 
   // Store -2 into UnwindHelp on function entry. We have to scan forwards past

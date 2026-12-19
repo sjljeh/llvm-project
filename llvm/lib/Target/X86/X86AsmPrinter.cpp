@@ -30,8 +30,10 @@
 #include "llvm/CodeGen/MachineModuleInfoImpls.h"
 #include "llvm/CodeGen/MachinePassManager.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
+#include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/CodeGenTypes/MachineValueType.h"
 #include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Mangler.h"
@@ -511,6 +513,13 @@ void X86AsmPrinter::emitBasicBlockEnd(const MachineBasicBlock &MBB) {
     }
   }
   if (SplitChainedAtEndOfBlock) {
+    if (WinEHFuncInfo *EHInfo = MF->getWinEHFuncInfo();
+        EHInfo && MF->getFunction().hasPersonalityFn() &&
+        isMSVCXXFrameHandler4(MF->getFunction().getPersonalityFn())) {
+      MCSymbol *SplitSym = OutContext.createTempSymbol("seh_split", true);
+      OutStreamer->emitLabel(SplitSym);
+      EHInfo->ChainedSplitSymbols[&MBB] = SplitSym;
+    }
     OutStreamer->emitWinCFISplitChained();
     // Splitting into a new unwind info implicitly starts a prolog. We have no
     // instructions to add to the prolog, so immediately end it.

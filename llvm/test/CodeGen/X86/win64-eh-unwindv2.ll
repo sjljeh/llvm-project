@@ -242,6 +242,7 @@ entry:
 }
 
 ; CHECK-LABEL:  has_funclet:
+; CHECK:        .seh_unwindversion 2
 ; CHECK:        .seh_pushreg %rbp
 ; CHECK:        .seh_pushreg %rsi
 ; CHECK:        .seh_pushreg %rdi
@@ -261,6 +262,7 @@ entry:
 ; CHECK:        .text
 ; CHECK-NEXT:   .seh_endproc
 ; CHECK-LABEL:  "?dtor$5@?0?has_funclet@4HA":
+; CHECK:        .seh_unwindversion 2
 ; CHECK:        .seh_pushreg %rbp
 ; CHECK:        .seh_pushreg %rsi
 ; CHECK:        .seh_pushreg %rdi

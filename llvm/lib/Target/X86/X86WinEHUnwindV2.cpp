@@ -35,14 +35,22 @@ STATISTIC(FailsUnwindV2Criteria,
 
 namespace {
 
+/// Conservative byte distance threshold below Unwind V2's 4095-byte (12-bit)
+/// EpilogOffset limit, leaving headroom for the epilog block itself.
+static constexpr unsigned MaxV2EpilogByteDistance = 4000;
+
 struct EpilogInfo {
   MachineInstr *UnwindV2StartLocation;
   unsigned ApproximateInstructionPosition;
+  unsigned ApproximateBytePosition;
+  unsigned EndOfBlockBytePosition;
 };
 
 struct FrameInfo {
+  MachineBasicBlock *EntryMBB;
   unsigned ApproximatePrologCodeCount;
   unsigned ApproximateInstructionCount;
+  unsigned ApproximateByteCount;
   SmallVector<EpilogInfo> EpilogInfos;
 };
 
@@ -103,7 +111,10 @@ DebugLoc findDebugLoc(const MachineBasicBlock &MBB) {
 std::optional<FrameInfo>
 runAnalysisOnFuncOrFunclet(MachineFunction &MF, MachineFunction::iterator &Iter,
                            WinX64EHUnwindMode Mode) {
+  MachineBasicBlock *EntryMBB = &*Iter;
   const TargetFrameLowering &TFL = *MF.getSubtarget().getFrameLowering();
+  const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+  const MCAsmInfo &MAI = MF.getTarget().getMCAsmInfo();
 
   // Current state of processing the function. We'll assume that all functions
   // start with a prolog.
@@ -132,6 +143,7 @@ runAnalysisOnFuncOrFunclet(MachineFunction &MF, MachineFunction::iterator &Iter,
   // be used in large functions (that would otherwise be rejected) for a small
   // binary size cost.
   unsigned ApproximateInstructionCount = 0;
+  unsigned ApproximateByteCount = 0;
 
   for (; Iter != MF.end(); ++Iter) {
     MachineBasicBlock &MBB = *Iter;
@@ -141,12 +153,16 @@ runAnalysisOnFuncOrFunclet(MachineFunction &MF, MachineFunction::iterator &Iter,
     if (MBB.isEHFuncletEntry() && State != FunctionState::InProlog)
       break;
 
+    ApproximateByteCount += estimateWinX64UnwindBlockAlignBytes(MBB);
+
     // Current epilog information. We assume that epilogs cannot cross basic
     // block boundaries.
     unsigned PoppedRegCount = 0;
     bool HasStackDealloc = false;
     bool HasSetFrameBack = false;
     MachineInstr *UnwindV2StartLocation = nullptr;
+    unsigned UnwindV2StartBytePos = 0;
+    size_t EpilogCountBeforeMBB = EpilogInfos.size();
 
     for (MachineInstr &MI : MBB) {
       // This is an *approximation* of the number of instructions that will be
@@ -155,6 +171,7 @@ runAnalysisOnFuncOrFunclet(MachineFunction &MF, MachineFunction::iterator &Iter,
       // ApproximateInstructionCount.
       if (!MI.isPseudo() && !MI.isMetaInstruction())
         ApproximateInstructionCount++;
+      unsigned InstBytes = estimateWinX64UnwindInstBytes(MI, TII, MAI);
 
       switch (MI.getOpcode()) {
       //
@@ -227,10 +244,13 @@ runAnalysisOnFuncOrFunclet(MachineFunction &MF, MachineFunction::iterator &Iter,
 
         // If we didn't find the start location, then use the end of the
         // epilog.
-        if (!UnwindV2StartLocation)
+        if (!UnwindV2StartLocation) {
           UnwindV2StartLocation = &MI;
-        EpilogInfos.push_back(
-            {UnwindV2StartLocation, ApproximateInstructionCount});
+          UnwindV2StartBytePos = ApproximateByteCount;
+        }
+        EpilogInfos.push_back({UnwindV2StartLocation,
+                               ApproximateInstructionCount,
+                               UnwindV2StartBytePos, /*EndOfBlockBytePos=*/0});
         State = FunctionState::FinishedEpilog;
         break;
 
@@ -323,6 +343,7 @@ runAnalysisOnFuncOrFunclet(MachineFunction &MF, MachineFunction::iterator &Iter,
             if (!UnwindV2StartLocation) {
               assert(PoppedRegCount == 1);
               UnwindV2StartLocation = &MI;
+              UnwindV2StartBytePos = ApproximateByteCount;
             }
           }
         } else if (State == FunctionState::FinishedEpilog)
@@ -347,10 +368,16 @@ runAnalysisOnFuncOrFunclet(MachineFunction &MF, MachineFunction::iterator &Iter,
                 MF, Mode, "Unexpected instruction in or after the epilog");
         }
       }
+
+      ApproximateByteCount += InstBytes;
     }
+
+    if (EpilogInfos.size() > EpilogCountBeforeMBB)
+      EpilogInfos.back().EndOfBlockBytePosition = ApproximateByteCount;
   }
 
-  return FrameInfo{ApproximatePrologCodeCount, ApproximateInstructionCount,
+  return FrameInfo{EntryMBB, ApproximatePrologCodeCount,
+                   ApproximateInstructionCount, ApproximateByteCount,
                    EpilogInfos};
 }
 
@@ -396,6 +423,7 @@ bool runX86WinEHUnwindV2(MachineFunction &MF) {
     //   info ended OR there are too many unwind codes in the info, then add
     //   SEH_SplitChainedAtEndOfBlock to finish the current info.
     unsigned LastUnwindInfoEndPosition = FI.ApproximateInstructionCount;
+    unsigned LastUnwindInfoEndBytePosition = FI.ApproximateByteCount;
     unsigned UnwindCodeCount = FI.ApproximatePrologCodeCount + 1;
     for (auto &Info : llvm::reverse(FI.EpilogInfos)) {
       MachineBasicBlock &MBB = *Info.UnwindV2StartLocation->getParent();
@@ -406,25 +434,29 @@ bool runX86WinEHUnwindV2(MachineFunction &MF) {
 
       if ((LastUnwindInfoEndPosition - Info.ApproximateInstructionPosition >=
            CLOpts.wineh_unwindv2_instruction_count_threshold) ||
+          (LastUnwindInfoEndBytePosition - Info.ApproximateBytePosition >=
+           MaxV2EpilogByteDistance) ||
           (UnwindCodeCount >= CLOpts.wineh_unwindv2_unwind_codes_threshold)) {
         BuildMI(MBB, MBB.begin(), DL,
                 TII->get(X86::SEH_SplitChainedAtEndOfBlock))
             .setMIFlag(MachineInstr::FrameDestroy);
         LastUnwindInfoEndPosition = Info.ApproximateInstructionPosition;
+        LastUnwindInfoEndBytePosition = Info.EndOfBlockBytePosition;
         // Doesn't reset to 0, as the prolog unwind codes are now in this info.
         UnwindCodeCount = FI.ApproximatePrologCodeCount + 1;
       }
 
       UnwindCodeCount++;
     }
-  }
 
-  // Note that the function is using Unwind v2.
-  MachineBasicBlock &FirstMBB = MF.front();
-  BuildMI(FirstMBB, FirstMBB.front(), findDebugLoc(FirstMBB),
-          TII->get(X86::SEH_UnwindVersion))
-      .addImm(2)
-      .setMIFlag(MachineInstr::FrameSetup);
+    // Stamp Unwind v2 on each frame (main function or EH funclet) that has
+    // epilogs, so funclets emit Version: 2 rather than silently degrading to
+    // Version: 1, and epilog-less (e.g. noreturn) frames remain Version: 1.
+    BuildMI(*FI.EntryMBB, FI.EntryMBB->begin(), findDebugLoc(*FI.EntryMBB),
+            TII->get(X86::SEH_UnwindVersion))
+        .addImm(2)
+        .setMIFlag(MachineInstr::FrameSetup);
+  }
 
   return true;
 }

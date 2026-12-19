@@ -27305,20 +27305,23 @@ static SDValue recoverFramePointer(SelectionDAG &DAG, const Function *Fn,
   if (!Fn->hasPersonalityFn())
     return EntryEBP;
 
+  // Return (EntryEBP + ParentFrameOffset) & ParentFrameAlignMask for x64.
+  // For unaligned frames this computes EstablisherFrame + SEHFrameOffset (= RBP);
+  // for dynamically realigned frames ParentFrameOffset is 0 and
+  // ParentFrameAlignMask is -MaxAlign, recovering the realigned local base.
+  const X86Subtarget &Subtarget = DAG.getSubtarget<X86Subtarget>();
+  if (Subtarget.is64Bit())
+    return DAG.getTargetLoweringInfo().lowerWinEHRecoverFP(DAG, dl, Fn,
+                                                           EntryEBP);
+
   // Get an MCSymbol that will ultimately resolve to the frame offset of the EH
-  // registration, or the .set_setframe offset.
+  // registration.
   MCSymbol *OffsetSym = MF.getContext().getOrCreateParentFrameOffsetSymbol(
       GlobalValue::dropLLVMManglingEscape(Fn->getName()));
   MVT PtrVT = EntryEBP.getValueType().getSimpleVT();
   SDValue OffsetSymVal = DAG.getMCSymbol(OffsetSym, PtrVT);
   SDValue ParentFrameOffset =
       DAG.getNode(ISD::LOCAL_RECOVER, dl, PtrVT, OffsetSymVal);
-
-  // Return EntryEBP + ParentFrameOffset for x64. This adjusts from RSP after
-  // prologue to RBP in the parent function.
-  const X86Subtarget &Subtarget = DAG.getSubtarget<X86Subtarget>();
-  if (Subtarget.is64Bit())
-    return DAG.getNode(ISD::ADD, dl, PtrVT, EntryEBP, ParentFrameOffset);
 
   int RegNodeSize = getSEHRegistrationNodeSize(Fn);
   // RegNodeBase = EntryEBP - RegNodeSize
@@ -29274,6 +29277,17 @@ SDValue X86TargetLowering::LowerFRAMEADDR(SDValue Op, SelectionDAG &DAG) const {
     // Depth > 0 makes no sense on targets which use Windows unwind codes.  It
     // is not possible to crawl up the stack without looking at the unwind codes
     // simultaneously.
+    if (MF.hasEHFunclets()) {
+      // Allocate a distinct fixed frame object per call site marked
+      // IsFuncletEntrySP so MachineCSE cannot merge a parent
+      // llvm.frameaddress(0) with one inside a funclet, and funclets resolve it
+      // to their own RSP.
+      unsigned SlotSize = RegInfo->getSlotSize();
+      int FrameAddrIndex = MF.getFrameInfo().CreateFixedObject(
+          SlotSize, /*SPOffset=*/0, /*IsImmutable=*/false);
+      MF.getFrameInfo().setIsFuncletEntrySPObjectIndex(FrameAddrIndex);
+      return DAG.getFrameIndex(FrameAddrIndex, VT);
+    }
     int FrameAddrIndex = FuncInfo->getFAIndex();
     if (!FrameAddrIndex) {
       // Set up a frame object for the return address.
@@ -29381,6 +29395,59 @@ Register X86TargetLowering::getExceptionSelectorRegister(
 
 bool X86TargetLowering::needsFixedCatchObjects() const {
   return Subtarget.isTargetWin64();
+}
+
+bool X86TargetLowering::lowerWinSEHLocalUnwind(
+    SelectionDAG &DAG, const SDLoc &DL, SDValue &Chain,
+    MachineBasicBlock *HandlerMBB) const {
+  if (Subtarget.is64Bit())
+    return false;
+  MachineFunction &MF = DAG.getMachineFunction();
+  WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo();
+  if (!EHInfo || EHInfo->EHRegNodeFrameIndex == std::numeric_limits<int>::max())
+    report_fatal_error("local unwind requires an SEH registration node");
+  EVT PtrVT = getPointerTy(DAG.getDataLayout());
+  unsigned PtrSize = DAG.getDataLayout().getPointerSize();
+  SDValue RegNode = DAG.getFrameIndex(EHInfo->EHRegNodeFrameIndex, PtrVT);
+  // Unlink SEH registration nodes pushed below this frame by RtlUnwind /
+  // _local_unwind2 before leaving the funclet, so fs:[0] never points below
+  // ESP. SubRecord starts at offset +8 (after SavedESP and ExceptionPointers).
+  SDValue SubRecord = DAG.getNode(ISD::ADD, DL, PtrVT, RegNode,
+                                  DAG.getConstant(2 * PtrSize, DL, PtrVT));
+  Chain = DAG.getStore(Chain, DL, SubRecord, DAG.getConstant(0, DL, PtrVT),
+                       MachinePointerInfo(/*AddressSpace=*/257u),
+                       Align(PtrSize), MachineMemOperand::MOVolatile);
+
+  // Transfer through the local-unwind catchpad EHPad block so live parent CSRs
+  // (EBX/ESI/EDI) respect the x86-32 SEH clobber boundary and the parent resume
+  // block does not leak into the funclet EH scope.
+  uint64_t EHRegSize =
+      MF.getFrameInfo().getObjectSize(EHInfo->EHRegNodeFrameIndex);
+  SDValue RegNodeEnd = DAG.getNode(ISD::ADD, DL, PtrVT, RegNode,
+                                   DAG.getConstant(EHRegSize, DL, PtrVT));
+  Register FP = MF.getSubtarget().getRegisterInfo()->getFrameRegister(MF);
+  Chain = DAG.getCopyToReg(Chain, DL, FP, RegNodeEnd);
+  HandlerMBB->setIsEHPad();
+  return true;
+}
+
+std::pair<const char *, SDValue>
+X86TargetLowering::getWinSEHLocalUnwindCallInfo(SelectionDAG &DAG,
+                                                const SDLoc &DL) const {
+  assert(Subtarget.is64Bit() && "32-bit x86 handled inline");
+  // On Win64 x86_64, _local_unwind takes the parent function's
+  // EstablisherFrame, not the current funclet's RSP. Use the parent FAIndex
+  // directly (without setting IsFuncletEntrySP).
+  MachineFunction &MF = DAG.getMachineFunction();
+  X86MachineFunctionInfo *FuncInfo = MF.getInfo<X86MachineFunctionInfo>();
+  int FrameAddrIndex = FuncInfo->getFAIndex();
+  if (!FrameAddrIndex) {
+    unsigned SlotSize = Subtarget.getRegisterInfo()->getSlotSize();
+    FrameAddrIndex = MF.getFrameInfo().CreateFixedObject(SlotSize, 0, false);
+    FuncInfo->setFAIndex(FrameAddrIndex);
+  }
+  EVT PtrVT = getPointerTy(DAG.getDataLayout());
+  return {"_local_unwind", DAG.getFrameIndex(FrameAddrIndex, PtrVT)};
 }
 
 SDValue X86TargetLowering::LowerEH_RETURN(SDValue Op, SelectionDAG &DAG) const {

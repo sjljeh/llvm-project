@@ -19,6 +19,7 @@
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/AsyncEH.h"
 #include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -62,6 +63,7 @@ private:
   Value *emitEHLSDA(IRBuilder<> &Builder, Function *F);
 
   Function *generateLSDAInEAXThunk(Function *ParentFunc);
+  Function *getOrCreateSEHLongjmpUnwindWrapper();
 
   bool isStateStoreNeeded(EHPersonality Personality, CallBase &Call);
   void rewriteSetJmpCall(IRBuilder<> &Builder, Function &F, CallBase &Call,
@@ -71,7 +73,8 @@ private:
   int getStateForCall(DenseMap<BasicBlock *, ColorVector> &BlockColors,
                       WinEHFuncInfo &FuncInfo, CallBase &Call);
 
-  void updateEspForInAllocas(Function &F);
+  void updateEspForInAllocas(
+      Function &F, const DenseMap<BasicBlock *, ColorVector> &BlockColors);
 
   // Module-level type getters.
   Type *getEHLinkRegistrationType();
@@ -211,7 +214,13 @@ bool WinEHStateFnPassImpl::runOnFunction(Function &F) {
       break;
     }
   }
-  if (!HasPads)
+  bool HasMSVCNoexcept =
+      ((Personality == EHPersonality::MSVC_CXX &&
+        !isLegacyMSVCCXXPersonalityName(PersonalityFn->getName())) ||
+       (Personality == EHPersonality::MSVC_X86SEH &&
+        isNoexceptSEHPersonality(PersonalityFn))) &&
+      F.hasFnAttribute(MSVCXXNoexceptAttr);
+  if (!HasPads && !HasMSVCNoexcept)
     return false;
 
   Type *Int8PtrType = PointerType::getUnqual(TheModule->getContext());
@@ -230,7 +239,6 @@ bool WinEHStateFnPassImpl::runOnFunction(Function &F) {
   // numbers into an immutable analysis pass.
   WinEHFuncInfo FuncInfo;
   addStateStores(F, FuncInfo);
-  updateEspForInAllocas(F);
 
   // Reset per-function state.
   PersonalityFn = nullptr;
@@ -342,7 +350,8 @@ void WinEHStateFnPassImpl::emitExceptionRegistrationRecord(Function *F) {
     // If _except_handler4 is in use, some additional guard checks and prologue
     // stuff is required.
     StringRef PersonalityName = PersonalityFn->getName();
-    UseStackGuard = (PersonalityName == "_except_handler4");
+    UseStackGuard = (PersonalityName == "_except_handler4" ||
+                     PersonalityName == "_except_handler4_noexcept");
 
     // Allocate local structures.
     RegNodeTy = getSEHRegistrationType();
@@ -369,16 +378,18 @@ void WinEHStateFnPassImpl::emitExceptionRegistrationRecord(Function *F) {
     }
     Builder.CreateStore(LSDA, Builder.CreateStructGEP(RegNodeTy, RegNode, 3));
 
-    // If using _except_handler4, the EHGuard contains: FramePtr xor Cookie.
+    // If using _except_handler4, the EHGuard contains: FramePointer xor Cookie,
+    // where _except_handler4 computes FramePointer = EstablisherFrame + 0x10 =
+    // &RegNode + sizeof(SEHExceptionRegistration) (= RegNode + 24). Using the
+    // end of RegNode instead of llvm.frameaddress(0) works identically with any
+    // number of pushed CSRs and under dynamic stack realignment.
     if (UseStackGuard) {
       Value *Val = Builder.CreateLoad(Int32Ty, Cookie);
-      Value *FrameAddr = Builder.CreateIntrinsic(
-          Intrinsic::frameaddress,
-          Builder.getPtrTy(TheModule->getDataLayout().getAllocaAddrSpace()),
-          Builder.getInt32(0), /*FMFSource=*/nullptr, "frameaddr");
-      Value *FrameAddrI32 = Builder.CreatePtrToInt(FrameAddr, Int32Ty);
-      FrameAddrI32 = Builder.CreateXor(FrameAddrI32, Val);
-      Builder.CreateStore(FrameAddrI32, EHGuardNode);
+      Value *FramePtr =
+          Builder.CreateGEP(RegNodeTy, RegNode, Builder.getInt32(1), "frameptr");
+      Value *FramePtrI32 = Builder.CreatePtrToInt(FramePtr, Int32Ty);
+      FramePtrI32 = Builder.CreateXor(FramePtrI32, Val);
+      Builder.CreateStore(FramePtrI32, EHGuardNode);
     }
 
     // Register the exception handler.
@@ -454,6 +465,51 @@ Function *WinEHStateFnPassImpl::generateLSDAInEAXThunk(Function *ParentFunc) {
   return Trampoline;
 }
 
+/// Generate a stdcall wrapper around _seh_longjmp_unwind /
+/// _seh_longjmp_unwind4 that adjusts jmp_buf->Ebp to point to the end of
+/// SEHExceptionRegistration (jmp_buf->Registration + 16) for the duration of
+/// the unwind. VCRuntime's _seh_longjmp_unwind(4) loads EBP directly from
+/// jmp_buf->Ebp (real EBP), whereas LLVM's win32 SEH funclets expect EBP to
+/// point to the end of SEHExceptionRegistration (below saved CSRs, or relative
+/// to the realigned base pointer), matching _except_handler3/_except_handler4.
+Function *WinEHStateFnPassImpl::getOrCreateSEHLongjmpUnwindWrapper() {
+  StringRef WrapperName = UseStackGuard ? "__llvm_seh_longjmp_unwind4"
+                                        : "__llvm_seh_longjmp_unwind";
+  if (Function *Existing = TheModule->getFunction(WrapperName))
+    return Existing;
+
+  LLVMContext &Context = TheModule->getContext();
+  Type *Int8Ty = Type::getInt8Ty(Context);
+  Type *Int32Ty = Type::getInt32Ty(Context);
+  Type *PtrTy = PointerType::getUnqual(Context);
+  FunctionType *FnTy = FunctionType::get(Type::getVoidTy(Context), PtrTy,
+                                         /*isVarArg=*/false);
+  Function *Wrapper = Function::Create(FnTy, GlobalValue::InternalLinkage,
+                                       WrapperName, TheModule);
+  Wrapper->setCallingConv(CallingConv::X86_StdCall);
+
+  BasicBlock *EntryBB = BasicBlock::Create(Context, "entry", Wrapper);
+  IRBuilder<> Builder(EntryBB);
+  Value *JB = Wrapper->getArg(0);
+
+  // Save jmp_buf->Ebp (offset 0) so longjmp restores the caller's true EBP.
+  Value *SavedEBP = Builder.CreateLoad(Int32Ty, JB, "saved_ebp");
+  // Load jmp_buf->Registration (offset 24), which points to
+  // SEHExceptionRegistration.SubRecord (8 bytes into the 24-byte record).
+  Value *RegPtr =
+      Builder.CreateConstInBoundsGEP1_32(Int8Ty, JB, 24, "reg_ptr");
+  Value *Reg = Builder.CreateLoad(Int32Ty, RegPtr, "reg");
+  Value *AdjEBP = Builder.CreateAdd(Reg, Builder.getInt32(16), "adj_ebp");
+  Builder.CreateStore(AdjEBP, JB);
+
+  CallInst *Call = Builder.CreateCall(SehLongjmpUnwind, JB);
+  Call->setCallingConv(CallingConv::X86_StdCall);
+
+  Builder.CreateStore(SavedEBP, JB);
+  Builder.CreateRetVoid();
+  return Wrapper;
+}
+
 void WinEHStateFnPassImpl::linkExceptionRegistration(IRBuilder<> &Builder,
                                                      Function *Handler) {
   // Emit the .safeseh directive for this function.
@@ -507,7 +563,7 @@ void WinEHStateFnPassImpl::rewriteSetJmpCall(IRBuilder<> &Builder, Function &F,
     OptionalArgs.push_back(State);
     OptionalArgs.push_back(emitEHLSDA(Builder, &F));
   } else if (Personality == EHPersonality::MSVC_X86SEH) {
-    OptionalArgs.push_back(SehLongjmpUnwind.getCallee());
+    OptionalArgs.push_back(getOrCreateSEHLongjmpUnwindWrapper());
     OptionalArgs.push_back(State);
     if (UseStackGuard)
       OptionalArgs.push_back(Cookie);
@@ -568,8 +624,16 @@ static bool isSehScopeEnd(const CallBase &Call) {
   return isIntrinsic(Call, Intrinsic::seh_scope_end);
 }
 
+static bool isSehTryEnd(const CallBase &Call) {
+  return isIntrinsic(Call, Intrinsic::seh_try_end);
+}
+
 static bool isSehScopeBegin(const CallBase &Call) {
   return isIntrinsic(Call, Intrinsic::seh_scope_begin);
+}
+
+static bool isSehTryBegin(const CallBase &Call) {
+  return isIntrinsic(Call, Intrinsic::seh_try_begin);
 }
 
 // Calculate the state a call-site is in.
@@ -577,16 +641,40 @@ int WinEHStateFnPassImpl::getStateForCall(
     DenseMap<BasicBlock *, ColorVector> &BlockColors, WinEHFuncInfo &FuncInfo,
     CallBase &Call) {
   if (auto *II = dyn_cast<InvokeInst>(&Call)) {
-    if (isSehScopeEnd(*II)) {
+    if (isSehTryEnd(*II) || isSehScopeEnd(*II)) {
+      auto It = FuncInfo.BlockToStateMap.find(II->getNormalDest());
+      if (It != FuncInfo.BlockToStateMap.end() && It->second >= 0)
+        return It->second;
       return getBaseStateForBB(BlockColors, FuncInfo, II->getNormalDest());
     }
 
-    // Look up the state number of the EH pad this unwinds to.
+    // Look up the state number of the EH pad this unwinds to. Translate the
+    // generic -1 base state (e.g. top-level seh.localunwind) to this
+    // personality's base state (-2 for _except_handler4).
     assert(FuncInfo.InvokeStateMap.count(II) && "invoke has no state!");
-    return FuncInfo.InvokeStateMap[II];
+    int State = FuncInfo.InvokeStateMap[II];
+    return State < 0 ? getBaseStateForBB(BlockColors, FuncInfo, II->getParent())
+                     : State;
   }
+
+  // Nounwind calls (such as memory intrinsics) and inline asm cannot unwind
+  // via IR edges, but can still hardware-fault under asynchronous SEH or C++
+  // /EHa. Preserve the active explicit EH scope state for them, translating
+  // the generic -1 base state to this personality's base state (e.g. -2 for
+  // _except_handler4).
+  bool IsAsynchEH = isAsynchronousEHPersonality(Personality) ||
+                    usesAsynchronousEH(*Call.getFunction());
+  if (IsAsynchEH && (Call.doesNotThrow() || Call.isInlineAsm())) {
+    if (auto It = FuncInfo.BlockToStateMap.find(Call.getParent());
+        It != FuncInfo.BlockToStateMap.end())
+      return It->second < 0
+                 ? getBaseStateForBB(BlockColors, FuncInfo, Call.getParent())
+                 : It->second;
+  }
+
   // Possibly throwing call instructions have no actions to take after
-  // an unwind. Ensure they are in the -1 state.
+  // an unwind. Ensure they are in the base state (-1, or -2 for
+  // _except_handler4).
   return getBaseStateForBB(BlockColors, FuncInfo, Call.getParent());
 }
 
@@ -669,13 +757,16 @@ static int getSuccState(DenseMap<BasicBlock *, int> &InitialStates, Function &F,
 
 bool WinEHStateFnPassImpl::isStateStoreNeeded(EHPersonality Personality,
                                               CallBase &Call) {
-  if (isSehScopeBegin(Call) || isSehScopeEnd(Call)) {
+  if (isSehScopeBegin(Call) || isSehScopeEnd(Call) || isSehTryBegin(Call) ||
+      isSehTryEnd(Call)) {
     return true;
   }
 
-  // If the function touches memory, it needs a state store.
-  if (isAsynchronousEHPersonality(Personality))
-    return !Call.doesNotAccessMemory();
+  // Under asynchronous EH (/EHa or explicit SEH __try), any call that can
+  // hardware-fault needs a state store.
+  if (isAsynchronousEHPersonality(Personality) ||
+      usesAsynchronousEH(*Call.getFunction()))
+    return mayFaultUnderAsyncEH(Call);
 
   // If the function throws, it needs a state store.
   return !Call.doesNotThrow();
@@ -834,17 +925,33 @@ void WinEHStateFnPassImpl::addStateStores(Function &F,
     }
     rewriteSetJmpCall(Builder, F, *Call, State);
   }
+  updateEspForInAllocas(F, BlockColors);
 }
 
 void WinEHStateFnPassImpl::insertStateNumberStore(Instruction *IP, int State) {
   IRBuilder<> Builder(IP);
   Value *StateField =
       Builder.CreateStructGEP(RegNodeTy, RegNode, StateFieldIndex);
-  Builder.CreateStore(Builder.getInt32(State), StateField);
+  // Under asynchronous EH (/EHa or explicit SEH __try), mark TryLevel updates
+  // volatile so SelectionDAG/MachineScheduler cannot reorder a faulting
+  // operation past a TryLevel transition.
+  bool IsVolatile = usesAsynchronousEH(*IP->getFunction());
+  Builder.CreateStore(Builder.getInt32(State), StateField, IsVolatile);
 }
 
-void WinEHStateFnPassImpl::updateEspForInAllocas(Function &F) {
+void WinEHStateFnPassImpl::updateEspForInAllocas(
+    Function &F, const DenseMap<BasicBlock *, ColorVector> &BlockColors) {
   for (BasicBlock &BB : F) {
+    // Do not overwrite the parent frame's EHRegistrationNode.SavedESP from
+    // inside a cleanup funclet (?dtor$ / __finally): the x86-32 runtime only
+    // saves and restores SavedESP around catch funclets, never around cleanup
+    // funclets.
+    auto It = BlockColors.find(&BB);
+    if (It != BlockColors.end() &&
+        llvm::any_of(It->second, [](BasicBlock *ColorBB) {
+          return isa<CleanupPadInst>(ColorBB->getFirstNonPHIIt());
+        }))
+      continue;
     for (Instruction &I : BB) {
       if (auto *Alloca = dyn_cast<AllocaInst>(&I)) {
         if (Alloca->isStaticAlloca())

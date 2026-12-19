@@ -25,6 +25,7 @@
 #include "X86.h"
 #include "X86InstrInfo.h"
 #include "llvm/ADT/DepthFirstIterator.h"
+#include "llvm/ADT/IntEqClasses.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -102,6 +103,13 @@ private:
 
   // The edge bundle analysis provides indices into the LiveBundles vector.
   EdgeBundles *Bundles = nullptr;
+  IntEqClasses FPEdgeBundles;
+  bool UseFPEdgeBundles = false;
+
+  unsigned getBundle(unsigned N, bool Out) const {
+    return UseFPEdgeBundles ? FPEdgeBundles[2 * N + Out]
+                            : Bundles->getBundle(N, Out);
+  }
 
   // Return a bitmask of FP registers in block's live-in list.
   static unsigned calcLiveInMask(MachineBasicBlock *MBB, bool RemoveFPs) {
@@ -359,7 +367,7 @@ bool FPS::run(MachineFunction &MF, EdgeBundles *FunctionBundles) {
   MachineBasicBlock *Entry = &MF.front();
 
   LiveBundle &Bundle =
-      LiveBundles[Bundles->getBundle(Entry->getNumber(), false)];
+      LiveBundles[getBundle(Entry->getNumber(), false)];
 
   // In regcall convention, some FP registers may not be passed through
   // the stack, so they will need to be assigned to the stack first
@@ -389,6 +397,8 @@ bool FPS::run(MachineFunction &MF, EdgeBundles *FunctionBundles) {
         Changed |= processBasicBlock(MF, BB);
 
   LiveBundles.clear();
+  FPEdgeBundles.clear();
+  UseFPEdgeBundles = false;
 
   return Changed;
 }
@@ -400,7 +410,28 @@ bool FPS::run(MachineFunction &MF, EdgeBundles *FunctionBundles) {
 /// registers may be implicitly defined, or not used by all successors.
 void FPS::bundleCFGRecomputeKillFlags(MachineFunction &MF) {
   assert(LiveBundles.empty() && "Stale data in LiveBundles");
-  LiveBundles.resize(Bundles->getNumBundles());
+  UseFPEdgeBundles =
+      any_of(MF, [](const MachineBasicBlock &MBB) { return MBB.isEHPad(); });
+  if (UseFPEdgeBundles) {
+    FPEdgeBundles.clear();
+    FPEdgeBundles.grow(2 * MF.getNumBlockIDs());
+    for (MachineBasicBlock &MBB : MF) {
+      unsigned OutE = 2 * MBB.getNumber() + 1;
+      for (MachineBasicBlock *Succ : MBB.successors()) {
+        // Exception edges cannot transfer x87 stack state into an EH pad with
+        // no FP live-ins; bundling them forces spurious pops (fstp) at EH pad
+        // entry (re-raising pending x87 traps before _clearfp() or underflowing
+        // the x87 stack) and spurious pushes (fldz) in sibling predecessors.
+        if (Succ->isEHPad() && calcLiveInMask(Succ, false) == 0)
+          continue;
+        FPEdgeBundles.join(OutE, 2 * Succ->getNumber());
+      }
+    }
+    FPEdgeBundles.compress();
+    LiveBundles.resize(FPEdgeBundles.getNumClasses());
+  } else {
+    LiveBundles.resize(Bundles->getNumBundles());
+  }
 
   // Gather the actual live-in masks for all MBBs.
   for (MachineBasicBlock &MBB : MF) {
@@ -410,7 +441,7 @@ void FPS::bundleCFGRecomputeKillFlags(MachineFunction &MF) {
     if (!Mask)
       continue;
     // Update MBB ingoing bundle mask.
-    LiveBundles[Bundles->getBundle(MBB.getNumber(), false)].Mask |= Mask;
+    LiveBundles[getBundle(MBB.getNumber(), false)].Mask |= Mask;
   }
 }
 
@@ -549,7 +580,7 @@ void FPS::setupBlockStack() {
   StackTop = 0;
   // Get the live-in bundle for MBB.
   const LiveBundle &Bundle =
-      LiveBundles[Bundles->getBundle(MBB->getNumber(), false)];
+      LiveBundles[getBundle(MBB->getNumber(), false)];
 
   if (!Bundle.Mask) {
     LLVM_DEBUG(dbgs() << "Block has no FP live-ins.\n");
@@ -587,7 +618,7 @@ void FPS::finishBlockStack() {
                     << " derived from " << MBB->getName() << ".\n");
 
   // Get MBB's live-out bundle.
-  unsigned BundleIdx = Bundles->getBundle(MBB->getNumber(), true);
+  unsigned BundleIdx = getBundle(MBB->getNumber(), true);
   LiveBundle &Bundle = LiveBundles[BundleIdx];
 
   // We may need to kill and define some registers to match successors.
