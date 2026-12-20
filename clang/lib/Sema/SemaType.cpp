@@ -8702,11 +8702,16 @@ static bool handleFunctionTypeAttr(TypeProcessingState &state, ParsedAttr &attr,
     const FunctionProtoType *FnP = dyn_cast<FunctionProtoType>(fn);
     if (FnP && FnP->isVariadic()) {
       // stdcall and fastcall are ignored with a warning for GCC and MS
-      // compatibility.
-      if (CC == CC_X86StdCall || CC == CC_X86FastCall)
+      // compatibility. MSVC silently promotes keyword __stdcall on variadic
+      // functions to __cdecl without warning even at /W4.
+      if (CC == CC_X86StdCall || CC == CC_X86FastCall) {
+        if (S.getLangOpts().MSVCCompat && CC == CC_X86StdCall &&
+            attr.isKeywordAttribute())
+          return true;
         return S.Diag(attr.getLoc(), diag::warn_cconv_unsupported)
                << FunctionType::getNameForCallConv(CC)
                << (int)Sema::CallingConventionIgnoredReason::VariadicFunction;
+      }
 
       attr.setInvalid();
       return S.Diag(attr.getLoc(), diag::err_cconv_varargs)

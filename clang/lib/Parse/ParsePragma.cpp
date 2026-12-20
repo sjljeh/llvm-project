@@ -3996,13 +3996,20 @@ bool Parser::HandlePragmaMSFunction(StringRef PragmaName,
 
   bool SuggestIntrinH = !PP.isMacroDefined("__INTRIN_H");
 
+  auto IsMSHeaderIntrinsic = [](StringRef Name) {
+    return Name.starts_with("_m_") || Name.starts_with("_mm_") ||
+           Name.starts_with("_mm256_") || Name.starts_with("_mm512_");
+  };
+
   llvm::SmallVector<StringRef> NoBuiltins;
   while (Tok.is(tok::identifier)) {
     IdentifierInfo *II = Tok.getIdentifierInfo();
-    if (!II->getBuiltinID())
-      PP.Diag(Tok.getLocation(), diag::warn_pragma_intrinsic_builtin)
-          << II << SuggestIntrinH;
-    else
+    if (!II->getBuiltinID()) {
+      if (!Actions.getLangOpts().MSVCCompat ||
+          !IsMSHeaderIntrinsic(II->getName()))
+        PP.Diag(Tok.getLocation(), diag::warn_pragma_intrinsic_builtin)
+            << II << SuggestIntrinH;
+    } else
       NoBuiltins.emplace_back(II->getName());
 
     PP.Lex(Tok);
@@ -4103,12 +4110,19 @@ bool Parser::HandlePragmaMSIntrinsic(StringRef PragmaName,
   bool SuggestIntrinH = !PP.isMacroDefined("__INTRIN_H");
   llvm::SmallVector<StringRef> Builtins;
 
+  auto IsMSHeaderIntrinsic = [](StringRef Name) {
+    return Name.starts_with("_m_") || Name.starts_with("_mm_") ||
+           Name.starts_with("_mm256_") || Name.starts_with("_mm512_");
+  };
+
   while (Tok.is(tok::identifier)) {
     IdentifierInfo *II = Tok.getIdentifierInfo();
-    if (!II->getBuiltinID())
-      PP.Diag(Tok.getLocation(), diag::warn_pragma_intrinsic_builtin)
-          << II << SuggestIntrinH;
-    else
+    if (!II->getBuiltinID()) {
+      if (!Actions.getLangOpts().MSVCCompat ||
+          !IsMSHeaderIntrinsic(II->getName()))
+        PP.Diag(Tok.getLocation(), diag::warn_pragma_intrinsic_builtin)
+            << II << SuggestIntrinH;
+    } else
       Builtins.emplace_back(II->getName());
     // If the builtin hasn't already been declared, declare it now.
     DeclarationNameInfo NameInfo(II, Tok.getLocation());

@@ -580,18 +580,46 @@ ArgType::matchesType(ASTContext &C, QualType argTy) const {
       case BuiltinType::Int:
         if (T == C.UnsignedIntTy)
           return NoMatchSignedness;
+        if (C.getLangOpts().MSVCCompat &&
+            C.getTypeSize(C.IntTy) == C.getTypeSize(C.LongTy)) {
+          if (T == C.LongTy)
+            return Match;
+          if (T == C.UnsignedLongTy)
+            return NoMatchSignedness;
+        }
         break;
       case BuiltinType::UInt:
         if (T == C.IntTy)
           return NoMatchSignedness;
+        if (C.getLangOpts().MSVCCompat &&
+            C.getTypeSize(C.IntTy) == C.getTypeSize(C.LongTy)) {
+          if (T == C.UnsignedLongTy)
+            return Match;
+          if (T == C.LongTy)
+            return NoMatchSignedness;
+        }
         break;
       case BuiltinType::Long:
         if (T == C.UnsignedLongTy)
           return NoMatchSignedness;
+        if (C.getLangOpts().MSVCCompat &&
+            C.getTypeSize(C.IntTy) == C.getTypeSize(C.LongTy)) {
+          if (T == C.IntTy)
+            return Match;
+          if (T == C.UnsignedIntTy)
+            return NoMatchSignedness;
+        }
         break;
       case BuiltinType::ULong:
         if (T == C.LongTy)
           return NoMatchSignedness;
+        if (C.getLangOpts().MSVCCompat &&
+            C.getTypeSize(C.IntTy) == C.getTypeSize(C.LongTy)) {
+          if (T == C.UnsignedIntTy)
+            return Match;
+          if (T == C.IntTy)
+            return NoMatchSignedness;
+        }
         break;
       case BuiltinType::LongLong:
         if (T == C.UnsignedLongLongTy)
@@ -615,6 +643,14 @@ ArgType::matchesType(ASTContext &C, QualType argTy) const {
         case BuiltinType::UInt:
           if (T == C.SignedCharTy || T == C.UnsignedCharTy || T == C.ShortTy ||
               T == C.UnsignedShortTy || T == C.WCharTy || T == C.WideCharTy)
+            return MatchPromotion;
+          break;
+        case BuiltinType::Long:
+        case BuiltinType::ULong:
+          if (C.getLangOpts().MSVCCompat &&
+              C.getTypeSize(C.IntTy) == C.getTypeSize(C.LongTy) &&
+              (T == C.SignedCharTy || T == C.UnsignedCharTy || T == C.ShortTy ||
+               T == C.UnsignedShortTy || T == C.WCharTy || T == C.WideCharTy))
             return MatchPromotion;
           break;
         case BuiltinType::Char_U:

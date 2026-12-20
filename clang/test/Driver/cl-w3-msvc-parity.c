@@ -1,0 +1,40 @@
+// Verify that clang-cl /W1, /W2, /W3 suppress non-MSVC Clang warnings after
+// -Wall while preserving /W4 and subsequent /we, /w1..4, and -W overrides.
+
+// RUN: %clang_cl /W3 -### -- %s 2>&1 | FileCheck -check-prefix=W3 %s
+// RUN: %clang_cl /W2 -### -- %s 2>&1 | FileCheck -check-prefix=W3 %s
+// RUN: %clang_cl /W1 -### -- %s 2>&1 | FileCheck -check-prefix=W3 %s
+// W3: "-Wall"
+// W3-SAME: "-Wno-ignored-pragma-intrinsic"
+// W3-SAME: "-Wno-pragma-pack"
+// W3-SAME: "-Wno-missing-braces"
+// W3-SAME: "-Wno-writable-strings"
+// W3-SAME: "-Wno-unused-function"
+// W3-SAME: "-Wno-microsoft"
+// W3-SAME: "-Wno-pointer-sign"
+// W3-SAME: "-Wno-unused-value"
+// W3-SAME: "-Wno-deprecated-non-prototype"
+// W3-SAME: "-Wno-reorder"
+// W3-SAME: "-Wno-extern-c-compat"
+// W3-SAME: "-Wno-overloaded-virtual"
+// W3-SAME: "-Wno-tautological-compare"
+// W3-SAME: "-Wno-inconsistent-missing-override"
+// W3-SAME: "-Wno-unknown-pragmas"
+// W3-SAME: "-Wno-clang-cl-pch"
+// W3-SAME: "-Wno-ignored-pragmas"
+// W3-SAME: "-Wno-parentheses"
+// W3-SAME: "-Wshift-op-parentheses"
+// W3-SAME: "-Wno-sometimes-uninitialized"
+
+// /W4 must still map to -WCL4 without the /W3 suppressions.
+// RUN: %clang_cl /W4 -### -- %s 2>&1 | FileCheck -check-prefix=W4 %s
+// W4: "-WCL4"
+// W4-NOT: "-Wno-unused-function"
+// W4-NOT: "-Wno-pointer-sign"
+
+// Explicit /we and /w1..3 flags after /W3 override the /W3 suppressions.
+// RUN: %clang_cl /W3 /we4505 /w14057 -### -- %s 2>&1 | FileCheck -check-prefix=OVERRIDE %s
+// OVERRIDE: "-Wno-unused-function"
+// OVERRIDE-SAME: "-Wno-pointer-sign"
+// OVERRIDE-SAME: "-Werror=unused-function"
+// OVERRIDE-SAME: "-Wpointer-sign"

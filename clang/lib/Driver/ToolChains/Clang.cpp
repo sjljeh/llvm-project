@@ -6992,6 +6992,74 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
       continue;
     }
     A->render(Args, CmdArgs);
+    if (D.IsCLMode()) {
+      const Arg *OrigArg = A->getAlias() ? A->getAlias() : &A->getBaseArg();
+      unsigned OrigID = OrigArg->getOption().getID();
+      if (OrigID == options::OPT__SLASH_W1 ||
+          OrigID == options::OPT__SLASH_W2 ||
+          OrigID == options::OPT__SLASH_W3) {
+        // MSVC /W1../W3 does not enable many Clang -Wall and default-on
+        // diagnostics (e.g. Level 4 or off-by-default MSVC warnings, and
+        // Clang warnings for MSVC language extensions). Suppress those here
+        // in command-line order so subsequent /we, /w1..4, /W4, or -W flags
+        // override them cleanly.
+        static constexpr const char *MSW3Suppressions[] = {
+            "-Wno-ignored-pragma-intrinsic",
+            "-Wno-pragma-pack",
+            "-Wno-missing-braces",
+            "-Wno-writable-strings",
+            "-Wno-unused-function",
+            "-Wno-microsoft",
+            "-Wno-pointer-sign",
+            "-Wno-unused-value",
+            "-Wno-unused-but-set-variable",
+            "-Wno-unused-local-typedef",
+            "-Wno-unused-private-field",
+            "-Wno-unused-lambda-capture",
+            "-Wno-deprecated-non-prototype",
+            "-Wno-reorder",
+            "-Wno-extern-c-compat",
+            "-Wno-overloaded-virtual",
+            "-Wno-tautological-compare",
+            "-Wno-inconsistent-missing-override",
+            "-Wno-unknown-pragmas",
+            "-Wno-clang-cl-pch",
+            "-Wno-ignored-pragmas",
+            "-Wno-parentheses",
+            "-Wshift-op-parentheses",
+            "-Wno-switch",
+            "-Wno-switch-bool",
+            "-Wno-misleading-indentation",
+            "-Wno-char-subscripts",
+            "-Wno-comment",
+            "-Wno-delete-non-virtual-dtor",
+            "-Wno-int-in-bool-context",
+            "-Wno-multichar",
+            "-Wno-self-assign",
+            "-Wno-self-move",
+            "-Wno-sizeof-array-argument",
+            "-Wno-sizeof-array-decay",
+            "-Wno-string-plus-int",
+            "-Wno-sometimes-uninitialized",
+            "-Wno-constant-logical-operand",
+            "-Wno-bitwise-instead-of-logical",
+            "-Wno-shift-negative-value",
+            "-Wno-empty-body",
+            "-Wno-unsequenced",
+            "-Wno-format-security",
+            "-Wno-deprecated-register",
+            "-Wno-non-pod-varargs",
+            "-Wno-address-of-packed-member",
+            "-Wno-for-loop-analysis",
+            "-Wno-bool-operation",
+            "-Wno-move",
+            "-Wno-range-loop-construct",
+            "-Wno-trigraphs",
+        };
+        for (const char *Flag : MSW3Suppressions)
+          CmdArgs.push_back(Flag);
+      }
+    }
   }
 
   Args.AddAllArgs(CmdArgs, options::OPT_Wsystem_headers_in_module_EQ);
