@@ -2723,13 +2723,12 @@ bool X86AsmParser::ParseIntelInlineAsmIdentifier(
       SemaCallback->LookupInlineAsmLabel(Identifier, getSourceManager(),
                                          Loc, false);
     assert(InternalName.size() && "We should have an internal name here.");
-    // Push a rewrite for replacing the identifier name with the internal name,
-    // unless we are parsing the operand of an offset operator
-    if (!IsParsingOffsetOperator)
-      InstInfo->AsmRewrites->emplace_back(AOK_Label, Loc, Identifier.size(),
-                                          InternalName);
-    else
-      Identifier = InternalName;
+    // Always push a label rewrite; offset expressions fuse with AOK_Label in
+    // AsmParser::parseMSInlineAsm so the internal symbol prefix is applied
+    // consistently with label definitions.
+    InstInfo->AsmRewrites->emplace_back(AOK_Label, Loc, Identifier.size(),
+                                        InternalName);
+    (void)IsParsingOffsetOperator;
   } else if (Info.isKind(InlineAsmIdentifierInfo::IK_EnumVal))
     return false;
   // Create the symbol reference.
@@ -3114,6 +3113,7 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
   bool PtrInOperand = bool(Size);
 
   Start = Tok.getLoc();
+  SMLoc OperandStart = Start;
 
   // Rounding mode operand.
   if (getLexer().is(AsmToken::LCurly))
@@ -3179,6 +3179,43 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
       return Error(Start, "invalid segment register");
     // Eat ':' and update Start location
     Start = Lex().getLoc();
+  }
+
+  // MSVC inline assembly and MASM allow the operand size specifier inside the
+  // opening bracket, e.g. '[word ptr ebx]' or '[dword ptr esi+eax]'.
+  if ((isParsingMSInlineAsm() || Parser.isParsingMasm()) && !PtrInOperand &&
+      Tok.is(AsmToken::LBrac)) {
+    AsmToken LBrac = Tok;
+    AsmToken Lookahead[2];
+    if (getLexer().peekTokens(Lookahead) == 2 &&
+        Lookahead[0].is(AsmToken::Identifier) &&
+        Lookahead[1].is(AsmToken::Identifier) &&
+        Lookahead[1].getString().equals_insensitive("ptr")) {
+      unsigned BracketSize =
+          StringSwitch<unsigned>(Lookahead[0].getString().lower())
+              .Case("byte", 8)
+              .Case("word", 16)
+              .Cases({"dword", "float", "long"}, 32)
+              .Case("fword", 48)
+              .Cases({"double", "qword", "mmword"}, 64)
+              .Cases({"xword", "tbyte"}, 80)
+              .Case("xmmword", 128)
+              .Case("ymmword", 256)
+              .Case("zmmword", 512)
+              .Default(0);
+      if (BracketSize) {
+        Size = BracketSize;
+        SizeStr = Lookahead[0].getString();
+        PtrInOperand = true;
+        Lex(); // Eat '['.
+        Lex(); // Eat size keyword.
+        Lex(); // Eat 'ptr'.
+        getLexer().UnLex(LBrac);
+        if (isParsingMSInlineAsm() && InstInfo && InstInfo->AsmRewrites)
+          InstInfo->AsmRewrites->emplace_back(AOK_SizeDirective, OperandStart,
+                                              /*Len=*/0, Size);
+      }
+    }
   }
 
   // Immediates and Memory
@@ -5446,6 +5483,31 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
       InstInfo->AsmRewrites->emplace_back(
           AOK_SizeDirective, UnsizedMemOp->getStartLoc(),
           /*Len=*/0, UnsizedMemOp->getMemFrontendSize());
+  }
+
+  // In MSVC inline assembly, an unsized memory operand with no frontend size
+  // (e.g. 'adc [ebx+4], 0' or 'push [ebx]') defaults to byte (8-bit) when
+  // valid for the instruction, otherwise the mode's default operand width.
+  if (isParsingMSInlineAsm() && UnsizedMemOp && NumSuccessfulMatches > 1 &&
+      !UnsizedMemOp->getMemFrontendSize()) {
+    unsigned DefaultSizes[] = {8, is64BitMode() ? 64u : 32u,
+                               is64BitMode() ? 32u : 64u};
+    for (unsigned DefaultSize : DefaultSizes) {
+      UnsizedMemOp->Mem.Size = DefaultSize;
+      uint64_t ErrorInfoIgnore;
+      unsigned M = MatchInstruction(
+          Operands, Inst, ErrorInfoIgnore, MissingFeatures, MatchingInlineAsm,
+          isParsingIntelSyntax());
+      if (M == Match_Success) {
+        NumSuccessfulMatches = 1;
+        if (MatchingInlineAsm && InstInfo && InstInfo->AsmRewrites)
+          InstInfo->AsmRewrites->emplace_back(
+              AOK_SizeDirective, UnsizedMemOp->getStartLoc(),
+              /*Len=*/0, DefaultSize);
+        break;
+      }
+    }
+    UnsizedMemOp->Mem.Size = 0;
   }
 
   // Matching is done, so drop back to 16-bit before anything is emitted.

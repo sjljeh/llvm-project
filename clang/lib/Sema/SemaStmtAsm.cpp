@@ -864,10 +864,17 @@ void Sema::FillInlineAsmIdentifierInfo(Expr *Res,
 
     return Info.setLabel(Res);
   }
-  unsigned Size = Context.getTypeSizeInChars(T).getQuantity();
-  unsigned Type = Size;
-  if (const auto *ATy = Context.getAsArrayType(T))
-    Type = Context.getTypeSizeInChars(ATy->getElementType()).getQuantity();
+  unsigned Size = 0;
+  unsigned Type = 0;
+  if (const auto *IAT = Context.getAsIncompleteArrayType(T)) {
+    Type = Context.getTypeSizeInChars(IAT->getElementType()).getQuantity();
+    Size = Type;
+  } else {
+    Size = Context.getTypeSizeInChars(T).getQuantity();
+    Type = Size;
+    if (const auto *ATy = Context.getAsArrayType(T))
+      Type = Context.getTypeSizeInChars(ATy->getElementType()).getQuantity();
+  }
   bool IsGlobalLV = false;
   if (Res->EvaluateAsLValue(Eval, Context))
     IsGlobalLV = Eval.isGlobalLValue();
@@ -913,6 +920,15 @@ ExprResult Sema::LookupInlineAsmIdentifier(CXXScopeSpec &SS,
     return Result;
   }
 
+  // Allow incomplete arrays (e.g. 'extern unsigned long arr[];') as long as
+  // their element type is complete, matching MSVC inline assembly semantics.
+  if (const auto *IAT = Context.getAsIncompleteArrayType(T)) {
+    if (RequireCompleteType(Result.get()->getExprLoc(), IAT->getElementType(),
+                            diag::err_asm_incomplete_type))
+      return ExprError();
+    return Result;
+  }
+
   // Otherwise, it needs to be a complete type.
   if (RequireCompleteExprType(Result.get(), diag::err_asm_incomplete_type)) {
     return ExprError();
@@ -924,6 +940,69 @@ ExprResult Sema::LookupInlineAsmIdentifier(CXXScopeSpec &SS,
 bool Sema::LookupInlineAsmField(StringRef Base, StringRef Member,
                                 unsigned &Offset, SourceLocation AsmLoc) {
   Offset = 0;
+  auto AccumulateFieldOffset = [&](const RecordDecl *RD, NamedDecl *FieldND,
+                                   NamedDecl *&FinalField) -> bool {
+    if (auto *FD = dyn_cast<FieldDecl>(FieldND)) {
+      const ASTRecordLayout &RL = Context.getASTRecordLayout(RD);
+      CharUnits Result =
+          Context.toCharUnitsFromBits(RL.getFieldOffset(FD->getFieldIndex()));
+      Offset += (unsigned)Result.getQuantity();
+      FinalField = FD;
+      return true;
+    }
+    if (auto *IFD = dyn_cast<IndirectFieldDecl>(FieldND)) {
+      FieldDecl *LastFD = nullptr;
+      for (NamedDecl *ChainND : IFD->chain()) {
+        auto *ChainFD = cast<FieldDecl>(ChainND);
+        const RecordDecl *ChainRD = ChainFD->getParent()->getDefinitionOrSelf();
+        const ASTRecordLayout &RL = Context.getASTRecordLayout(ChainRD);
+        CharUnits Result = Context.toCharUnitsFromBits(
+            RL.getFieldOffset(ChainFD->getFieldIndex()));
+        Offset += (unsigned)Result.getQuantity();
+        LastFD = ChainFD;
+      }
+      FinalField = LastFD;
+      return LastFD != nullptr;
+    }
+    return false;
+  };
+
+  // In MSVC compatibility mode, an unqualified '.Field' expression (e.g.
+  // '[ebx].LastFrameCount') looks up Field across all complete record types in
+  // the translation unit and succeeds if uniquely matched.
+  if (Member.empty()) {
+    if (!getLangOpts().MSVCCompat)
+      return true;
+    DeclarationName FieldName(&Context.Idents.get(Base));
+    llvm::SmallPtrSet<const TagDecl *, 32> Seen;
+    const RecordDecl *MatchedRD = nullptr;
+    NamedDecl *MatchedField = nullptr;
+    for (const Type *T : Context.getRecordTypes()) {
+      const auto *RT = dyn_cast<RecordType>(T);
+      if (!RT)
+        continue;
+      const RecordDecl *RD = RT->getDecl()->getDefinition();
+      if (!RD || RD->isInvalidDecl() || RD->isDependentType() ||
+          RD->isAnonymousStructOrUnion())
+        continue;
+      if (!Seen.insert(RD->getCanonicalDecl()).second)
+        continue;
+      for (NamedDecl *ND : RD->lookup(FieldName)) {
+        if (isa<FieldDecl>(ND) || isa<IndirectFieldDecl>(ND)) {
+          if (MatchedField)
+            return true; // Ambiguous member name across multiple records.
+          MatchedRD = RD;
+          MatchedField = ND;
+          break;
+        }
+      }
+    }
+    if (!MatchedField)
+      return true;
+    NamedDecl *Unused = nullptr;
+    return !AccumulateFieldOffset(MatchedRD, MatchedField, Unused);
+  }
+
   SmallVector<StringRef, 2> Members;
   Member.split(Members, ".");
 
@@ -945,9 +1024,14 @@ bool Sema::LookupInlineAsmField(StringRef Base, StringRef Member,
 
   for (StringRef NextMember : Members) {
     const RecordType *RT = nullptr;
-    if (VarDecl *VD = dyn_cast<VarDecl>(FoundDecl))
-      RT = VD->getType()->getAsCanonical<RecordType>();
-    else if (TypedefNameDecl *TD = dyn_cast<TypedefNameDecl>(FoundDecl)) {
+    if (VarDecl *VD = dyn_cast<VarDecl>(FoundDecl)) {
+      // MS InlineAsm allows pointer variables as the base of a field offset
+      // (e.g. '[ebx]Vcb.PartitionMaps' where Vcb has type 'PVCB').
+      QualType QT = VD->getType();
+      if (const auto *PT = QT->getAs<PointerType>())
+        QT = PT->getPointeeType();
+      RT = QT->getAsCanonical<RecordType>();
+    } else if (TypedefNameDecl *TD = dyn_cast<TypedefNameDecl>(FoundDecl)) {
       MarkAnyDeclReferenced(TD->getLocation(), TD, /*OdrUse=*/false);
       // MS InlineAsm often uses struct pointer aliases as a base
       QualType QT = TD->getUnderlyingType();
@@ -975,17 +1059,8 @@ bool Sema::LookupInlineAsmField(StringRef Base, StringRef Member,
 
     if (!FieldResult.isSingleResult())
       return true;
-    FoundDecl = FieldResult.getFoundDecl();
-
-    // FIXME: Handle IndirectFieldDecl?
-    FieldDecl *FD = dyn_cast<FieldDecl>(FoundDecl);
-    if (!FD)
+    if (!AccumulateFieldOffset(RD, FieldResult.getFoundDecl(), FoundDecl))
       return true;
-
-    const ASTRecordLayout &RL = Context.getASTRecordLayout(RD);
-    unsigned i = FD->getFieldIndex();
-    CharUnits Result = Context.toCharUnitsFromBits(RL.getFieldOffset(i));
-    Offset += (unsigned)Result.getQuantity();
   }
 
   return false;

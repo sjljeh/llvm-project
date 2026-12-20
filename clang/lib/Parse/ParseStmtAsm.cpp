@@ -13,6 +13,7 @@
 #include "clang/AST/ASTContext.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/TargetInfo.h"
+#include "clang/Lex/LiteralSupport.h"
 #include "clang/Parse/Parser.h"
 #include "clang/Parse/RAIIObjectsForParser.h"
 #include "llvm/ADT/StringExtras.h"
@@ -329,6 +330,23 @@ static bool buildMSAsmString(Preprocessor &PP, SourceLocation AsmLoc,
       continue;
     }
 
+    // Convert wide/Unicode character literals (e.g. L'\\') to their integer
+    // values, since MC's assembler lexer only handles narrow char literals.
+    if (Tok.isOneOf(tok::wide_char_constant, tok::utf8_char_constant,
+                    tok::utf16_char_constant, tok::utf32_char_constant)) {
+      SmallString<32> SpellingBuffer;
+      bool SpellingInvalid = false;
+      StringRef Spelling = PP.getSpelling(Tok, SpellingBuffer, &SpellingInvalid);
+      assert(!SpellingInvalid && "spelling was invalid after correct parse?");
+      CharLiteralParser Literal(Spelling.begin(), Spelling.end(),
+                                Tok.getLocation(), PP, Tok.getKind());
+      if (!Literal.hadError()) {
+        Asm += llvm::utostr(Literal.getValue());
+        isNewStatement = false;
+        continue;
+      }
+    }
+
     // Append the spelling of the token.
     SmallString<32> SpellingBuffer;
     bool SpellingInvalid = false;
@@ -417,9 +435,61 @@ StmtResult Parser::ParseMicrosoftAsmStatement(SourceLocation AsmLoc) {
       if (ExpLoc.first != FID ||
           SrcMgr.getLineNumber(ExpLoc.first, ExpLoc.second) != LineNo) {
         // If this is a single-line __asm, we're done, except if the next
-        // line is MS-style asm too, in which case we finish a comment
-        // if needed and then keep processing the next line as a single
-        // line __asm.
+        // line is MS-style asm too (or one or more C labels followed by a
+        // single-line MS-style __asm), in which case we finish a comment
+        // if needed and keep processing in the same MSAsmStmt so jumps and
+        // register state across the label stay intact.
+        auto isLabelBeforeSingleLineMSAsm = [&]() -> bool {
+          if (!SingleLineMode || !Tok.is(tok::identifier))
+            return false;
+          unsigned Idx = 0;
+          if (PP.LookAhead(Idx).isNot(tok::colon))
+            return false;
+          ++Idx;
+          while (true) {
+            while (PP.LookAhead(Idx).is(tok::semi))
+              ++Idx;
+            const Token &Next = PP.LookAhead(Idx);
+            if (Next.is(tok::identifier) &&
+                PP.LookAhead(Idx + 1).is(tok::colon)) {
+              Idx += 2;
+              continue;
+            }
+            if (Next.is(tok::kw_asm)) {
+              const Token &AfterAsm = PP.LookAhead(Idx + 1);
+              return !isGCCAsmStatement(AfterAsm) &&
+                     AfterAsm.isNot(tok::l_brace);
+            }
+            return false;
+          }
+        };
+
+        if (isLabelBeforeSingleLineMSAsm()) {
+          InAsmComment = false;
+          while (Tok.is(tok::identifier) && PP.LookAhead(0).is(tok::colon)) {
+            Tok.setFlag(Token::StartOfLine);
+            AsmToks.push_back(Tok);
+            EndLoc = Tok.getLocation();
+            ConsumeToken();
+            ++NumTokensRead;
+
+            Tok.clearFlag(Token::LeadingSpace);
+            AsmToks.push_back(Tok);
+            EndLoc = Tok.getLocation();
+            ConsumeToken();
+            ++NumTokensRead;
+
+            // Consume optional C null-statement semicolons (e.g. 'Label:;').
+            while (Tok.is(tok::semi)) {
+              EndLoc = Tok.getLocation();
+              ConsumeToken();
+              ++NumTokensRead;
+            }
+          }
+          TokLoc = Tok.getLocation();
+          ExpLoc = SrcMgr.getDecomposedExpansionLoc(TokLoc);
+        }
+
         bool isAsm = Tok.is(tok::kw_asm);
         if (SingleLineMode && (!isAsm || isGCCAsmStatement(NextToken())))
           break;
@@ -430,6 +500,7 @@ StmtResult Parser::ParseMicrosoftAsmStatement(SourceLocation AsmLoc) {
           // from the single-line __asm statements
           if (PP.LookAhead(0).is(tok::l_brace))
             break;
+          FID = ExpLoc.first;
           LineNo = SrcMgr.getLineNumber(ExpLoc.first, ExpLoc.second);
           SkippedStartOfLine = Tok.isAtStartOfLine();
         } else if (Tok.is(tok::semi)) {

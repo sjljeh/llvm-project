@@ -1898,6 +1898,46 @@ SDValue SelectionDAGBuilder::getValue(const Value *V) {
   return Val;
 }
 
+SDValue SelectionDAGBuilder::getInlineAsmIndirectOperand(const Value *V) {
+  if (SDValue N = NodeMap.lookup(V))
+    return N;
+
+  // Fold constant-offset pointer expressions (e.g. struct-member GEPs) rooted
+  // at a static alloca or direct global directly into the SelectionDAG so
+  // addressing-mode selection can fold them into frame/symbol offsets instead
+  // of materializing a separate virtual register per operand at -O0.
+  if (V->getType()->isPointerTy()) {
+    const DataLayout &DL = DAG.getDataLayout();
+    APInt Offset(DL.getIndexTypeSizeInBits(V->getType()), 0);
+    const Value *Base =
+        V->stripAndAccumulateConstantOffsets(DL, Offset,
+                                             /*AllowNonInbounds=*/true);
+    if (Base != V && Base->getType() == V->getType()) {
+      const TargetLowering &TLI = DAG.getTargetLoweringInfo();
+      EVT PtrVT = TLI.getValueType(DL, V->getType());
+      SDLoc CurDL = getCurSDLoc();
+      SDValue BaseSD;
+      if (const auto *AI = dyn_cast<AllocaInst>(Base)) {
+        auto It = FuncInfo.StaticAllocaMap.find(AI);
+        if (It != FuncInfo.StaticAllocaMap.end())
+          BaseSD = DAG.getFrameIndex(It->second, PtrVT);
+      } else if (const auto *GV = dyn_cast<GlobalValue>(Base)) {
+        if (!GV->hasDLLImportStorageClass() && !GV->isThreadLocal())
+          BaseSD = getValue(GV);
+      }
+      if (BaseSD) {
+        if (Offset.isZero())
+          return BaseSD;
+        SDValue Off = DAG.getConstant(
+            Offset.sextOrTrunc(PtrVT.getSizeInBits()), CurDL, PtrVT);
+        return DAG.getNode(ISD::ADD, CurDL, PtrVT, BaseSD, Off);
+      }
+    }
+  }
+
+  return getValue(V);
+}
+
 void SelectionDAGBuilder::setValueToPoison(const Value *V, const SDLoc &dl) {
   if (V->getType()->isVoidTy())
     return;
@@ -10818,7 +10858,10 @@ constructOperandInfo(ConstraintDecisionInfo &Info,
     SDISelAsmOperandInfo &OpInfo = Info.ConstraintOperands.back();
 
     if (OpInfo.CallOperandVal)
-      OpInfo.CallOperand = Builder.getValue(OpInfo.CallOperandVal);
+      OpInfo.CallOperand =
+          OpInfo.isIndirect
+              ? Builder.getInlineAsmIndirectOperand(OpInfo.CallOperandVal)
+              : Builder.getValue(OpInfo.CallOperandVal);
 
     if (!Info.HasSideEffect)
       Info.HasSideEffect = OpInfo.hasMemory(TLI);

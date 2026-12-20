@@ -397,6 +397,7 @@ public:
   void resolveOrClearDbgInfo();
 
   SDValue getValue(const Value *V);
+  SDValue getInlineAsmIndirectOperand(const Value *V);
 
   SDValue getNonRegisterValue(const Value *V);
   SDValue getValueImpl(const Value *V);

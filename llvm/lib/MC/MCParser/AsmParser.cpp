@@ -6913,10 +6913,15 @@ bool AsmParser::parseMSInlineAsm(
             I, AsmStrRewrites.end(), [&](const AsmRewrite &FusingAR) {
               return FusingAR.Loc == OffsetLoc && FusingAR.Len == OffsetLen &&
                      (FusingAR.Kind == AOK_Input ||
-                      FusingAR.Kind == AOK_CallInput);
+                      FusingAR.Kind == AOK_CallInput ||
+                      FusingAR.Kind == AOK_Label);
             });
         if (rewrite_it == AsmStrRewrites.end()) {
           OS << "offset " << OffsetName;
+        } else if (rewrite_it->Kind == AOK_Label) {
+          OS << "offset " << Ctx.getAsmInfo().getInternalSymbolPrefix()
+             << rewrite_it->Label;
+          rewrite_it->Done = true;
         } else if (rewrite_it->Kind == AOK_CallInput) {
           OS << "${" << InputIdx++ << ":P}";
           rewrite_it->Done = true;
