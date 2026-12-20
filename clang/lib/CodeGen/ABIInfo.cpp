@@ -89,6 +89,19 @@ bool ABIInfo::isHomogeneousAggregate(QualType Ty, const Type *&Base,
     if (RD->hasFlexibleArrayMember())
       return false;
 
+    if (QualType BaseOverride = getHomogeneousAggregateRecordBaseType(RD);
+        !BaseOverride.isNull()) {
+      Members = 1;
+      const Type *TyPtr = BaseOverride.getTypePtr();
+      if (!Base)
+        Base = TyPtr;
+      if (Base->isVectorType() != TyPtr->isVectorType() ||
+          getContext().getTypeSize(Base) != getContext().getTypeSize(TyPtr))
+        return false;
+      return !CheckSmallEnough ||
+             isHomogeneousAggregateSmallEnough(Base, Members);
+    }
+
     Members = 0;
 
     // If this is a C++ record, check the properties of the record such as

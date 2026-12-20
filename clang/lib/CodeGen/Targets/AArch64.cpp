@@ -54,6 +54,8 @@ private:
       const SmallVectorImpl<llvm::Type *> &UnpaddedCoerceToSeq, unsigned &NSRN,
       unsigned &NPRN) const;
   bool isHomogeneousAggregateBaseType(QualType Ty) const override;
+  QualType
+  getHomogeneousAggregateRecordBaseType(const RecordDecl *RD) const override;
   bool isHomogeneousAggregateSmallEnough(const Type *Ty,
                                          uint64_t Members) const override;
   bool isZeroLengthBitfieldPermittedInHomogeneousAggregate() const override;
@@ -470,9 +472,14 @@ ABIArgInfo AArch64ABIInfo::classifyArgumentType(QualType Ty, bool IsVariadicFn,
   // no special handling of HFAs/HVAs.
   if (!IsWinVariadic && isHomogeneousAggregate(Ty, Base, Members)) {
     NSRN = std::min(NSRN + Members, uint64_t(8));
-    if (Kind != AArch64ABIKind::AAPCS)
-      return ABIArgInfo::getDirect(
-          llvm::ArrayType::get(CGT.ConvertType(QualType(Base, 0)), Members));
+    llvm::Type *BaseIRTy = CGT.ConvertType(QualType(Base, 0));
+    if (Kind != AArch64ABIKind::AAPCS) {
+      if (Members == 1 && Ty->getAsRecordDecl() &&
+          !getHomogeneousAggregateRecordBaseType(Ty->getAsRecordDecl())
+               .isNull())
+        return ABIArgInfo::getDirect(BaseIRTy);
+      return ABIArgInfo::getDirect(llvm::ArrayType::get(BaseIRTy, Members));
+    }
 
     // For HFAs/HVAs, cap the argument alignment to 16, otherwise
     // set it to 8 according to the AAPCS64 document.
@@ -480,8 +487,7 @@ ABIArgInfo AArch64ABIInfo::classifyArgumentType(QualType Ty, bool IsVariadicFn,
         getContext().getTypeUnadjustedAlignInChars(Ty).getQuantity();
     Align = (Align >= 16) ? 16 : 8;
     return ABIArgInfo::getDirect(
-        llvm::ArrayType::get(CGT.ConvertType(QualType(Base, 0)), Members), 0,
-        nullptr, true, Align);
+        llvm::ArrayType::get(BaseIRTy, Members), 0, nullptr, true, Align);
   }
 
   // In AAPCS named arguments of a Pure Scalable Type are passed expanded in
@@ -593,9 +599,37 @@ ABIArgInfo AArch64ABIInfo::classifyReturnType(QualType RetTy,
   uint64_t Members = 0;
   if (isHomogeneousAggregate(RetTy, Base, Members) &&
       !(getTarget().getTriple().getArch() == llvm::Triple::aarch64_32 &&
-        IsVariadicFn))
+        IsVariadicFn)) {
     // Homogeneous Floating-point Aggregates (HFAs) are returned directly.
+    // On Windows AArch64, coerce MSVC __declspec(intrin_type) vector unions
+    // (and HVAs containing them) to their SIMD/FP IR representation so they
+    // return in v0..v3 / d0..d3 rather than GPRs.
+    if (getTarget().getTriple().isOSWindows()) {
+      auto ContainsMSIntrinUnion = [&](const auto &Self, QualType T) -> bool {
+        if (const auto *AT = getContext().getAsConstantArrayType(T))
+          return Self(Self, AT->getElementType());
+        if (const auto *RD = T->getAsRecordDecl()) {
+          if (!getHomogeneousAggregateRecordBaseType(RD).isNull())
+            return true;
+          if (const auto *CXXRD = dyn_cast<CXXRecordDecl>(RD)) {
+            for (const auto &B : CXXRD->bases())
+              if (Self(Self, B.getType()))
+                return true;
+          }
+          for (const auto *FD : RD->fields())
+            if (Self(Self, FD->getType()))
+              return true;
+        }
+        return false;
+      };
+      if (ContainsMSIntrinUnion(ContainsMSIntrinUnion, RetTy)) {
+        llvm::Type *BaseIRTy = CGT.ConvertType(QualType(Base, 0));
+        return ABIArgInfo::getDirect(
+            Members == 1 ? BaseIRTy : llvm::ArrayType::get(BaseIRTy, Members));
+      }
+    }
     return ABIArgInfo::getDirect();
+  }
 
   // In AAPCS return values of a Pure Scalable type are treated as a single
   // named argument and passed expanded in registers, or indirectly if there are
@@ -703,6 +737,32 @@ bool AArch64ABIInfo::isHomogeneousAggregateBaseType(QualType Ty) const {
       return true;
   }
   return false;
+}
+
+QualType AArch64ABIInfo::getHomogeneousAggregateRecordBaseType(
+    const RecordDecl *RD) const {
+  if (isSoftFloat() || !getTarget().getTriple().isOSWindows())
+    return QualType();
+  if (!RD->isUnion() || !RD->hasAttr<MSIntrinsicTypeAttr>() ||
+      !RD->isCompleteDefinition())
+    return QualType();
+
+  uint64_t Size =
+      getContext().getTypeSize(getContext().getCanonicalTagType(RD));
+  switch (Size) {
+  case 16:
+    return getContext().Float16Ty;
+  case 32:
+    return getContext().FloatTy;
+  case 64:
+    return getContext().getVectorType(getContext().UnsignedLongLongTy, 1,
+                                      VectorKind::Generic);
+  case 128:
+    return getContext().getVectorType(getContext().UnsignedLongLongTy, 2,
+                                      VectorKind::Generic);
+  default:
+    return QualType();
+  }
 }
 
 bool AArch64ABIInfo::isHomogeneousAggregateSmallEnough(const Type *Base,

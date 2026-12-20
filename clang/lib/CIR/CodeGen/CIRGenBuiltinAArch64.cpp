@@ -2840,7 +2840,8 @@ CIRGenFunction::emitAArch64BuiltinExpr(unsigned builtinID, const CallExpr *expr,
   }
 
   // Memory Operations (MOPS)
-  if (builtinID == AArch64::BI__builtin_arm_mops_memset_tag) {
+  if (builtinID == AArch64::BI__builtin_arm_mops_memset_tag ||
+      builtinID == AArch64::BI__builtin_msvc_arm64_neon) {
     cgm.errorNYI(expr->getSourceRange(),
                  std::string("unimplemented AArch64 builtin call: ") +
                      getContext().BuiltinInfo.getName(builtinID));

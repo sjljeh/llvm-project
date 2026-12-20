@@ -35,3 +35,9 @@ class AArch64NoPrefixTargetLibBuiltin<string prototype> : TargetLibBuiltin {
   let Spellings = [NAME];
   let Prototype = prototype;
 }
+
+class AArch64NoPrefixLangBuiltin<string prototype, string languages = "">
+    : LangBuiltin<languages> {
+  let Spellings = [NAME];
+  let Prototype = prototype;
+}

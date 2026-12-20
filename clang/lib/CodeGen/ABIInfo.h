@@ -109,6 +109,14 @@ public:
 
   virtual bool isHomogeneousAggregateBaseType(QualType Ty) const;
 
+  /// Returns a synthetic homogeneous aggregate base type if \p RD is a
+  /// target-defined intrinsic vector record (e.g. MSVC ARM64 __n64/__n128),
+  /// or a null QualType otherwise.
+  virtual QualType
+  getHomogeneousAggregateRecordBaseType(const RecordDecl *RD) const {
+    return QualType();
+  }
+
   virtual bool isHomogeneousAggregateSmallEnough(const Type *Base,
                                                  uint64_t Members) const;
   virtual bool isZeroLengthBitfieldPermittedInHomogeneousAggregate() const;

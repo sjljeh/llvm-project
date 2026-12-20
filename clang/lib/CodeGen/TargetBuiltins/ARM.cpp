@@ -17,11 +17,13 @@
 #include "clang/Basic/AArch64CodeGenUtils.h"
 #include "clang/Basic/TargetBuiltins.h"
 #include "clang/CodeGenUtils/TargetUtils.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IntrinsicsAArch64.h"
 #include "llvm/IR/IntrinsicsARM.h"
 #include "llvm/IR/IntrinsicsBPF.h"
 #include "llvm/Support/AArch64MemoryHints.h"
+#include "llvm/Support/xxhash.h"
 #include "llvm/TargetParser/AArch64TargetParser.h"
 
 #include <numeric>
@@ -4837,9 +4839,686 @@ Value *readX18AsPtr(CodeGenFunction &CGF) {
   return CGF.Builder.CreateIntToPtr(X18, CGF.Int8PtrTy);
 }
 
+Value *CodeGenFunction::EmitMSVCAArch64NeonBuiltinExpr(
+    const CallExpr *E, ReturnValueSlot ReturnValue) {
+  const FunctionDecl *FD = E->getDirectCallee();
+  if (!FD)
+    return nullptr;
+  StringRef Name = FD->getName();
+  if (!Name.starts_with("neon_"))
+    return nullptr;
+  StringRef S = Name.drop_front(5);
+
+  auto LoadVec = [&](unsigned ArgNo, llvm::Type *Ty) -> Value * {
+    RValue RV = EmitAnyExprToTemp(E->getArg(ArgNo));
+    if (RV.isScalar())
+      return Builder.CreateBitCast(RV.getScalarVal(), Ty);
+    Address Addr = RV.getAggregateAddress().withElementType(Ty);
+    return Builder.CreateLoad(Addr, /*IsVolatile=*/false);
+  };
+
+  auto ReturnVal = [&](Value *V) -> Value * {
+    if (E->getType()->isRecordType()) {
+      if (!ReturnValue.isNull())
+        Builder.CreateStore(
+            V, ReturnValue.getAddress().withElementType(V->getType()),
+            ReturnValue.isVolatile());
+      return V;
+    }
+    llvm::Type *RetTy = ConvertType(E->getType());
+    if (V->getType() != RetTy) {
+      if (V->getType()->isIntegerTy() && RetTy->isIntegerTy())
+        V = Builder.CreateZExtOrTrunc(V, RetTy);
+      else
+        V = Builder.CreateBitCast(V, RetTy);
+    }
+    return V;
+  };
+
+  auto GetImm = [&](unsigned ArgNo) -> uint64_t {
+    std::optional<llvm::APSInt> Val =
+        E->getArg(ArgNo)->getIntegerConstantExpr(getContext());
+    assert(Val && "Expected constant immediate argument");
+    return Val->getZExtValue();
+  };
+
+  auto HasCurFnFeature = [&](StringRef Feature) -> bool {
+    llvm::Attribute Attr = CurFn->getFnAttribute("target-features");
+    if (!Attr.isValid())
+      return getTarget().hasFeature(Feature);
+    bool Has = false;
+    SmallVector<StringRef, 16> Feats;
+    Attr.getValueAsString().split(Feats, ',');
+    for (StringRef F : Feats) {
+      if (F.size() < 2)
+        continue;
+      bool Enable = F.front() == '+';
+      if (!Enable && F.front() != '-')
+        continue;
+      StringRef FName = F.drop_front();
+      if (FName == Feature)
+        Has = Enable;
+      else if (Enable && FName == "crypto" &&
+               (Feature == "aes" || Feature == "sha2"))
+        Has = true;
+      else if (Enable && FName == "sha3" && Feature == "sha2")
+        Has = true;
+    }
+    return Has;
+  };
+
+  auto EmitCryptoIntrinsic =
+      [&](StringRef ReqFeat, Intrinsic::ID ID,
+          ArrayRef<Value *> Args) -> Value * {
+    Function *Intrin = CGM.getIntrinsic(ID);
+    if (HasCurFnFeature(ReqFeat))
+      return Builder.CreateCall(Intrin, Args);
+
+    SmallVector<StringRef, 16> OldFeatures;
+    llvm::Attribute Attr = CurFn->getFnAttribute("target-features");
+    if (Attr.isValid())
+      Attr.getValueAsString().split(OldFeatures, ',');
+    SmallVector<std::string, 16> NewFeatures;
+    bool Found = false;
+    for (StringRef F : OldFeatures) {
+      if (F.empty())
+        continue;
+      if (F.size() == ReqFeat.size() + 1 && F.drop_front() == ReqFeat) {
+        if (F.front() == '-')
+          continue;
+        if (F.front() == '+')
+          Found = true;
+      }
+      NewFeatures.push_back(F.str());
+    }
+    if (!Found)
+      NewFeatures.push_back(("+" + ReqFeat).str());
+    if (ReqFeat == "sha3")
+      NewFeatures.push_back("+sha2");
+    std::string ThunkFeatures = llvm::join(NewFeatures, ",");
+
+    llvm::Attribute CPUAttr = CurFn->getFnAttribute("target-cpu");
+    StringRef TargetCPU = CPUAttr.isValid() ? CPUAttr.getValueAsString() : "";
+    llvm::FunctionType *FTy = Intrin->getFunctionType();
+
+    std::string SigBuf;
+    {
+      llvm::raw_string_ostream OS(SigBuf);
+      OS << Name << '|' << TargetCPU << '|' << ThunkFeatures << '|';
+      FTy->print(OS);
+    }
+    std::string ThunkName =
+        ("__clang_msvc_arm64_neon_thunk_" + Name + "_" +
+         llvm::utohexstr(llvm::xxh3_64bits(SigBuf), /*LowerCase=*/true))
+            .str();
+    llvm::Function *Thunk = CGM.getModule().getFunction(ThunkName);
+    if (!Thunk) {
+      Thunk = llvm::Function::Create(FTy, llvm::GlobalValue::LinkOnceODRLinkage,
+                                     ThunkName, &CGM.getModule());
+      Thunk->setDSOLocal(true);
+      Thunk->setCallingConv(llvm::CallingConv::C);
+      Thunk->setVisibility(llvm::GlobalValue::HiddenVisibility);
+      if (CGM.supportsCOMDAT())
+        Thunk->setComdat(CGM.getModule().getOrInsertComdat(ThunkName));
+      Thunk->addFnAttr(llvm::Attribute::NoInline);
+      Thunk->addFnAttr(llvm::Attribute::NoUnwind);
+      if (!TargetCPU.empty())
+        Thunk->addFnAttr("target-cpu", TargetCPU);
+      Thunk->addFnAttr("target-features", ThunkFeatures);
+      llvm::BasicBlock *Entry =
+          llvm::BasicBlock::Create(getLLVMContext(), "entry", Thunk);
+      llvm::IRBuilder<> TB(Entry);
+      SmallVector<Value *, 4> ThunkArgs;
+      for (auto &Arg : Thunk->args())
+        ThunkArgs.push_back(&Arg);
+      TB.CreateRet(TB.CreateCall(Intrin, ThunkArgs));
+    }
+    llvm::CallInst *CI = EmitNounwindRuntimeCall(Thunk, Args);
+    CI->setCallingConv(llvm::CallingConv::C);
+    return CI;
+  };
+
+  auto GetIntVecTy = [&](unsigned TotalBits, unsigned ElemBits) {
+    return llvm::FixedVectorType::get(
+        llvm::IntegerType::get(getLLVMContext(), ElemBits),
+        TotalBits / ElemBits);
+  };
+  auto GetFltVecTy = [&](unsigned TotalBits, unsigned ElemBits) {
+    llvm::Type *Elt = (ElemBits == 32) ? FloatTy : DoubleTy;
+    return llvm::FixedVectorType::get(Elt, TotalBits / ElemBits);
+  };
+
+  // --- Special / non-suffixed operations ---
+  if (S == "combine") {
+    auto *V1 = GetIntVecTy(64, 64);
+    Value *Lo = LoadVec(0, V1);
+    Value *Hi = LoadVec(1, V1);
+    return ReturnVal(Builder.CreateShuffleVector(Lo, Hi, {0, 1}));
+  }
+
+  // Bitwise logical
+  if (S == "and" || S == "andq" || S == "bic" || S == "bicq" || S == "eor" ||
+      S == "eorq" || S == "orn" || S == "ornq" || S == "orr" || S == "orrq" ||
+      S == "not" || S == "notq") {
+    bool IsQ = S.ends_with("q");
+    StringRef Op = IsQ ? S.drop_back(1) : S;
+    auto *VTy = GetIntVecTy(IsQ ? 128 : 64, 64);
+    Value *A = LoadVec(0, VTy);
+    if (Op == "not")
+      return ReturnVal(Builder.CreateNot(A));
+    Value *B = LoadVec(1, VTy);
+    if (Op == "and")
+      return ReturnVal(Builder.CreateAnd(A, B));
+    if (Op == "bic")
+      return ReturnVal(Builder.CreateAnd(A, Builder.CreateNot(B)));
+    if (Op == "eor")
+      return ReturnVal(Builder.CreateXor(A, B));
+    if (Op == "orn")
+      return ReturnVal(Builder.CreateOr(A, Builder.CreateNot(B)));
+    return ReturnVal(Builder.CreateOr(A, B));
+  }
+
+  // AES / SHA1 / SHA256 / SHA512 crypto
+  if (S == "aese" || S == "aesd") {
+    auto *V16 = GetIntVecTy(128, 8);
+    Intrinsic::ID ID = (S == "aese") ? Intrinsic::aarch64_crypto_aese
+                                     : Intrinsic::aarch64_crypto_aesd;
+    return ReturnVal(
+        EmitCryptoIntrinsic("aes", ID, {LoadVec(0, V16), LoadVec(1, V16)}));
+  }
+  if (S == "aesmc" || S == "aesimc") {
+    auto *V16 = GetIntVecTy(128, 8);
+    Intrinsic::ID ID = (S == "aesmc") ? Intrinsic::aarch64_crypto_aesmc
+                                      : Intrinsic::aarch64_crypto_aesimc;
+    return ReturnVal(EmitCryptoIntrinsic("aes", ID, {LoadVec(0, V16)}));
+  }
+  if (S == "sha1cui" || S == "sha1mui" || S == "sha1pui") {
+    auto *V4 = GetIntVecTy(128, 32);
+    Intrinsic::ID ID = (S == "sha1cui")
+                           ? Intrinsic::aarch64_crypto_sha1c
+                           : (S == "sha1mui" ? Intrinsic::aarch64_crypto_sha1m
+                                             : Intrinsic::aarch64_crypto_sha1p);
+    return ReturnVal(EmitCryptoIntrinsic(
+        "sha2", ID,
+        {LoadVec(0, V4), EmitScalarExpr(E->getArg(1)), LoadVec(2, V4)}));
+  }
+  if (S == "sha1hui") {
+    return ReturnVal(EmitCryptoIntrinsic("sha2", Intrinsic::aarch64_crypto_sha1h,
+                                         {EmitScalarExpr(E->getArg(0))}));
+  }
+  if (S == "sha1su0" || S == "sha256h" || S == "sha256h2" || S == "sha256su1") {
+    auto *V4 = GetIntVecTy(128, 32);
+    Intrinsic::ID ID =
+        llvm::StringSwitch<Intrinsic::ID>(S)
+            .Case("sha1su0", Intrinsic::aarch64_crypto_sha1su0)
+            .Case("sha256h", Intrinsic::aarch64_crypto_sha256h)
+            .Case("sha256h2", Intrinsic::aarch64_crypto_sha256h2)
+            .Default(Intrinsic::aarch64_crypto_sha256su1);
+    return ReturnVal(EmitCryptoIntrinsic(
+        "sha2", ID, {LoadVec(0, V4), LoadVec(1, V4), LoadVec(2, V4)}));
+  }
+  if (S == "sha1su1" || S == "sha256su0") {
+    auto *V4 = GetIntVecTy(128, 32);
+    Intrinsic::ID ID = (S == "sha1su1") ? Intrinsic::aarch64_crypto_sha1su1
+                                        : Intrinsic::aarch64_crypto_sha256su0;
+    return ReturnVal(
+        EmitCryptoIntrinsic("sha2", ID, {LoadVec(0, V4), LoadVec(1, V4)}));
+  }
+  if (S == "sha512h" || S == "sha512h2" || S == "sha512su1") {
+    auto *V2 = GetIntVecTy(128, 64);
+    Intrinsic::ID ID =
+        llvm::StringSwitch<Intrinsic::ID>(S)
+            .Case("sha512h", Intrinsic::aarch64_crypto_sha512h)
+            .Case("sha512h2", Intrinsic::aarch64_crypto_sha512h2)
+            .Default(Intrinsic::aarch64_crypto_sha512su1);
+    return ReturnVal(EmitCryptoIntrinsic(
+        "sha3", ID, {LoadVec(0, V2), LoadVec(1, V2), LoadVec(2, V2)}));
+  }
+  if (S == "sha512su0") {
+    auto *V2 = GetIntVecTy(128, 64);
+    return ReturnVal(EmitCryptoIntrinsic("sha3",
+                                         Intrinsic::aarch64_crypto_sha512su0,
+                                         {LoadVec(0, V2), LoadVec(1, V2)}));
+  }
+
+  // Polynomial multiply
+  if (S == "pmull_8" || S == "pmull2_8") {
+    bool IsHigh = (S == "pmull2_8");
+    auto *V8 = GetIntVecTy(64, 8);
+    auto *V16 = GetIntVecTy(128, 8);
+    auto *ResTy = GetIntVecTy(128, 16);
+    Value *A = LoadVec(0, IsHigh ? V16 : V8);
+    Value *B = LoadVec(1, IsHigh ? V16 : V8);
+    if (IsHigh) {
+      A = Builder.CreateShuffleVector(A, {8, 9, 10, 11, 12, 13, 14, 15});
+      B = Builder.CreateShuffleVector(B, {8, 9, 10, 11, 12, 13, 14, 15});
+    }
+    Function *F = CGM.getIntrinsic(Intrinsic::aarch64_neon_pmull, {ResTy});
+    return ReturnVal(Builder.CreateCall(F, {A, B}));
+  }
+  if (S == "pmull_64" || S == "pmull2_64") {
+    bool IsHigh = (S == "pmull2_64");
+    auto *VTy = GetIntVecTy(IsHigh ? 128 : 64, 64);
+    unsigned Lane = IsHigh ? 1 : 0;
+    Value *A = Builder.CreateExtractElement(LoadVec(0, VTy), Lane);
+    Value *B = Builder.CreateExtractElement(LoadVec(1, VTy), Lane);
+    return ReturnVal(
+        EmitCryptoIntrinsic("aes", Intrinsic::aarch64_neon_pmull64, {A, B}));
+  }
+
+  // Table lookup
+  if (S == "tbl1_8" || S == "tbl1_q8" || S == "tbl1_qq8") {
+    auto *V8 = GetIntVecTy(64, 8);
+    auto *V16 = GetIntVecTy(128, 8);
+    Value *Tbl = nullptr;
+    if (S == "tbl1_8") {
+      Value *Lo = LoadVec(0, V8);
+      Tbl = Builder.CreateShuffleVector(
+          Lo, llvm::Constant::getNullValue(V8),
+          {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15});
+    } else {
+      Tbl = LoadVec(0, V16);
+    }
+    auto *IdxTy = (S == "tbl1_qq8") ? V16 : V8;
+    Value *Idx = LoadVec(1, IdxTy);
+    Function *F = CGM.getIntrinsic(Intrinsic::aarch64_neon_tbl1, {IdxTy});
+    return ReturnVal(Builder.CreateCall(F, {Tbl, Idx}));
+  }
+
+  // Pairwise & across-lane specials
+  if (S == "addp32" || S == "smaxp32" || S == "sminp32" || S == "umaxp32" ||
+      S == "uminp32") {
+    auto *V2 = GetIntVecTy(64, 32);
+    Intrinsic::ID ID = llvm::StringSwitch<Intrinsic::ID>(S)
+                           .Case("addp32", Intrinsic::aarch64_neon_addp)
+                           .Case("smaxp32", Intrinsic::aarch64_neon_smaxp)
+                           .Case("sminp32", Intrinsic::aarch64_neon_sminp)
+                           .Case("umaxp32", Intrinsic::aarch64_neon_umaxp)
+                           .Default(Intrinsic::aarch64_neon_uminp);
+    Function *F = CGM.getIntrinsic(ID, {V2});
+    return ReturnVal(Builder.CreateCall(F, {LoadVec(0, V2), LoadVec(1, V2)}));
+  }
+  if (S == "addps64") {
+    auto *V2 = GetIntVecTy(128, 64);
+    Value *A = LoadVec(0, V2);
+    Value *Sum = Builder.CreateAdd(Builder.CreateExtractElement(A, uint64_t(0)),
+                                   Builder.CreateExtractElement(A, uint64_t(1)));
+    return ReturnVal(Sum);
+  }
+  if (S == "faddps32" || S == "faddpsq64") {
+    bool IsQ = (S == "faddpsq64");
+    auto *V2 = GetFltVecTy(IsQ ? 128 : 64, IsQ ? 64 : 32);
+    Function *F = CGM.getIntrinsic(Intrinsic::aarch64_neon_faddv,
+                                   {IsQ ? DoubleTy : FloatTy, V2});
+    return ReturnVal(Builder.CreateCall(F, {LoadVec(0, V2)}));
+  }
+  if (S == "faddpsq32") {
+    auto *V4 = GetFltVecTy(128, 32);
+    auto *V2 = GetFltVecTy(64, 32);
+    Function *FP = CGM.getIntrinsic(Intrinsic::aarch64_neon_faddp, {V4});
+    Value *Pair = Builder.CreateCall(FP, {LoadVec(0, V4), LoadVec(1, V4)});
+    Value *Lo2 = Builder.CreateShuffleVector(Pair, {0, 1});
+    Function *FV =
+        CGM.getIntrinsic(Intrinsic::aarch64_neon_faddv, {FloatTy, V2});
+    return ReturnVal(Builder.CreateCall(FV, {Lo2}));
+  }
+  if (S == "fmaxps32" || S == "fmaxps64" || S == "fminps32" ||
+      S == "fminps64" || S == "fmaxv" || S == "fminv") {
+    bool IsMax = S.starts_with("fmax");
+    bool Is64 = S.ends_with("64");
+    bool IsV4 = (S == "fmaxv" || S == "fminv");
+    auto *VTy = IsV4 ? GetFltVecTy(128, 32)
+                     : GetFltVecTy(Is64 ? 128 : 64, Is64 ? 64 : 32);
+    llvm::Type *ScalarTy = Is64 ? DoubleTy : FloatTy;
+    Intrinsic::ID ID = IsMax ? Intrinsic::aarch64_neon_fmaxv
+                             : Intrinsic::aarch64_neon_fminv;
+    Function *F = CGM.getIntrinsic(ID, {ScalarTy, VTy});
+    return ReturnVal(Builder.CreateCall(F, {LoadVec(0, VTy)}));
+  }
+
+  // Extract single scalar lane to FP/64-bit register
+  if (S == "dups32" || S == "dups32q" || S == "dups64" || S == "dups64q") {
+    bool IsQ = S.ends_with("q");
+    bool Is64 = S.contains("64");
+    uint64_t Lane = GetImm(1);
+    auto *VTy = Is64 ? GetIntVecTy(IsQ ? 128 : 64, 64)
+                     : GetFltVecTy(IsQ ? 128 : 64, 32);
+    Value *Elt = Builder.CreateExtractElement(LoadVec(0, VTy), Lane);
+    return ReturnVal(Elt);
+  }
+
+  // Element-reversal within 16/32/64-bit containers
+  if (S.starts_with("rev")) {
+    unsigned ContainerBits = 0, ElemBits = 0;
+    bool IsQ = false;
+    if (S == "rev16" || S == "rev16q") {
+      ContainerBits = 16;
+      ElemBits = 8;
+      IsQ = S.ends_with("q");
+    } else {
+      auto [Pfx, Suf] = S.split('_');
+      IsQ = Pfx.ends_with("q");
+      StringRef Base = IsQ ? Pfx.drop_back(1) : Pfx;
+      ContainerBits = (Base == "rev32") ? 32 : 64;
+      Suf.getAsInteger(10, ElemBits);
+    }
+    unsigned TotalBits = IsQ ? 128 : 64;
+    auto *VTy = GetIntVecTy(TotalBits, ElemBits);
+    unsigned N = TotalBits / ElemBits;
+    unsigned Group = ContainerBits / ElemBits;
+    SmallVector<int, 16> Mask(N);
+    for (unsigned I = 0; I < N; ++I)
+      Mask[I] = static_cast<int>((I / Group) * Group + (Group - 1 - (I % Group)));
+    return ReturnVal(Builder.CreateShuffleVector(LoadVec(0, VTy), Mask));
+  }
+
+  // --- Underscore-separated families ---
+  if (size_t Underscore = S.find('_'); Underscore != StringRef::npos) {
+    StringRef Pfx = S.slice(0, Underscore);
+    StringRef Suf = S.substr(Underscore + 1);
+    bool IsQ = Suf.consume_front("q");
+    unsigned W = 0;
+    Suf.getAsInteger(10, W);
+    unsigned TotalBits = IsQ ? 128 : 64;
+    unsigned N = TotalBits / W;
+    auto *ElemTy = llvm::IntegerType::get(getLLVMContext(), W);
+    auto *VTy = llvm::FixedVectorType::get(ElemTy, N);
+    llvm::Align ElemAlign(W / 8);
+
+    if (Pfx == "ld1m") {
+      Value *Ptr = EmitScalarExpr(E->getArg(0));
+      Value *Loaded = Builder.CreateAlignedLoad(VTy, Ptr, ElemAlign);
+      return ReturnVal(Loaded);
+    }
+    if (Pfx == "ld1r") {
+      Value *Ptr = EmitScalarExpr(E->getArg(0));
+      Value *Scalar = Builder.CreateAlignedLoad(ElemTy, Ptr, ElemAlign);
+      return ReturnVal(Builder.CreateVectorSplat(N, Scalar));
+    }
+    if (Pfx == "ld1s") {
+      Value *Ptr = EmitScalarExpr(E->getArg(0));
+      Value *Vec = LoadVec(1, VTy);
+      uint64_t Lane = GetImm(2);
+      Value *Scalar = Builder.CreateAlignedLoad(ElemTy, Ptr, ElemAlign);
+      return ReturnVal(Builder.CreateInsertElement(Vec, Scalar, Lane));
+    }
+    if (Pfx == "st1m") {
+      Value *Ptr = EmitScalarExpr(E->getArg(0));
+      Value *Vec = LoadVec(1, VTy);
+      return Builder.CreateAlignedStore(Vec, Ptr, ElemAlign);
+    }
+    if (Pfx == "st1s") {
+      Value *Ptr = EmitScalarExpr(E->getArg(0));
+      Value *Vec = LoadVec(1, VTy);
+      uint64_t Lane = GetImm(2);
+      Value *Scalar = Builder.CreateExtractElement(Vec, Lane);
+      return Builder.CreateAlignedStore(Scalar, Ptr, ElemAlign);
+    }
+
+    if (Pfx == "trn1" || Pfx == "trn2" || Pfx == "uzp1" || Pfx == "uzp2" ||
+        Pfx == "zip1" || Pfx == "zip2") {
+      Value *A = LoadVec(0, VTy);
+      Value *B = LoadVec(1, VTy);
+      SmallVector<int, 16> Mask(N);
+      if (Pfx == "trn1" || Pfx == "trn2") {
+        int Odd = (Pfx == "trn2") ? 1 : 0;
+        for (unsigned I = 0; I < N; I += 2) {
+          Mask[I] = static_cast<int>(I + Odd);
+          Mask[I + 1] = static_cast<int>(N + I + Odd);
+        }
+      } else if (Pfx == "uzp1" || Pfx == "uzp2") {
+        int Odd = (Pfx == "uzp2") ? 1 : 0;
+        for (unsigned I = 0; I < N / 2; ++I) {
+          Mask[I] = static_cast<int>(2 * I + Odd);
+          Mask[N / 2 + I] = static_cast<int>(N + 2 * I + Odd);
+        }
+      } else {
+        int Base = (Pfx == "zip2") ? static_cast<int>(N / 2) : 0;
+        for (unsigned I = 0; I < N / 2; ++I) {
+          Mask[2 * I] = Base + static_cast<int>(I);
+          Mask[2 * I + 1] = static_cast<int>(N) + Base + static_cast<int>(I);
+        }
+      }
+      return ReturnVal(Builder.CreateShuffleVector(A, B, Mask));
+    }
+
+    // Widening multiply / multiply-accumulate (smull/umull/smlal/smlsl/umlal/umlsl)
+    bool IsHigh = Pfx.ends_with("2");
+    StringRef BaseOp = IsHigh ? Pfx.drop_back(1) : Pfx;
+    bool IsSigned = BaseOp.starts_with("s");
+    auto *NarrowVTy = GetIntVecTy(64, W);
+    auto *FullVTy = GetIntVecTy(128, W);
+    auto *WideVTy = GetIntVecTy(128, W * 2);
+    auto ExtractHalf = [&](Value *V) -> Value * {
+      if (!IsHigh)
+        return V;
+      unsigned HalfN = 64 / W;
+      SmallVector<int, 8> Mask(HalfN);
+      for (unsigned I = 0; I < HalfN; ++I)
+        Mask[I] = static_cast<int>(HalfN + I);
+      return Builder.CreateShuffleVector(V, Mask);
+    };
+    Intrinsic::ID MulID = IsSigned ? Intrinsic::aarch64_neon_smull
+                                   : Intrinsic::aarch64_neon_umull;
+    Function *MulFn = CGM.getIntrinsic(MulID, {WideVTy});
+    if (BaseOp == "smull" || BaseOp == "umull") {
+      Value *A = ExtractHalf(LoadVec(0, IsHigh ? FullVTy : NarrowVTy));
+      Value *B = ExtractHalf(LoadVec(1, IsHigh ? FullVTy : NarrowVTy));
+      return ReturnVal(Builder.CreateCall(MulFn, {A, B}));
+    }
+    Value *Acc = LoadVec(0, WideVTy);
+    Value *A = ExtractHalf(LoadVec(1, IsHigh ? FullVTy : NarrowVTy));
+    Value *B = ExtractHalf(LoadVec(2, IsHigh ? FullVTy : NarrowVTy));
+    Value *Prod = Builder.CreateCall(MulFn, {A, B});
+    bool IsSub = BaseOp.ends_with("sl");
+    return ReturnVal(IsSub ? Builder.CreateSub(Acc, Prod)
+                           : Builder.CreateAdd(Acc, Prod));
+  }
+
+  // --- Width-suffixed operations ---
+  unsigned W = 0;
+  StringRef Stem;
+  if (S.ends_with("64")) {
+    W = 64;
+    Stem = S.drop_back(2);
+  } else if (S.ends_with("32")) {
+    W = 32;
+    Stem = S.drop_back(2);
+  } else if (S.ends_with("16")) {
+    W = 16;
+    Stem = S.drop_back(2);
+  } else if (S.ends_with("8")) {
+    W = 8;
+    Stem = S.drop_back(1);
+  } else {
+    return nullptr;
+  }
+
+  // Scalar splat / insert
+  if (Stem == "dupr" || Stem == "dupqr" || Stem == "duprf" ||
+      Stem == "dupqrf") {
+    bool IsQ = Stem.contains('q');
+    bool IsFP = Stem.ends_with("f");
+    unsigned N = (IsQ ? 128 : 64) / W;
+    Value *Scalar = EmitScalarExpr(E->getArg(0));
+    if (!IsFP) {
+      auto *ElemTy = llvm::IntegerType::get(getLLVMContext(), W);
+      if (Scalar->getType() != ElemTy)
+        Scalar = Builder.CreateTruncOrBitCast(Scalar, ElemTy);
+    }
+    return ReturnVal(Builder.CreateVectorSplat(N, Scalar));
+  }
+  if (Stem == "insr" || Stem == "insqr" || Stem == "insrf" ||
+      Stem == "insqrf") {
+    bool IsQ = Stem.contains('q');
+    bool IsFP = Stem.ends_with("f");
+    unsigned TotalBits = IsQ ? 128 : 64;
+    auto *VTy = IsFP ? GetFltVecTy(TotalBits, W) : GetIntVecTy(TotalBits, W);
+    Value *Vec = LoadVec(0, VTy);
+    uint64_t Lane = GetImm(1);
+    Value *Scalar = EmitScalarExpr(E->getArg(2));
+    if (!IsFP) {
+      auto *ElemTy = llvm::IntegerType::get(getLLVMContext(), W);
+      if (Scalar->getType() != ElemTy)
+        Scalar = Builder.CreateTruncOrBitCast(Scalar, ElemTy);
+    }
+    return ReturnVal(Builder.CreateInsertElement(Vec, Scalar, Lane));
+  }
+
+  bool IsQ = Stem.ends_with("q") && Stem != "cmeq" && Stem != "fcmeq";
+  bool IsS = !IsQ && W == 64 && Stem.ends_with("s") &&
+             (Stem == "adds" || Stem == "subs" || Stem == "shlis" ||
+              Stem == "sshris" || Stem == "ushris");
+  StringRef Op = (IsQ || IsS) ? Stem.drop_back(1) : Stem;
+  unsigned TotalBits = IsQ ? 128 : 64;
+  unsigned N = TotalBits / W;
+  auto *IntVTy = GetIntVecTy(TotalBits, W);
+
+  // Integer arithmetic
+  if (Op == "add")
+    return ReturnVal(Builder.CreateAdd(LoadVec(0, IntVTy), LoadVec(1, IntVTy)));
+  if (Op == "sub")
+    return ReturnVal(Builder.CreateSub(LoadVec(0, IntVTy), LoadVec(1, IntVTy)));
+  if (Op == "mul")
+    return ReturnVal(Builder.CreateMul(LoadVec(0, IntVTy), LoadVec(1, IntVTy)));
+  if (Op == "mla") {
+    Value *Prod = Builder.CreateMul(LoadVec(1, IntVTy), LoadVec(2, IntVTy));
+    return ReturnVal(Builder.CreateAdd(LoadVec(0, IntVTy), Prod));
+  }
+  if (Op == "mls") {
+    Value *Prod = Builder.CreateMul(LoadVec(1, IntVTy), LoadVec(2, IntVTy));
+    return ReturnVal(Builder.CreateSub(LoadVec(0, IntVTy), Prod));
+  }
+
+  // Integer min/max
+  if (Op == "smax" || Op == "smin" || Op == "umax" || Op == "umin") {
+    Intrinsic::ID ID = llvm::StringSwitch<Intrinsic::ID>(Op)
+                           .Case("smax", Intrinsic::smax)
+                           .Case("smin", Intrinsic::smin)
+                           .Case("umax", Intrinsic::umax)
+                           .Default(Intrinsic::umin);
+    Function *F = CGM.getIntrinsic(ID, {IntVTy});
+    return ReturnVal(
+        Builder.CreateCall(F, {LoadVec(0, IntVTy), LoadVec(1, IntVTy)}));
+  }
+
+  // Integer across-lane reductions
+  if (Op == "addv" || Op == "smaxv" || Op == "sminv" || Op == "umaxv" ||
+      Op == "uminv") {
+    Intrinsic::ID ID = llvm::StringSwitch<Intrinsic::ID>(Op)
+                           .Case("addv", Intrinsic::aarch64_neon_uaddv)
+                           .Case("smaxv", Intrinsic::aarch64_neon_smaxv)
+                           .Case("sminv", Intrinsic::aarch64_neon_sminv)
+                           .Case("umaxv", Intrinsic::aarch64_neon_umaxv)
+                           .Default(Intrinsic::aarch64_neon_uminv);
+    Function *F = CGM.getIntrinsic(ID, {Int32Ty, IntVTy});
+    Value *Res32 = Builder.CreateCall(F, {LoadVec(0, IntVTy)});
+    Value *Res =
+        (W < 32)
+            ? Builder.CreateTrunc(Res32,
+                                  llvm::IntegerType::get(getLLVMContext(), W))
+            : Res32;
+    return ReturnVal(Res);
+  }
+
+  // Integer comparisons
+  if (Op == "cmeq" || Op == "cmge" || Op == "cmgt" || Op == "cmhi" ||
+      Op == "cmhs" || Op == "cmeqz" || Op == "cmgez" || Op == "cmgtz" ||
+      Op == "cmlez" || Op == "cmltz") {
+    bool VsZero = Op.ends_with("z");
+    Value *A = LoadVec(0, IntVTy);
+    Value *B = VsZero ? llvm::Constant::getNullValue(IntVTy) : LoadVec(1, IntVTy);
+    llvm::CmpInst::Predicate Pred =
+        llvm::StringSwitch<llvm::CmpInst::Predicate>(Op)
+            .Cases({"cmeq", "cmeqz"}, llvm::CmpInst::ICMP_EQ)
+            .Cases({"cmge", "cmgez"}, llvm::CmpInst::ICMP_SGE)
+            .Cases({"cmgt", "cmgtz"}, llvm::CmpInst::ICMP_SGT)
+            .Case("cmlez", llvm::CmpInst::ICMP_SLE)
+            .Case("cmltz", llvm::CmpInst::ICMP_SLT)
+            .Case("cmhi", llvm::CmpInst::ICMP_UGT)
+            .Default(llvm::CmpInst::ICMP_UGE);
+    return ReturnVal(Builder.CreateSExt(Builder.CreateICmp(Pred, A, B), IntVTy));
+  }
+
+  // Floating-point arithmetic and comparisons
+  if (Op.starts_with("f")) {
+    auto *FltVTy = GetFltVecTy(TotalBits, W);
+    if (Op == "fadd")
+      return ReturnVal(
+          Builder.CreateFAdd(LoadVec(0, FltVTy), LoadVec(1, FltVTy)));
+    if (Op == "fsub")
+      return ReturnVal(
+          Builder.CreateFSub(LoadVec(0, FltVTy), LoadVec(1, FltVTy)));
+    if (Op == "fmul")
+      return ReturnVal(
+          Builder.CreateFMul(LoadVec(0, FltVTy), LoadVec(1, FltVTy)));
+    if (Op == "fmax" || Op == "fmin") {
+      Intrinsic::ID ID = (Op == "fmax") ? Intrinsic::aarch64_neon_fmax
+                                        : Intrinsic::aarch64_neon_fmin;
+      Function *F = CGM.getIntrinsic(ID, {FltVTy});
+      return ReturnVal(
+          Builder.CreateCall(F, {LoadVec(0, FltVTy), LoadVec(1, FltVTy)}));
+    }
+    bool VsZero = Op.ends_with("z");
+    Value *A = LoadVec(0, FltVTy);
+    Value *B = VsZero ? llvm::Constant::getNullValue(FltVTy) : LoadVec(1, FltVTy);
+    llvm::CmpInst::Predicate Pred =
+        llvm::StringSwitch<llvm::CmpInst::Predicate>(Op)
+            .Cases({"fcmeq", "fcmeqz"}, llvm::CmpInst::FCMP_OEQ)
+            .Cases({"fcmge", "fcmgez"}, llvm::CmpInst::FCMP_OGE)
+            .Cases({"fcmgt", "fcmgtz"}, llvm::CmpInst::FCMP_OGT)
+            .Case("fcmlez", llvm::CmpInst::FCMP_OLE)
+            .Default(llvm::CmpInst::FCMP_OLT);
+    return ReturnVal(Builder.CreateSExt(Builder.CreateFCmp(Pred, A, B), IntVTy));
+  }
+
+  // Immediate shifts (handle shift == W without LLVM IR poison)
+  if (Op == "shli" || Op == "sshri" || Op == "ushri") {
+    Value *A = LoadVec(0, IntVTy);
+    uint64_t Shift = GetImm(1);
+    if (Op == "shli")
+      return ReturnVal(
+          Builder.CreateShl(A, llvm::ConstantInt::get(IntVTy, Shift)));
+    if (Shift >= W) {
+      if (Op == "ushri")
+        return ReturnVal(llvm::Constant::getNullValue(IntVTy));
+      return ReturnVal(
+          Builder.CreateAShr(A, llvm::ConstantInt::get(IntVTy, W - 1)));
+    }
+    return ReturnVal(
+        Op == "sshri"
+            ? Builder.CreateAShr(A, llvm::ConstantInt::get(IntVTy, Shift))
+            : Builder.CreateLShr(A, llvm::ConstantInt::get(IntVTy, Shift)));
+  }
+
+  // Vector extract (index in elements)
+  if (Op == "ext") {
+    Value *A = LoadVec(0, IntVTy);
+    Value *B = LoadVec(1, IntVTy);
+    uint64_t Idx = GetImm(2);
+    SmallVector<int, 16> Mask(N);
+    for (unsigned I = 0; I < N; ++I)
+      Mask[I] = static_cast<int>(Idx + I);
+    return ReturnVal(Builder.CreateShuffleVector(A, B, Mask));
+  }
+
+  // Lane extract to scalar integer
+  if (Op == "smov" || Op == "umov") {
+    Value *A = LoadVec(0, IntVTy);
+    uint64_t Lane = GetImm(1);
+    return ReturnVal(Builder.CreateExtractElement(A, Lane));
+  }
+
+  return nullptr;
+}
+
 Value *CodeGenFunction::EmitAArch64BuiltinExpr(unsigned BuiltinID,
                                                const CallExpr *E,
+                                               ReturnValueSlot ReturnValue,
                                                llvm::Triple::ArchType Arch) {
+  if (BuiltinID == clang::AArch64::BI__builtin_msvc_arm64_neon)
+    return EmitMSVCAArch64NeonBuiltinExpr(E, ReturnValue);
+
   if (BuiltinID >= clang::AArch64::FirstSVEBuiltin &&
       BuiltinID <= clang::AArch64::LastSVEBuiltin)
     return EmitAArch64SVEBuiltinExpr(BuiltinID, E);

@@ -11438,6 +11438,19 @@ Sema::ActOnFunctionDeclarator(Scope *S, Declarator &D, DeclContext *DC,
       NewFD->addAttr(BuiltinAttr::CreateImplicit(Context, BuiltinID));
   }
 
+  if (!D.isFunctionDefinition() && getLangOpts().MSVCCompat &&
+      Context.getTargetInfo().getTriple().isAArch64() &&
+      NewFD->getDeclContext()->getRedeclContext()->isFileContext() &&
+      NewFD->getStorageClass() != SC_Static &&
+      NewFD->getCanonicalDecl()->getStorageClass() != SC_Static &&
+      NewFD->getLanguageLinkage() == CLanguageLinkage &&
+      NewFD->getTemplatedKind() == FunctionDecl::TK_NonTemplate &&
+      !NewFD->hasAttr<BuiltinAttr>()) {
+    if (ARM().isMSVCAArch64NeonIntrinsicDecl(NewFD))
+      NewFD->addAttr(BuiltinAttr::CreateImplicit(
+          Context, AArch64::BI__builtin_msvc_arm64_neon));
+  }
+
   ProcessPragmaWeak(S, NewFD);
   ProcessPragmaExport(NewFD);
   checkAttributesAfterMerging(*this, *NewFD);

@@ -427,3 +427,10 @@ let Attributes = [NoThrow, RequireDeclaration], Languages = "ALL_MS_LANGUAGES", 
 	def __hvc : AArch64NoPrefixTargetLibBuiltin<"unsigned int (unsigned int, ...)">;
 	def __svc : AArch64NoPrefixTargetLibBuiltin<"unsigned int (unsigned int, ...)">;
 }
+
+// Single generic builtin ID attached by Sema to MSVC arm64_neon.h neon_*
+// C-linkage declarations so all MSVC NEON intrinsics lower directly without
+// multiplying per-intrinsic BuiltinIDs.
+let Attributes = [NoThrow], Languages = "ALL_MS_LANGUAGES" in {
+	def __builtin_msvc_arm64_neon : AArch64NoPrefixLangBuiltin<"void (...)">;
+}

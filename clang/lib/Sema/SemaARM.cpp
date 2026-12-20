@@ -1336,9 +1336,220 @@ bool SemaARM::CheckARMBuiltinFunctionCall(const TargetInfo &TI,
   }
 }
 
+namespace {
+
+struct MSVCAArch64NeonInfo {
+  unsigned NumArgs = 0;
+  int ImmArgIdx = -1;
+  int ImmMin = 0;
+  int ImmMax = 0;
+  bool NeedsIntrinType = true; // At least one param or return is __n* union
+};
+
+bool isMSVCNeonUnion(const ASTContext &Ctx, QualType Ty,
+                     unsigned ExpectedBits = 0) {
+  const RecordDecl *RD = Ty->getAsRecordDecl();
+  if (!RD || !RD->isUnion() || !RD->hasAttr<MSIntrinsicTypeAttr>() ||
+      !RD->isCompleteDefinition())
+    return false;
+  uint64_t Bits = Ctx.getTypeSize(Ty);
+  if (ExpectedBits != 0)
+    return Bits == ExpectedBits;
+  return Bits == 8 || Bits == 16 || Bits == 32 || Bits == 64 || Bits == 128;
+}
+
+std::optional<MSVCAArch64NeonInfo> parseMSVCAArch64NeonInfo(StringRef Name) {
+  if (!Name.starts_with("neon_"))
+    return std::nullopt;
+  StringRef S = Name.drop_front(5);
+
+  if (S == "combine" || S == "and" || S == "andq" || S == "bic" ||
+      S == "bicq" || S == "eor" || S == "eorq" || S == "orn" || S == "ornq" ||
+      S == "orr" || S == "orrq" || S == "aese" || S == "aesd" ||
+      S == "addp32" || S == "smaxp32" || S == "sminp32" || S == "umaxp32" ||
+      S == "uminp32" || S == "faddpsq32" || S == "tbl1_8" || S == "tbl1_q8" ||
+      S == "tbl1_qq8" || S == "pmull_8" || S == "pmull2_8" ||
+      S == "pmull_64" || S == "pmull2_64" || S == "sha1su1" ||
+      S == "sha256su0" || S == "sha512su0")
+    return MSVCAArch64NeonInfo{2, -1, 0, 0, true};
+
+  if (S == "not" || S == "notq" || S == "aesmc" || S == "aesimc" ||
+      S == "addps64" || S == "faddps32" || S == "faddpsq64" ||
+      S == "fmaxps32" || S == "fmaxps64" || S == "fminps32" ||
+      S == "fminps64" || S == "fmaxv" || S == "fminv" || S == "rev16" ||
+      S == "rev16q" || S == "rev32_8" || S == "rev32_16" || S == "rev32q_8" ||
+      S == "rev32q_16" || S == "rev64_8" || S == "rev64_16" ||
+      S == "rev64_32" || S == "rev64q_8" || S == "rev64q_16" ||
+      S == "rev64q_32")
+    return MSVCAArch64NeonInfo{1, -1, 0, 0, true};
+
+  if (S == "sha1hui")
+    return MSVCAArch64NeonInfo{1, -1, 0, 0, false};
+
+  if (S == "sha1cui" || S == "sha1mui" || S == "sha1pui" || S == "sha1su0" ||
+      S == "sha256h" || S == "sha256h2" || S == "sha256su1" ||
+      S == "sha512h" || S == "sha512h2" || S == "sha512su1")
+    return MSVCAArch64NeonInfo{3, -1, 0, 0, true};
+
+  if (S == "dups32")
+    return MSVCAArch64NeonInfo{2, 1, 0, 1, true};
+  if (S == "dups32q")
+    return MSVCAArch64NeonInfo{2, 1, 0, 3, true};
+  if (S == "dups64")
+    return MSVCAArch64NeonInfo{2, 1, 0, 0, true};
+  if (S == "dups64q")
+    return MSVCAArch64NeonInfo{2, 1, 0, 1, true};
+
+  size_t Underscore = S.find('_');
+  if (Underscore != StringRef::npos) {
+    StringRef Pfx = S.slice(0, Underscore);
+    StringRef Suf = S.substr(Underscore + 1);
+    bool IsQ = Suf.consume_front("q");
+    unsigned W = 0;
+    if (Suf == "8")
+      W = 8;
+    else if (Suf == "16")
+      W = 16;
+    else if (Suf == "32")
+      W = 32;
+    else if (Suf == "64")
+      W = 64;
+    if (!W)
+      return std::nullopt;
+    unsigned Lanes = (IsQ ? 128 : 64) / W;
+
+    if (Pfx == "ld1m" || Pfx == "ld1r")
+      return MSVCAArch64NeonInfo{1, -1, 0, 0, true};
+    if (Pfx == "ld1s" || Pfx == "st1s")
+      return MSVCAArch64NeonInfo{3, 2, 0, static_cast<int>(Lanes - 1), true};
+    if (Pfx == "st1m" || Pfx == "trn1" || Pfx == "trn2" || Pfx == "uzp1" ||
+        Pfx == "uzp2" || Pfx == "zip1" || Pfx == "zip2")
+      return MSVCAArch64NeonInfo{2, -1, 0, 0, true};
+    if (!IsQ && W <= 32) {
+      if (Pfx == "smull" || Pfx == "smull2" || Pfx == "umull" ||
+          Pfx == "umull2")
+        return MSVCAArch64NeonInfo{2, -1, 0, 0, true};
+      if (Pfx == "smlal" || Pfx == "smlal2" || Pfx == "smlsl" ||
+          Pfx == "smlsl2" || Pfx == "umlal" || Pfx == "umlal2" ||
+          Pfx == "umlsl" || Pfx == "umlsl2")
+        return MSVCAArch64NeonInfo{3, -1, 0, 0, true};
+    }
+    return std::nullopt;
+  }
+
+  unsigned W = 0;
+  StringRef Stem;
+  if (S.ends_with("64")) {
+    W = 64;
+    Stem = S.drop_back(2);
+  } else if (S.ends_with("32")) {
+    W = 32;
+    Stem = S.drop_back(2);
+  } else if (S.ends_with("16")) {
+    W = 16;
+    Stem = S.drop_back(2);
+  } else if (S.ends_with("8")) {
+    W = 8;
+    Stem = S.drop_back(1);
+  } else {
+    return std::nullopt;
+  }
+
+  if ((Stem == "duprf" || Stem == "dupqrf") && (W == 32 || W == 64))
+    return MSVCAArch64NeonInfo{1, -1, 0, 0, true};
+  if (Stem == "dupr" || Stem == "dupqr")
+    return MSVCAArch64NeonInfo{1, -1, 0, 0, true};
+  if ((Stem == "insrf" || Stem == "insqrf") && (W == 32 || W == 64)) {
+    unsigned Lanes = (Stem.contains('q') ? 128 : 64) / W;
+    return MSVCAArch64NeonInfo{3, 1, 0, static_cast<int>(Lanes - 1), true};
+  }
+  if (Stem == "insr" || Stem == "insqr") {
+    unsigned Lanes = (Stem.contains('q') ? 128 : 64) / W;
+    return MSVCAArch64NeonInfo{3, 1, 0, static_cast<int>(Lanes - 1), true};
+  }
+
+  bool IsQ = Stem.ends_with("q") && Stem != "cmeq" && Stem != "fcmeq";
+  bool IsS = !IsQ && W == 64 && Stem.ends_with("s") &&
+             (Stem == "adds" || Stem == "subs" || Stem == "shlis" ||
+              Stem == "sshris" || Stem == "ushris");
+  StringRef Op = (IsQ || IsS) ? Stem.drop_back(1) : Stem;
+  unsigned Lanes = (IsQ ? 128 : 64) / W;
+
+  if (Op == "add" || Op == "sub" || Op == "mul" || Op == "smax" ||
+      Op == "smin" || Op == "umax" || Op == "umin" || Op == "cmeq" ||
+      Op == "cmge" || Op == "cmgt" || Op == "cmhi" || Op == "cmhs" ||
+      Op == "fadd" || Op == "fsub" || Op == "fmul" || Op == "fmax" ||
+      Op == "fmin" || Op == "fcmeq" || Op == "fcmge" || Op == "fcmgt")
+    return MSVCAArch64NeonInfo{2, -1, 0, 0, true};
+
+  if (Op == "mla" || Op == "mls")
+    return MSVCAArch64NeonInfo{3, -1, 0, 0, true};
+
+  if (Op == "addv" || Op == "smaxv" || Op == "sminv" || Op == "umaxv" ||
+      Op == "uminv" || Op == "cmeqz" || Op == "cmgez" || Op == "cmgtz" ||
+      Op == "cmlez" || Op == "cmltz" || Op == "fcmeqz" || Op == "fcmgez" ||
+      Op == "fcmgtz" || Op == "fcmlez" || Op == "fcmltz")
+    return MSVCAArch64NeonInfo{1, -1, 0, 0, true};
+
+  if (Op == "shli")
+    return MSVCAArch64NeonInfo{2, 1, 0, static_cast<int>(W - 1), true};
+  if (Op == "sshri" || Op == "ushri")
+    return MSVCAArch64NeonInfo{2, 1, 1, static_cast<int>(W), true};
+  if (Op == "ext")
+    return MSVCAArch64NeonInfo{3, 2, 0, static_cast<int>(Lanes - 1), true};
+  if (Op == "smov" || Op == "umov")
+    return MSVCAArch64NeonInfo{2, 1, 0, static_cast<int>(Lanes - 1), true};
+
+  return std::nullopt;
+}
+
+} // namespace
+
+bool SemaARM::isMSVCAArch64NeonIntrinsicDecl(const FunctionDecl *FD) const {
+  if (!FD || !FD->getIdentifier())
+    return false;
+  const auto *FPT = FD->getType()->getAs<FunctionProtoType>();
+  if (!FPT || FPT->isVariadic())
+    return false;
+
+  std::optional<MSVCAArch64NeonInfo> Info =
+      parseMSVCAArch64NeonInfo(FD->getName());
+  if (!Info || FPT->getNumParams() != Info->NumArgs)
+    return false;
+
+  ASTContext &Ctx = getASTContext();
+  if (!Info->NeedsIntrinType) {
+    // neon_sha1hui: unsigned int(unsigned int)
+    return FPT->getReturnType()->isIntegerType() &&
+           Ctx.getTypeSize(FPT->getReturnType()) == 32 &&
+           FPT->getParamType(0)->isIntegerType() &&
+           Ctx.getTypeSize(FPT->getParamType(0)) == 32;
+  }
+
+  bool SawIntrinUnion = isMSVCNeonUnion(Ctx, FPT->getReturnType());
+  for (QualType PT : FPT->param_types())
+    SawIntrinUnion |= isMSVCNeonUnion(Ctx, PT);
+  return SawIntrinUnion;
+}
+
 bool SemaARM::CheckAArch64BuiltinFunctionCall(const TargetInfo &TI,
                                               unsigned BuiltinID,
                                               CallExpr *TheCall) {
+  if (BuiltinID == AArch64::BI__builtin_msvc_arm64_neon) {
+    const FunctionDecl *FD = TheCall->getDirectCallee();
+    if (!FD)
+      return true;
+    std::optional<MSVCAArch64NeonInfo> Info =
+        parseMSVCAArch64NeonInfo(FD->getName());
+    if (!Info)
+      return true;
+    if (Info->ImmArgIdx >= 0 &&
+        static_cast<unsigned>(Info->ImmArgIdx) < TheCall->getNumArgs())
+      return SemaRef.BuiltinConstantArgRange(TheCall, Info->ImmArgIdx,
+                                             Info->ImmMin, Info->ImmMax);
+    return false;
+  }
+
   if (BuiltinID == AArch64::BI__builtin_arm_ldrex ||
       BuiltinID == AArch64::BI__builtin_arm_ldaex ||
       BuiltinID == AArch64::BI__builtin_arm_strex ||

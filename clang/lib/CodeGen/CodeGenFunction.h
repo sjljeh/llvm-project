@@ -5266,7 +5266,10 @@ public:
   llvm::Value *EmitAArch64SMEBuiltinExpr(unsigned BuiltinID, const CallExpr *E);
 
   llvm::Value *EmitAArch64BuiltinExpr(unsigned BuiltinID, const CallExpr *E,
+                                      ReturnValueSlot ReturnValue,
                                       llvm::Triple::ArchType Arch);
+  llvm::Value *EmitMSVCAArch64NeonBuiltinExpr(const CallExpr *E,
+                                              ReturnValueSlot ReturnValue);
   llvm::Value *EmitBPFBuiltinExpr(unsigned BuiltinID, const CallExpr *E);
 
   llvm::Value *BuildVector(ArrayRef<llvm::Value *> Ops);
