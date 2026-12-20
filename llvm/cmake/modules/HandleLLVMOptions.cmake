@@ -1265,53 +1265,45 @@ string(TOUPPER "${LLVM_BUILD_INSTRUMENTED}" uppercase_LLVM_BUILD_INSTRUMENTED)
 
 if (LLVM_BUILD_INSTRUMENTED)
   if (uppercase_LLVM_BUILD_INSTRUMENTED STREQUAL "IR")
-    append("-fprofile-generate=\"${LLVM_PROFILE_DATA_DIR}\""
-      CMAKE_CXX_FLAGS
-      CMAKE_C_FLAGS)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-generate=${LLVM_PROFILE_DATA_DIR}>")
     if(NOT LINKER_IS_LLD_LINK)
-      append("-fprofile-generate=\"${LLVM_PROFILE_DATA_DIR}\""
-        CMAKE_EXE_LINKER_FLAGS
-        CMAKE_SHARED_LINKER_FLAGS)
+      add_link_options("-fprofile-generate=${LLVM_PROFILE_DATA_DIR}")
     endif()
     # Set this to avoid running out of the value profile node section
     # under clang in dynamic linking mode.
     if (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
         CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 11 AND
         LLVM_LINK_LLVM_DYLIB)
-      append("-Xclang -mllvm -Xclang -vp-counters-per-site=${LLVM_VP_COUNTERS_PER_SITE}"
-        CMAKE_CXX_FLAGS
-        CMAKE_C_FLAGS)
+      add_compile_options(
+        "$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-Xclang -mllvm -Xclang -vp-counters-per-site=${LLVM_VP_COUNTERS_PER_SITE}>")
     endif()
   elseif(uppercase_LLVM_BUILD_INSTRUMENTED STREQUAL "CSIR")
-    append("-fcs-profile-generate=\"${LLVM_CSPROFILE_DATA_DIR}\""
-      CMAKE_CXX_FLAGS
-      CMAKE_C_FLAGS)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fcs-profile-generate=${LLVM_CSPROFILE_DATA_DIR}>")
     if(NOT LINKER_IS_LLD_LINK)
-      append("-fcs-profile-generate=\"${LLVM_CSPROFILE_DATA_DIR}\""
-        CMAKE_EXE_LINKER_FLAGS
-        CMAKE_SHARED_LINKER_FLAGS)
+      add_link_options("-fcs-profile-generate=${LLVM_CSPROFILE_DATA_DIR}")
     endif()
   elseif(uppercase_LLVM_BUILD_INSTRUMENTED STREQUAL "CSSPGO")
     if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-      append("-fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -fno-optimize-sibling-calls -fpseudo-probe-for-profiling -fdebug-info-for-profiling"
-        CMAKE_CXX_FLAGS
-        CMAKE_C_FLAGS)
+      set(_csspgo_flags
+        -fno-omit-frame-pointer
+        -mno-omit-leaf-frame-pointer
+        -fno-optimize-sibling-calls
+        -fpseudo-probe-for-profiling
+        -fdebug-info-for-profiling)
+      foreach(_flag IN LISTS _csspgo_flags)
+        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:${_flag}>")
+      endforeach()
       if(NOT LINKER_IS_LLD_LINK)
-        append("-fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -fno-optimize-sibling-calls -fpseudo-probe-for-profiling -fdebug-info-for-profiling"
-          CMAKE_EXE_LINKER_FLAGS
-          CMAKE_SHARED_LINKER_FLAGS)
+        add_link_options(${_csspgo_flags})
       endif()
+      unset(_csspgo_flags)
     else()
       message(FATAL_ERROR "LLVM_BUILD_INSTRUMENTED=CSSPGO can only be specified when compiling with clang")
     endif()
   else()
-    append("-fprofile-instr-generate=\"${LLVM_PROFILE_FILE_PATTERN}\""
-      CMAKE_CXX_FLAGS
-      CMAKE_C_FLAGS)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-instr-generate=${LLVM_PROFILE_FILE_PATTERN}>")
     if(NOT LINKER_IS_LLD_LINK)
-      append("-fprofile-instr-generate=\"${LLVM_PROFILE_FILE_PATTERN}\""
-        CMAKE_EXE_LINKER_FLAGS
-        CMAKE_SHARED_LINKER_FLAGS)
+      add_link_options("-fprofile-instr-generate=${LLVM_PROFILE_FILE_PATTERN}")
     endif()
   endif()
 endif()
@@ -1341,13 +1333,9 @@ endif()
 
 if(LLVM_PROFDATA_FILE AND EXISTS ${LLVM_PROFDATA_FILE})
   if ("${CMAKE_CXX_COMPILER_ID}" MATCHES "Clang" )
-    append("-fprofile-instr-use=\"${LLVM_PROFDATA_FILE}\""
-      CMAKE_CXX_FLAGS
-      CMAKE_C_FLAGS)
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-instr-use=${LLVM_PROFDATA_FILE}>")
     if(NOT LINKER_IS_LLD_LINK)
-      append("-fprofile-instr-use=\"${LLVM_PROFDATA_FILE}\""
-        CMAKE_EXE_LINKER_FLAGS
-        CMAKE_SHARED_LINKER_FLAGS)
+      add_link_options("-fprofile-instr-use=${LLVM_PROFDATA_FILE}")
     endif()
   else()
     message(FATAL_ERROR "LLVM_PROFDATA_FILE can only be specified when compiling with clang")
@@ -1358,13 +1346,13 @@ endif()
 
 if(LLVM_SPROFDATA_FILE AND EXISTS ${LLVM_SPROFDATA_FILE})
   if ("${CMAKE_CXX_COMPILER_ID}" MATCHES "Clang" )
-    append("-fpseudo-probe-for-profiling -fprofile-sample-use=\"${LLVM_SPROFDATA_FILE}\""
-      CMAKE_CXX_FLAGS
-      CMAKE_C_FLAGS)
+    add_compile_options(
+      "$<$<COMPILE_LANGUAGE:C,CXX>:-fpseudo-probe-for-profiling>"
+      "$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-sample-use=${LLVM_SPROFDATA_FILE}>")
     if(NOT LINKER_IS_LLD_LINK)
-      append("-fpseudo-probe-for-profiling -fprofile-sample-use=\"${LLVM_SPROFDATA_FILE}\""
-        CMAKE_EXE_LINKER_FLAGS
-        CMAKE_SHARED_LINKER_FLAGS)
+      add_link_options(
+        "-fpseudo-probe-for-profiling"
+        "-fprofile-sample-use=${LLVM_SPROFDATA_FILE}")
     endif()
   else()
     message(FATAL_ERROR "LLVM_SPROFDATA_FILE can only be specified when compiling with clang")
@@ -1374,11 +1362,16 @@ endif()
 option(LLVM_BUILD_INSTRUMENTED_COVERAGE "Build LLVM and tools with Code Coverage instrumentation" Off)
 option(LLVM_INDIVIDUAL_TEST_COVERAGE "Emit individual coverage file for each test case." OFF)
 mark_as_advanced(LLVM_BUILD_INSTRUMENTED_COVERAGE)
-append_if(LLVM_BUILD_INSTRUMENTED_COVERAGE "-fprofile-instr-generate=\"${LLVM_PROFILE_FILE_PATTERN}\" -fcoverage-mapping"
-  CMAKE_CXX_FLAGS
-  CMAKE_C_FLAGS
-  CMAKE_EXE_LINKER_FLAGS
-  CMAKE_SHARED_LINKER_FLAGS)
+if(LLVM_BUILD_INSTRUMENTED_COVERAGE)
+  add_compile_options(
+    "$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-instr-generate=${LLVM_PROFILE_FILE_PATTERN}>"
+    "$<$<COMPILE_LANGUAGE:C,CXX>:-fcoverage-mapping>")
+  if(NOT LINKER_IS_LLD_LINK)
+    add_link_options(
+      "-fprofile-instr-generate=${LLVM_PROFILE_FILE_PATTERN}"
+      "-fcoverage-mapping")
+  endif()
+endif()
 
 if (LLVM_BUILD_INSTRUMENTED AND LLVM_BUILD_INSTRUMENTED_COVERAGE)
   message(FATAL_ERROR "LLVM_BUILD_INSTRUMENTED and LLVM_BUILD_INSTRUMENTED_COVERAGE cannot both be specified")
@@ -1584,46 +1577,41 @@ if(LLVM_ENABLE_LTO AND WIN32 AND NOT LINKER_IS_LLD_LINK AND NOT MINGW)
   message(FATAL_ERROR "When compiling for Windows, LLVM_ENABLE_LTO requires using lld as the linker (point CMAKE_LINKER at lld-link.exe)")
 endif()
 if(uppercase_LLVM_ENABLE_LTO STREQUAL "THIN")
-  append("-flto=thin" CMAKE_CXX_FLAGS CMAKE_C_FLAGS)
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-flto=thin>")
   if(NOT LINKER_IS_LLD_LINK)
-    append("-flto=thin" CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS)
+    add_link_options("-flto=thin")
   endif()
   # If the linker supports it, enable the lto cache. This improves initial build
   # time a little since we re-link a lot of the same objects, and significantly
   # improves incremental build time.
   # FIXME: We should move all this logic into the clang driver.
   if(APPLE)
-    append("-Wl,-cache_path_lto,${LLVM_THINLTO_CACHE_PATH}"
-           CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS)
+    add_link_options("-Wl,-cache_path_lto,${LLVM_THINLTO_CACHE_PATH}")
   elseif("${CMAKE_SYSTEM_NAME}" MATCHES "AIX")
-    append("-bplugin_opt:-legacy-thinlto-cache-dir=${LLVM_THINLTO_CACHE_PATH}"
-           CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS)
+    add_link_options("-bplugin_opt:-legacy-thinlto-cache-dir=${LLVM_THINLTO_CACHE_PATH}")
   elseif((UNIX OR MINGW) AND LLVM_USE_LINKER STREQUAL "lld")
-    append("-Wl,--thinlto-cache-dir=${LLVM_THINLTO_CACHE_PATH}"
-           CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS)
+    add_link_options("-Wl,--thinlto-cache-dir=${LLVM_THINLTO_CACHE_PATH}")
   elseif(LLVM_USE_LINKER STREQUAL "gold")
-    append("-Wl,--plugin-opt,cache-dir=${LLVM_THINLTO_CACHE_PATH}"
-           CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS)
+    add_link_options("-Wl,--plugin-opt,cache-dir=${LLVM_THINLTO_CACHE_PATH}")
   elseif(LINKER_IS_LLD_LINK)
-    append("/lldltocache:${LLVM_THINLTO_CACHE_PATH}"
-           CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS)
+    add_link_options("LINKER:/lldltocache:${LLVM_THINLTO_CACHE_PATH}")
   endif()
 elseif(uppercase_LLVM_ENABLE_LTO STREQUAL "FULL")
-  append("-flto=full" CMAKE_CXX_FLAGS CMAKE_C_FLAGS)
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-flto=full>")
   if(NOT LINKER_IS_LLD_LINK)
-    append("-flto=full" CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS)
+    add_link_options("-flto=full")
   endif()
 elseif(LLVM_ENABLE_LTO)
-  append("-flto" CMAKE_CXX_FLAGS CMAKE_C_FLAGS)
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-flto>")
   if(NOT LINKER_IS_LLD_LINK)
-    append("-flto" CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS)
+    add_link_options("-flto")
   endif()
 endif()
 
 if(LLVM_ENABLE_FATLTO AND ((UNIX AND NOT APPLE) OR FUCHSIA))
-  append("-ffat-lto-objects" CMAKE_C_FLAGS CMAKE_CXX_FLAGS)
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-ffat-lto-objects>")
   if(NOT LINKER_IS_LLD_LINK)
-    append("-ffat-lto-objects" CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS CMAKE_MODULE_LINKER_FLAGS)
+    add_link_options("-ffat-lto-objects")
   endif()
 endif()
 

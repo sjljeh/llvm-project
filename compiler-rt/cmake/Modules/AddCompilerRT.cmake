@@ -828,7 +828,8 @@ function(rt_externalize_debuginfo name)
   endif()
 
   if(APPLE)
-    if(CMAKE_CXX_FLAGS MATCHES "-flto"
+    if(LLVM_ENABLE_LTO
+      OR CMAKE_CXX_FLAGS MATCHES "-flto"
       OR CMAKE_CXX_FLAGS_${uppercase_CMAKE_BUILD_TYPE} MATCHES "-flto")
 
       set(lto_object ${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_CFG_INTDIR}/${name}-lto.o)
