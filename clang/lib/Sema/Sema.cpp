@@ -22,6 +22,7 @@
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/PrettyDeclStackTrace.h"
+#include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/StmtCXX.h"
 #include "clang/Basic/DarwinSDKInfo.h"
 #include "clang/Basic/DiagnosticOptions.h"
@@ -1610,10 +1611,156 @@ void Sema::ActOnEndOfTranslationUnit() {
   // file-scope declarations in modules or not at all, but whether the
   // declaration is used is immaterial.
   if (!Diags.hasErrorOccurred() && TUKind != TU_ClangModule) {
-    for (const auto &[FD, BodyLoc] : DeferredInlineInfiniteRecursion) {
-      const FunctionDecl *Recent = FD->getMostRecentDecl();
-      if (Recent->isUsed() || Recent->hasAttr<DLLExportAttr>())
-        Diag(BodyLoc, diag::warn_infinite_recursive_function);
+    if (!DeferredInlineInfiniteRecursion.empty()) {
+      llvm::SmallPtrSet<const FunctionDecl *, 32> ReachableFns;
+      llvm::SmallPtrSet<const VarDecl *, 32> VisitedVars;
+      llvm::SmallVector<const FunctionDecl *, 32> FnWorklist;
+      llvm::SmallVector<const Expr *, 16> ExprWorklist;
+
+      auto markFnReachable = [&](const FunctionDecl *FD) {
+        if (!FD)
+          return;
+        const FunctionDecl *Canon = FD->getCanonicalDecl();
+        if (ReachableFns.insert(Canon).second) {
+          if (const FunctionDecl *Def = Canon->getDefinition())
+            FnWorklist.push_back(Def);
+        }
+      };
+
+      struct RootCollector : public RecursiveASTVisitor<RootCollector> {
+        llvm::function_ref<void(const FunctionDecl *)> MarkFn;
+        llvm::SmallPtrSetImpl<const VarDecl *> &VisitedVars;
+        llvm::SmallVectorImpl<const Expr *> &ExprWorklist;
+
+        bool shouldVisitTemplateInstantiations() const { return true; }
+        bool shouldVisitImplicitCode() const { return true; }
+
+        bool VisitFunctionDecl(FunctionDecl *FD) {
+          if (!FD->isThisDeclarationADefinition() || FD->isDependentContext())
+            return true;
+          const FunctionDecl *Recent = FD->getMostRecentDecl();
+          if (Recent->hasAttr<DLLImportAttr>())
+            return true;
+          bool IsEmittedRoot =
+              (!FD->isInlined() && !Recent->isInlined() &&
+               FD->isExternallyVisible()) ||
+              Recent->hasAttr<DLLExportAttr>() || Recent->hasAttr<UsedAttr>();
+          if (!IsEmittedRoot) {
+            if (const auto *MD = dyn_cast<CXXMethodDecl>(FD))
+              IsEmittedRoot = MD->isVirtual() && MD->isExternallyVisible();
+          }
+          if (IsEmittedRoot)
+            MarkFn(FD);
+          return true;
+        }
+
+        bool VisitVarDecl(VarDecl *VD) {
+          if (!VD->hasGlobalStorage() || !VD->hasInit() ||
+              VD->getDeclContext()->isDependentContext() ||
+              VD->isTemplated() || VD->isLocalVarDecl())
+            return true;
+          const ASTContext &Ctx = VD->getASTContext();
+          bool IsConstInternalCXX = Ctx.getLangOpts().CPlusPlus &&
+                                    !VD->isExternallyVisible() &&
+                                    VD->getType().isConstQualified();
+          bool IsEmittedVar =
+              VD->hasAttr<DLLExportAttr>() || VD->hasAttr<UsedAttr>() ||
+              VD->getInit()->HasSideEffects(Ctx) ||
+              (!VD->isInline() && !IsConstInternalCXX);
+          if (IsEmittedVar) {
+            if (VisitedVars.insert(VD->getCanonicalDecl()).second)
+              ExprWorklist.push_back(VD->getInit());
+          }
+          return true;
+        }
+      };
+
+      struct RefCollector : public RecursiveASTVisitor<RefCollector> {
+        llvm::function_ref<void(const FunctionDecl *)> MarkFn;
+        llvm::SmallPtrSetImpl<const VarDecl *> &VisitedVars;
+        llvm::SmallVectorImpl<const Expr *> &ExprWorklist;
+
+        bool shouldVisitImplicitCode() const { return true; }
+        bool TraverseUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr *) {
+          return true;
+        }
+        bool TraverseCXXNoexceptExpr(CXXNoexceptExpr *) { return true; }
+        bool TraverseDecltypeType(DecltypeType *, bool = true) { return true; }
+        bool TraverseDecltypeTypeLoc(DecltypeTypeLoc, bool = true) {
+          return true;
+        }
+        bool TraverseTypeOfExprType(TypeOfExprType *, bool = true) {
+          return true;
+        }
+        bool TraverseTypeOfExprTypeLoc(TypeOfExprTypeLoc, bool = true) {
+          return true;
+        }
+
+        bool VisitDeclRefExpr(DeclRefExpr *E) {
+          if (const auto *FD = dyn_cast<FunctionDecl>(E->getDecl())) {
+            MarkFn(FD);
+          } else if (const auto *VD = dyn_cast<VarDecl>(E->getDecl())) {
+            if (VD->hasGlobalStorage()) {
+              const VarDecl *Def = VD->getDefinition();
+              if (!Def)
+                Def = VD->getMostRecentDecl();
+              if (Def && Def->hasInit() &&
+                  VisitedVars.insert(VD->getCanonicalDecl()).second)
+                ExprWorklist.push_back(Def->getInit());
+            }
+          }
+          return true;
+        }
+
+        bool VisitMemberExpr(MemberExpr *E) {
+          if (const auto *FD = dyn_cast<FunctionDecl>(E->getMemberDecl()))
+            MarkFn(FD);
+          return true;
+        }
+
+        bool VisitCXXConstructExpr(CXXConstructExpr *E) {
+          MarkFn(E->getConstructor());
+          return true;
+        }
+
+        bool VisitCXXNewExpr(CXXNewExpr *E) {
+          MarkFn(E->getOperatorNew());
+          return true;
+        }
+
+        bool VisitCXXDeleteExpr(CXXDeleteExpr *E) {
+          MarkFn(E->getOperatorDelete());
+          return true;
+        }
+      };
+
+      RootCollector Roots{{}, markFnReachable, VisitedVars, ExprWorklist};
+      Roots.TraverseDecl(getASTContext().getTranslationUnitDecl());
+
+      RefCollector Refs{{}, markFnReachable, VisitedVars, ExprWorklist};
+      while (!FnWorklist.empty() || !ExprWorklist.empty()) {
+        while (!FnWorklist.empty()) {
+          const FunctionDecl *Def = FnWorklist.pop_back_val();
+          if (Stmt *Body = Def->getBody())
+            Refs.TraverseStmt(Body);
+          if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(Def))
+            for (const CXXCtorInitializer *Init : Ctor->inits())
+              if (Expr *E = Init->getInit())
+                Refs.TraverseStmt(E);
+        }
+        while (!ExprWorklist.empty()) {
+          const Expr *E = ExprWorklist.pop_back_val();
+          Refs.TraverseStmt(const_cast<Expr *>(E));
+        }
+      }
+
+      for (const auto &[FD, BodyLoc] : DeferredInlineInfiniteRecursion) {
+        const FunctionDecl *Recent = FD->getMostRecentDecl();
+        if (Recent->hasAttr<DLLImportAttr>())
+          continue;
+        if (ReachableFns.contains(FD->getCanonicalDecl()))
+          Diag(BodyLoc, diag::warn_infinite_recursive_function);
+      }
     }
 
     // Output warning for unused file scoped decls.

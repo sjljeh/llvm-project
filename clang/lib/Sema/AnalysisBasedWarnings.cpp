@@ -303,11 +303,17 @@ static void checkRecursiveFunction(Sema &S, const FunctionDecl *FD,
   // Emit diagnostic if a recursive function call is detected for all paths.
   if (checkForRecursiveFunctionCall(FD, cfg)) {
     const FunctionDecl *Recent = FD->getMostRecentDecl();
-    if (S.getLangOpts().MSVCCompat && (IsInlined || Recent->isInlined()) &&
-        !Recent->isUsed() && !Recent->hasAttr<DLLExportAttr>())
+    if (S.getLangOpts().MSVCCompat && (IsInlined || Recent->isInlined())) {
+      // MSVC never emits an out-of-line body for a dllimport inline function
+      // and routes non-inlined calls to __imp_*, so C4717 does not fire even
+      // when called. Non-dllimport inline functions are deferred until end of
+      // TU and diagnosed only if transitively reachable from an emitted root.
+      if (Recent->hasAttr<DLLImportAttr>())
+        return;
       S.DeferredInlineInfiniteRecursion.push_back({FD, Body->getBeginLoc()});
-    else
+    } else {
       S.Diag(Body->getBeginLoc(), diag::warn_infinite_recursive_function);
+    }
   }
 }
 

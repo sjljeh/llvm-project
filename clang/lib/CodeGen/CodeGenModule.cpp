@@ -5216,7 +5216,18 @@ namespace {
 // Make sure we're not referencing non-imported vars or functions.
 struct DLLImportFunctionVisitor
     : public RecursiveASTVisitor<DLLImportFunctionVisitor> {
+  const FunctionDecl *SelfCanon;
+  bool CheckSafeToInline;
   bool SafeToInline = true;
+  bool CallsSelf = false;
+
+  DLLImportFunctionVisitor(const FunctionDecl *F, bool CheckSafeToInline)
+      : SelfCanon(F->getCanonicalDecl()),
+        CheckSafeToInline(CheckSafeToInline) {}
+
+  bool shouldContinue() const {
+    return !CallsSelf && (!CheckSafeToInline || SafeToInline);
+  }
 
   bool shouldVisitImplicitCode() const { return true; }
 
@@ -5224,55 +5235,63 @@ struct DLLImportFunctionVisitor
     if (VD->getTLSKind()) {
       // A thread-local variable cannot be imported.
       SafeToInline = false;
-      return SafeToInline;
+      return shouldContinue();
     }
 
     // A variable definition might imply a destructor call.
     if (VD->isThisDeclarationADefinition())
-      SafeToInline = !HasNonDllImportDtor(VD->getType());
+      SafeToInline &= !HasNonDllImportDtor(VD->getType());
 
-    return SafeToInline;
+    return shouldContinue();
   }
 
   bool VisitCXXBindTemporaryExpr(CXXBindTemporaryExpr *E) {
     if (const auto *D = E->getTemporary()->getDestructor())
-      SafeToInline = D->hasAttr<DLLImportAttr>();
-    return SafeToInline;
+      SafeToInline &= D->hasAttr<DLLImportAttr>();
+    return shouldContinue();
   }
 
   bool VisitDeclRefExpr(DeclRefExpr *E) {
     ValueDecl *VD = E->getDecl();
-    if (isa<FunctionDecl>(VD))
-      SafeToInline = VD->hasAttr<DLLImportAttr>();
-    else if (VarDecl *V = dyn_cast<VarDecl>(VD))
-      SafeToInline = !V->hasGlobalStorage() || V->hasAttr<DLLImportAttr>();
-    return SafeToInline;
+    if (auto *FD = dyn_cast<FunctionDecl>(VD)) {
+      if (FD->getCanonicalDecl() == SelfCanon) {
+        CallsSelf = true;
+        SafeToInline = false;
+      } else {
+        SafeToInline &= FD->hasAttr<DLLImportAttr>();
+      }
+    } else if (VarDecl *V = dyn_cast<VarDecl>(VD)) {
+      SafeToInline &= !V->hasGlobalStorage() || V->hasAttr<DLLImportAttr>();
+    }
+    return shouldContinue();
   }
 
   bool VisitCXXConstructExpr(CXXConstructExpr *E) {
-    SafeToInline = E->getConstructor()->hasAttr<DLLImportAttr>();
-    return SafeToInline;
+    SafeToInline &= E->getConstructor()->hasAttr<DLLImportAttr>();
+    return shouldContinue();
   }
 
   bool VisitCXXMemberCallExpr(CXXMemberCallExpr *E) {
     CXXMethodDecl *M = E->getMethodDecl();
     if (!M) {
       // Call through a pointer to member function. This is safe to inline.
-      SafeToInline = true;
+    } else if (M->getCanonicalDecl() == SelfCanon) {
+      CallsSelf = true;
+      SafeToInline = false;
     } else {
-      SafeToInline = M->hasAttr<DLLImportAttr>();
+      SafeToInline &= M->hasAttr<DLLImportAttr>();
     }
-    return SafeToInline;
+    return shouldContinue();
   }
 
   bool VisitCXXDeleteExpr(CXXDeleteExpr *E) {
-    SafeToInline = E->getOperatorDelete()->hasAttr<DLLImportAttr>();
-    return SafeToInline;
+    SafeToInline &= E->getOperatorDelete()->hasAttr<DLLImportAttr>();
+    return shouldContinue();
   }
 
   bool VisitCXXNewExpr(CXXNewExpr *E) {
-    SafeToInline = E->getOperatorNew()->hasAttr<DLLImportAttr>();
-    return SafeToInline;
+    SafeToInline &= E->getOperatorNew()->hasAttr<DLLImportAttr>();
+    return shouldContinue();
   }
 };
 } // namespace
@@ -5312,23 +5331,32 @@ bool CodeGenModule::shouldEmitFunction(GlobalDecl GD) {
   if (F->hasAttr<NoInlineAttr>())
     return false;
 
-  if (F->hasAttr<DLLImportAttr>() && !F->hasAttr<AlwaysInlineAttr>()) {
+  if (F->hasAttr<DLLImportAttr>()) {
     // Check whether it would be safe to inline this dllimport function.
-    DLLImportFunctionVisitor Visitor;
+    // Never emit an available_externally body for a self-recursive dllimport
+    // function (even with AlwaysInlineAttr): at -O1/-O2 LLVM would deduce
+    // noreturn on the recursive wrapper body and optimize callers to
+    // unreachable instead of calling the imported __imp_* symbol.
+    const bool CheckSafeToInline = !F->hasAttr<AlwaysInlineAttr>();
+    DLLImportFunctionVisitor Visitor(F, CheckSafeToInline);
     Visitor.TraverseFunctionDecl(const_cast<FunctionDecl*>(F));
-    if (!Visitor.SafeToInline)
+    if (Visitor.CallsSelf)
       return false;
+    if (CheckSafeToInline) {
+      if (!Visitor.SafeToInline)
+        return false;
 
-    if (const CXXDestructorDecl *Dtor = dyn_cast<CXXDestructorDecl>(F)) {
-      // Implicit destructor invocations aren't captured in the AST, so the
-      // check above can't see them. Check for them manually here.
-      for (const Decl *Member : Dtor->getParent()->decls())
-        if (isa<FieldDecl>(Member))
-          if (HasNonDllImportDtor(cast<FieldDecl>(Member)->getType()))
+      if (const CXXDestructorDecl *Dtor = dyn_cast<CXXDestructorDecl>(F)) {
+        // Implicit destructor invocations aren't captured in the AST, so the
+        // check above can't see them. Check for them manually here.
+        for (const Decl *Member : Dtor->getParent()->decls())
+          if (isa<FieldDecl>(Member))
+            if (HasNonDllImportDtor(cast<FieldDecl>(Member)->getType()))
+              return false;
+        for (const CXXBaseSpecifier &B : Dtor->getParent()->bases())
+          if (HasNonDllImportDtor(B.getType()))
             return false;
-      for (const CXXBaseSpecifier &B : Dtor->getParent()->bases())
-        if (HasNonDllImportDtor(B.getType()))
-          return false;
+      }
     }
   }
 
