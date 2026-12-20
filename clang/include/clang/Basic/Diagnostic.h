@@ -536,6 +536,10 @@ private:
   /// so we can get back at it when we 'pop'.
   std::vector<DiagState *> DiagStateOnPushStack;
 
+  /// Per-line diagnostic suppressions installed by `#pragma warning(suppress:)`.
+  llvm::DenseMap<std::pair<FileID, unsigned>, llvm::SmallVector<unsigned, 8>>
+      SuppressedLineDiags;
+
   DiagState *GetCurDiagState() const {
     return DiagStatesByLoc.getCurDiagState();
   }
@@ -1047,6 +1051,11 @@ public:
   /// clang-diagnostics pragmas.
   void setDiagSuppressionMapping(llvm::MemoryBuffer &Input);
   bool isSuppressedViaMapping(diag::kind DiagId, SourceLocation DiagLoc) const;
+
+  /// Suppress all diagnostics in \p Group on the given (FileID, Line) pair
+  /// (used for MSVC `#pragma warning(suppress: ...)`).
+  void suppressGroupAtLine(diag::Group Group, FileID FID, unsigned Line);
+  bool isSuppressedAtLine(diag::kind DiagId, SourceLocation DiagLoc) const;
 
   /// Issue the message to the client.
   ///

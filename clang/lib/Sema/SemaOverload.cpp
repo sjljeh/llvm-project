@@ -445,7 +445,7 @@ NarrowingKind StandardConversionSequence::getNarrowingKind(
         return NK_Dependent_Narrowing;
 
       if (std::optional<llvm::APSInt> IntConstantValue =
-              Initializer->getIntegerConstantExpr(Ctx)) {
+              Initializer->getIntegerConstantExpr(Ctx, AllowRelaxedEval)) {
         // Convert the integer to the floating type.
         llvm::APFloat Result(Ctx.getFloatTypeSemantics(ToType));
         Result.convertFromAPInt(*IntConstantValue, IntConstantValue->isSigned(),

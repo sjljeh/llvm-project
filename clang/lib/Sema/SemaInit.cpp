@@ -9985,12 +9985,16 @@ void InitializationSequence::dump() const {
 static NarrowingKind getNarrowingKindWithEmbedExpanded(
     Sema &S, const StandardConversionSequence &SCS, const Expr *Init,
     APValue &ConstantValue, QualType &ConstantType) {
+  bool AllowRelaxedEval = S.getLangOpts().MSVCCompat && !S.isSFINAEContext();
   const auto *Embed = dyn_cast<EmbedExpr>(Init->IgnoreParenImpCasts());
   if (!Embed || Embed->getDataElementCount() <= 1)
-    return SCS.getNarrowingKind(S.Context, Init, ConstantValue, ConstantType);
+    return SCS.getNarrowingKind(S.Context, Init, ConstantValue, ConstantType,
+                                /*IgnoreFloatToIntegralConversion=*/false,
+                                AllowRelaxedEval);
   for (const IntegerLiteral *Elt : Embed->underlying_data_elements())
-    if (NarrowingKind NK =
-            SCS.getNarrowingKind(S.Context, Elt, ConstantValue, ConstantType);
+    if (NarrowingKind NK = SCS.getNarrowingKind(
+            S.Context, Elt, ConstantValue, ConstantType,
+            /*IgnoreFloatToIntegralConversion=*/false, AllowRelaxedEval);
         NK != NK_Not_Narrowing)
       return NK;
   return NK_Not_Narrowing;

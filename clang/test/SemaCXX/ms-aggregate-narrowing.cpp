@@ -78,4 +78,38 @@ template <class T> auto check_narrow(int) -> decltype(T{-1}, char());
 template <class T> int check_narrow(...);
 static_assert(sizeof(check_narrow<unsigned>(0)) == sizeof(int), "");
 
+// MSVC FIELD_OFFSET null-pointer offset expressions fold as constants inside
+// C++11 narrowing checks: in-range offsets produce zero warnings while
+// out-of-range offsets still diagnose narrowing.
+#define FIELD_OFFSET(type, field) ((long)(long long)&(((type *)0)->field))
+struct FieldOffTest {
+  int a;
+  short b;
+  int c;
+};
+struct BigFieldOffTest {
+  char pad[300];
+  int x;
+};
+struct OffsetHolder {
+  unsigned short off16;
+  unsigned char off8;
+};
+void test_field_offset_narrowing() {
+  OffsetHolder ok = { FIELD_OFFSET(FieldOffTest, b),
+                      FIELD_OFFSET(FieldOffTest, c) };
+  // std-error@-2 {{non-constant-expression cannot be narrowed from type 'long' to 'unsigned short'}} std-note@-2 {{insert an explicit cast}}
+  // std-error@-2 {{non-constant-expression cannot be narrowed from type 'long' to 'unsigned char'}} std-note@-2 {{insert an explicit cast}}
+
+  OffsetHolder overflow = { FIELD_OFFSET(BigFieldOffTest, x),
+                            FIELD_OFFSET(BigFieldOffTest, x) };
+  // ms-warning@-1 {{constant expression evaluates to 300 which cannot be narrowed to type 'unsigned char'}} ms-note@-1 {{insert an explicit cast}}
+  // ms-warning@-2 {{implicit conversion from 'long' to 'unsigned char' changes value from 300 to 44}}
+  // std-error@-4 {{non-constant-expression cannot be narrowed from type 'long' to 'unsigned short'}} std-note@-4 {{insert an explicit cast}}
+  // std-error@-4 {{non-constant-expression cannot be narrowed from type 'long' to 'unsigned char'}} std-note@-4 {{insert an explicit cast}}
+  // std-warning@-5 {{implicit conversion from 'long' to 'unsigned char' changes value from 300 to 44}}
+
+  (void)ok; (void)overflow;
+}
+
 // nowarn-no-diagnostics

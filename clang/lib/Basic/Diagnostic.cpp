@@ -146,7 +146,10 @@ bool DiagnosticsEngine::popMappings(SourceLocation Loc) {
   return true;
 }
 
-void DiagnosticsEngine::ResetPragmas() { DiagStatesByLoc.clear(/*Soft=*/true); }
+void DiagnosticsEngine::ResetPragmas() {
+  DiagStatesByLoc.clear(/*Soft=*/true);
+  SuppressedLineDiags.clear();
+}
 
 void DiagnosticsEngine::Reset(bool soft /*=false*/) {
   ErrorOccurred = false;
@@ -166,6 +169,7 @@ void DiagnosticsEngine::Reset(bool soft /*=false*/) {
     DiagStates.clear();
     DiagStatesByLoc.clear(false);
     DiagStateOnPushStack.clear();
+    SuppressedLineDiags.clear();
 
     // Create a DiagState and DiagStatePoint representing diagnostic changes
     // through command-line.
@@ -630,6 +634,34 @@ bool DiagnosticsEngine::isSuppressedViaMapping(diag::kind DiagId,
     return false;
   return DiagSuppressionMapping->isDiagSuppressed(DiagId, DiagLoc,
                                                   getSourceManager());
+}
+
+void DiagnosticsEngine::suppressGroupAtLine(diag::Group Group, FileID FID,
+                                            unsigned Line) {
+  if (FID.isInvalid() || Line == 0)
+    return;
+  SmallVector<diag::kind, 64> GroupDiags;
+  if (Diags->getDiagnosticsInGroup(
+          diag::Flavor::WarningOrError,
+          DiagnosticIDs::getWarningOptionForGroup(Group), GroupDiags))
+    return;
+  auto &Vec = SuppressedLineDiags[{FID, Line}];
+  for (diag::kind D : GroupDiags)
+    if (!llvm::is_contained(Vec, static_cast<unsigned>(D)))
+      Vec.push_back(static_cast<unsigned>(D));
+}
+
+bool DiagnosticsEngine::isSuppressedAtLine(diag::kind DiagId,
+                                           SourceLocation DiagLoc) const {
+  if (SuppressedLineDiags.empty() || !hasSourceManager() || DiagLoc.isInvalid())
+    return false;
+  const SourceManager &SM = getSourceManager();
+  auto [FID, Off] = SM.getDecomposedExpansionLoc(DiagLoc);
+  unsigned Line = SM.getLineNumber(FID, Off);
+  auto It = SuppressedLineDiags.find({FID, Line});
+  if (It == SuppressedLineDiags.end())
+    return false;
+  return llvm::is_contained(It->second, static_cast<unsigned>(DiagId));
 }
 
 bool DiagnosticsEngine::hasDiagSuppressionMappingFor(diag::kind DiagId) const {
