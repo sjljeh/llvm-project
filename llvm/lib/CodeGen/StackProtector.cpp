@@ -378,6 +378,24 @@ static bool HasAddressTaken(const Instruction *AI, TypeSize AllocSize,
         return true;
       break;
     }
+    case Instruction::CatchPad: {
+      // For MSVC C++ EH catch-by-reference (HT_IsReference == 8), the runtime
+      // stores a single pointer into the catch-object slot (arg 2) and never
+      // exposes the slot's address to user code.
+      const auto *CPI = cast<CatchPadInst>(I);
+      const Function *Fn = CPI->getFunction();
+      if (CPI->arg_size() == 3 && CPI->getArgOperand(2) == AI &&
+          Fn->hasPersonalityFn() &&
+          classifyEHPersonality(Fn->getPersonalityFn()) ==
+              EHPersonality::MSVC_CXX) {
+        if (const auto *Adj = dyn_cast<ConstantInt>(CPI->getArgOperand(1));
+            Adj && (Adj->getZExtValue() & 8) &&
+            TypeSize::isKnownGE(AllocSize,
+                                TypeSize::getFixed(DL.getPointerSize())))
+          break;
+      }
+      return true;
+    }
     case Instruction::Load:
     case Instruction::Ret:
       // These instructions take an address operand, but have load-like or

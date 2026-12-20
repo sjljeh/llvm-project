@@ -23,6 +23,7 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Support/CommandLine.h"
@@ -387,6 +388,22 @@ UseCaptureInfo llvm::DetermineUseCaptureKind(const Use &U, const Value *Base) {
     // using comparisons. However, only the address is captured, not the
     // provenance.
     return CaptureComponents::Address;
+  }
+  case Instruction::CatchPad: {
+    // For MSVC C++ EH catch-by-reference (HT_IsReference == 8), the runtime
+    // writes the caught object pointer into the catch-object slot (arg 2)
+    // before entering the catch funclet without exposing the slot's address.
+    const auto *CPI = cast<CatchPadInst>(I);
+    const Function *Fn = CPI->getFunction();
+    if (CPI->arg_size() == 3 && U.getOperandNo() == 2 &&
+        Fn->hasPersonalityFn() &&
+        classifyEHPersonality(Fn->getPersonalityFn()) ==
+            EHPersonality::MSVC_CXX) {
+      if (const auto *Adj = dyn_cast<ConstantInt>(CPI->getArgOperand(1));
+          Adj && (Adj->getZExtValue() & 8))
+        return CaptureComponents::None;
+    }
+    return CaptureComponents::All;
   }
   default:
     // Something else - be conservative and say it is captured.
