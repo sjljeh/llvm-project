@@ -459,6 +459,10 @@ namespace llvm {
 
     bool addressingModeSupportsTLS(const GlobalValue &GV) const override;
 
+    std::pair<SDValue, SDValue>
+    LowerFiberSafeTLSAddress(SDValue Chain, const GlobalValue *GV, SDLoc DL,
+                             SelectionDAG &DAG) const override;
+
     /// Return true if the specified immediate is legal
     /// icmp immediate, that is the target has icmp instructions which can
     /// compare a register against the immediate without having to materialize

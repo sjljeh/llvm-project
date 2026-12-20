@@ -2491,6 +2491,8 @@ static void getTrivialDefaultFunctionAttributes(
     FuncAttrs.addAttribute(llvm::Attribute::NoRedZone);
   if (CodeGenOpts.IndirectTlsSegRefs)
     FuncAttrs.addAttribute("indirect-tls-seg-refs");
+  if (!AttrOnCallSite && CodeGenOpts.FiberSafeTLS)
+    FuncAttrs.addAttribute("fiber-safe-tls");
   if (CodeGenOpts.NoImplicitFloat)
     FuncAttrs.addAttribute(llvm::Attribute::NoImplicitFloat);
 

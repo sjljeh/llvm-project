@@ -763,6 +763,12 @@ uint32_t GVNValueTable::lookupOrAddCall(CallInst *C) {
     ValueNumbering[C] = NextValueNumber;
     return NextValueNumber++;
   }
+  if (auto *II = dyn_cast<IntrinsicInst>(C);
+      II && II->getIntrinsicID() == Intrinsic::threadlocal_address &&
+      C->getFunction()->hasFnAttribute("fiber-safe-tls")) {
+    ValueNumbering[C] = NextValueNumber;
+    return NextValueNumber++;
+  }
 
   // Do not combine convergent calls since they implicitly depend on the set of
   // threads that is currently executing, and they might be in different basic

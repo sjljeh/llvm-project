@@ -313,6 +313,10 @@ class VectorType;
     isShuffleMaskLegal(ArrayRef<int> M, EVT VT) const override;
     bool isOffsetFoldingLegal(const GlobalAddressSDNode *GA) const override;
 
+    std::pair<SDValue, SDValue>
+    LowerFiberSafeTLSAddress(SDValue Chain, const GlobalValue *GV, SDLoc DL,
+                             SelectionDAG &DAG) const override;
+
     /// Returns how to materialize the specified FP immediate.
     FPImmAction getFPImmAction(const APFloat &Imm, EVT VT,
                                bool ForCodeSize = false) const override;

@@ -3474,6 +3474,57 @@ ARMTargetLowering::LowerGlobalTLSAddressWindows(SDValue Op,
   return DAG.getNode(ISD::ADD, DL, PtrVT, TLS, Offset);
 }
 
+std::pair<SDValue, SDValue> ARMTargetLowering::LowerFiberSafeTLSAddress(
+    SDValue Chain, const GlobalValue *GV, SDLoc DL, SelectionDAG &DAG) const {
+  if (!getTargetMachine().getTargetTriple().isOSWindows() ||
+      DAG.getTarget().useEmulatedTLS())
+    return {SDValue(), Chain};
+
+  EVT PtrVT = getPointerTy(DAG.getDataLayout());
+  Align PtrAlign(DAG.getDataLayout().getPointerSize());
+
+  SDValue Ops[] = {Chain,
+                   DAG.getTargetConstant(Intrinsic::arm_mrc, DL, MVT::i32),
+                   DAG.getTargetConstant(15, DL, MVT::i32),
+                   DAG.getTargetConstant(0, DL, MVT::i32),
+                   DAG.getTargetConstant(13, DL, MVT::i32),
+                   DAG.getTargetConstant(0, DL, MVT::i32),
+                   DAG.getTargetConstant(2, DL, MVT::i32)};
+  SDValue CurrentTEB = DAG.getNode(ISD::INTRINSIC_W_CHAIN, DL,
+                                   DAG.getVTList(MVT::i32, MVT::Other), Ops);
+  SDValue TEB = CurrentTEB.getValue(0);
+  Chain = CurrentTEB.getValue(1);
+
+  SDValue TLSArray =
+      DAG.getNode(ISD::ADD, DL, PtrVT, TEB, DAG.getIntPtrConstant(0x2c, DL));
+  TLSArray = DAG.getLoad(PtrVT, DL, Chain, TLSArray, MachinePointerInfo(),
+                         PtrAlign, MachineMemOperand::MOVolatile);
+  Chain = TLSArray.getValue(1);
+
+  SDValue EntryChain = DAG.getEntryNode();
+  SDValue TLSIndex =
+      DAG.getTargetExternalSymbol("_tls_index", PtrVT, ARMII::MO_NO_FLAG);
+  TLSIndex = DAG.getNode(ARMISD::Wrapper, DL, PtrVT, TLSIndex);
+  TLSIndex = DAG.getLoad(PtrVT, DL, EntryChain, TLSIndex, MachinePointerInfo());
+
+  SDValue Slot = DAG.getNode(ISD::SHL, DL, PtrVT, TLSIndex,
+                             DAG.getConstant(2, DL, MVT::i32));
+  SDValue TLS = DAG.getLoad(PtrVT, DL, Chain,
+                            DAG.getNode(ISD::ADD, DL, PtrVT, TLSArray, Slot),
+                            MachinePointerInfo(), PtrAlign,
+                            MachineMemOperand::MOVolatile);
+  Chain = TLS.getValue(1);
+
+  auto *CPV = ARMConstantPoolConstant::Create(GV, ARMCP::SECREL);
+  SDValue Offset = DAG.getLoad(
+      PtrVT, DL, EntryChain,
+      DAG.getNode(ARMISD::Wrapper, DL, MVT::i32,
+                  DAG.getTargetConstantPool(CPV, PtrVT, Align(4))),
+      MachinePointerInfo::getConstantPool(DAG.getMachineFunction()));
+
+  return {DAG.getNode(ISD::ADD, DL, PtrVT, TLS, Offset), Chain};
+}
+
 // Lower ISD::GlobalTLSAddress using the "general dynamic" model
 SDValue
 ARMTargetLowering::LowerToTLSGeneralDynamicModel(GlobalAddressSDNode *GA,

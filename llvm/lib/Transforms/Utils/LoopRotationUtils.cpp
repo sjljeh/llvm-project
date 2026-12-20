@@ -548,7 +548,11 @@ bool LoopRotate::rotateLoop(Loop *L, bool SimplifiedLatch) {
         // optimizations.
         // FIXME: This should be reverted once we have a better model for
         // memory access in coroutines.
-        !Inst->getFunction()->isPresplitCoroutine()) {
+        !Inst->getFunction()->isPresplitCoroutine() &&
+        !(isa<IntrinsicInst>(Inst) &&
+          cast<IntrinsicInst>(Inst)->getIntrinsicID() ==
+              Intrinsic::threadlocal_address &&
+          Inst->getFunction()->hasFnAttribute("fiber-safe-tls"))) {
 
       if (!NextDbgInsts.empty()) {
         auto DbgValueRange =

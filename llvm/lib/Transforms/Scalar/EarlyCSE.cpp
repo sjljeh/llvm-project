@@ -120,6 +120,10 @@ struct SimpleValue {
         }
         }
       }
+      if (auto *II = dyn_cast<IntrinsicInst>(CI);
+          II && II->getIntrinsicID() == Intrinsic::threadlocal_address &&
+          CI->getFunction()->hasFnAttribute("fiber-safe-tls"))
+        return false;
       return CI->doesNotAccessMemory() &&
              // FIXME: Currently the calls which may access the thread id may
              // be considered as not accessing the memory. But this is
@@ -405,6 +409,10 @@ struct CallValue {
         // optimizations. Revert this one when we detect the memory
         // accessing kind more precisely.
         CI->getFunction()->isPresplitCoroutine())
+      return false;
+    if (auto *II = dyn_cast<IntrinsicInst>(CI);
+        II && II->getIntrinsicID() == Intrinsic::threadlocal_address &&
+        CI->getFunction()->hasFnAttribute("fiber-safe-tls"))
       return false;
     return true;
   }

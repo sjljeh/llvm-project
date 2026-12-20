@@ -8762,6 +8762,20 @@ void SelectionDAGBuilder::visitIntrinsicCall(const CallInst &I,
     return;
   }
   case Intrinsic::threadlocal_address: {
+    const Function &F = DAG.getMachineFunction().getFunction();
+    if (F.hasFnAttribute("fiber-safe-tls")) {
+      if (const auto *GV = dyn_cast<GlobalValue>(I.getOperand(0))) {
+        if (GV->isThreadLocal()) {
+          auto [Addr, OutChain] =
+              TLI.LowerFiberSafeTLSAddress(getRoot(), GV, sdl, DAG);
+          if (Addr) {
+            DAG.setRoot(OutChain);
+            setValue(&I, Addr);
+            return;
+          }
+        }
+      }
+    }
     setValue(&I, getValue(I.getOperand(0)));
     return;
   }

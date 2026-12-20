@@ -547,6 +547,9 @@ ENUM_CODEGENOPT(WinControlFlowGuardMechanism, ControlFlowGuardMechanism,
 /// Adds attributes that prevent outlining (`-mno-outline`)
 CODEGENOPT(DisableOutlining, 1, 0, Benign)
 
+/// Prevents caching of TLS slot/TEB addresses across calls or loops (`/GT`)
+CODEGENOPT(FiberSafeTLS, 1, 0, Benign)
+
 /// Marks inline functions and template instantiations defined in the main
 /// source file as likely_module_local (`-fmodule-local-hints`)
 CODEGENOPT(ModuleLocalHints, 1, 1, Benign)

@@ -3155,6 +3155,16 @@ public:
     return false;
   }
 
+  /// Lower a fiber-safe TLS address lookup (e.g. Windows /GT) chained on
+  /// \p Chain so TEB/TLS-slot loads are neither CSE'd nor hoisted across calls
+  /// that may switch fibers/threads. Returns {Address, OutChain}, or
+  /// {SDValue(), Chain} to fall back to default lowering.
+  virtual std::pair<SDValue, SDValue>
+  LowerFiberSafeTLSAddress(SDValue Chain, const GlobalValue *GV, SDLoc DL,
+                           SelectionDAG &DAG) const {
+    return {SDValue(), Chain};
+  }
+
   /// Return the prefered common base offset.
   virtual int64_t getPreferredLargeGEPBaseOffset(int64_t MinOffset,
                                                  int64_t MaxOffset) const {

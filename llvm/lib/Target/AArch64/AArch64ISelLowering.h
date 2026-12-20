@@ -292,6 +292,10 @@ public:
 
   bool isNarrowingProfitable(SDNode *N, EVT SrcVT, EVT DestVT) const override;
 
+  std::pair<SDValue, SDValue>
+  LowerFiberSafeTLSAddress(SDValue Chain, const GlobalValue *GV, SDLoc DL,
+                           SelectionDAG &DAG) const override;
+
   /// Returns false if N is a bit extraction pattern of (X >> C) & Mask.
   bool isDesirableToCommuteWithShift(const SDNode *N,
                                      CombineLevel Level) const override;

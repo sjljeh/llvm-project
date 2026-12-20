@@ -8051,6 +8051,9 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
   if (!Args.hasFlag(options::OPT_fms_tls_guards, options::OPT_fno_ms_tls_guards,
                     true))
     CmdArgs.push_back("-fno-ms-tls-guards");
+  if (Args.hasFlag(options::OPT_ffiber_safe_tls,
+                   options::OPT_fno_fiber_safe_tls, false))
+    CmdArgs.push_back("-ffiber-safe-tls");
 
   // Add -fno-assumptions, if it was specified.
   if (!Args.hasFlag(options::OPT_fassumptions, options::OPT_fno_assumptions,

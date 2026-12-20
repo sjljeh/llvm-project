@@ -1619,6 +1619,10 @@ NewGVN::ExprResult NewGVN::performSymbolicCallEvaluation(Instruction *I) const {
   // accessing kind more precisely.
   if (CI->getFunction()->isPresplitCoroutine())
     return ExprResult::none();
+  if (auto *II = dyn_cast<IntrinsicInst>(CI);
+      II && II->getIntrinsicID() == Intrinsic::threadlocal_address &&
+      CI->getFunction()->hasFnAttribute("fiber-safe-tls"))
+    return ExprResult::none();
 
   // Do not combine convergent calls since they implicitly depend on the set of
   // threads that is currently executing, and they might be in different basic

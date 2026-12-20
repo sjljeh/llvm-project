@@ -4919,6 +4919,11 @@ defm ms_tls_guards : BoolFOption<"ms-tls-guards",
   NegFlag<SetFalse, [], [CC1Option],
           "Do not emit code to perform on-demand initialization of thread-local variables">,
   PosFlag<SetTrue>>;
+defm fiber_safe_tls : BoolFOption<"fiber-safe-tls",
+  CodeGenOpts<"FiberSafeTLS">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "Enable fiber-safe thread-local storage accesses">,
+  NegFlag<SetFalse>>;
 def ftime_report : Flag<["-"], "ftime-report">, Group<f_Group>,
   Visibility<[ClangOption, CC1Option, FlangOption, FC1Option]>,
   MarshallingInfoFlag<CodeGenOpts<"TimePasses">>;
@@ -10335,7 +10340,8 @@ def _SLASH_GL : CLFlag<"GL">;
 def _SLASH_GL_ : CLFlag<"GL-">;
 def _SLASH_Gm : CLFlag<"Gm">;
 def _SLASH_Gm_ : CLFlag<"Gm-">;
-def _SLASH_GT : CLFlag<"GT">;
+def _SLASH_GT : CLFlag<"GT">,
+  HelpText<"Enable fiber-safe optimizations">, Alias<ffiber_safe_tls>;
 def _SLASH_GZ : CLFlag<"GZ">;
 def _SLASH_H : CLFlag<"H">;
 def _SLASH_headername : CLJoined<"headerName:">;

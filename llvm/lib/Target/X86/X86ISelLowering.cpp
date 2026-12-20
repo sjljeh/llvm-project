@@ -20371,6 +20371,56 @@ X86TargetLowering::LowerGlobalTLSAddress(SDValue Op, SelectionDAG &DAG) const {
   llvm_unreachable("TLS not implemented for this target.");
 }
 
+std::pair<SDValue, SDValue> X86TargetLowering::LowerFiberSafeTLSAddress(
+    SDValue Chain, const GlobalValue *GV, SDLoc DL, SelectionDAG &DAG) const {
+  if (!Subtarget.isOSWindows() || DAG.getTarget().useEmulatedTLS())
+    return {SDValue(), Chain};
+
+  const DataLayout &DataLayout = DAG.getDataLayout();
+  EVT PtrVT = getPointerTy(DataLayout);
+  Align PtrAlign(DataLayout.getPointerSize());
+
+  Value *Ptr = Constant::getNullValue(
+      Subtarget.is64Bit() ? PointerType::get(*DAG.getContext(), X86AS::GS)
+                          : PointerType::get(*DAG.getContext(), X86AS::FS));
+  SDValue TlsArray = Subtarget.is64Bit()
+                         ? DAG.getIntPtrConstant(0x58, DL)
+                         : (Subtarget.isTargetWindowsGNU()
+                                ? DAG.getIntPtrConstant(0x2C, DL)
+                                : DAG.getExternalSymbol("_tls_array", PtrVT));
+
+  SDValue ThreadPointer =
+      DAG.getLoad(PtrVT, DL, Chain, TlsArray, MachinePointerInfo(Ptr), PtrAlign,
+                  MachineMemOperand::MOVolatile);
+  Chain = ThreadPointer.getValue(1);
+
+  SDValue Res;
+  if (GV->getThreadLocalMode() == GlobalVariable::LocalExecTLSModel) {
+    Res = ThreadPointer;
+  } else {
+    SDValue EntryChain = DAG.getEntryNode();
+    SDValue IDX = DAG.getExternalSymbol("_tls_index", PtrVT);
+    if (Subtarget.is64Bit())
+      IDX = DAG.getExtLoad(ISD::ZEXTLOAD, DL, PtrVT, EntryChain, IDX,
+                           MachinePointerInfo(), MVT::i32);
+    else
+      IDX = DAG.getLoad(PtrVT, DL, EntryChain, IDX, MachinePointerInfo());
+
+    SDValue Scale =
+        DAG.getConstant(Log2_64_Ceil(DataLayout.getPointerSize()), DL, MVT::i8);
+    IDX = DAG.getNode(ISD::SHL, DL, PtrVT, IDX, Scale);
+    Res = DAG.getNode(ISD::ADD, DL, PtrVT, ThreadPointer, IDX);
+  }
+
+  Res = DAG.getLoad(PtrVT, DL, Chain, Res, MachinePointerInfo(), PtrAlign,
+                    MachineMemOperand::MOVolatile);
+  Chain = Res.getValue(1);
+
+  SDValue TGA = DAG.getTargetGlobalAddress(GV, DL, PtrVT, 0, X86II::MO_SECREL);
+  SDValue Offset = DAG.getNode(X86ISD::Wrapper, DL, PtrVT, TGA);
+  return {DAG.getNode(ISD::ADD, DL, PtrVT, Res, Offset), Chain};
+}
+
 bool X86TargetLowering::addressingModeSupportsTLS(const GlobalValue &GV) const {
   if (Subtarget.is64Bit() && Subtarget.isTargetELF()) {
     const TargetMachine &TM = getTargetMachine();

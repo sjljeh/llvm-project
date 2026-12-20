@@ -5733,8 +5733,9 @@ bool llvm::isIntrinsicReturningPointerAliasingArgumentWithoutCapturing(
     return !MustPreserveOffset;
   case Intrinsic::threadlocal_address:
     // The underlying variable changes with thread ID. The Thread ID may change
-    // at coroutine suspend points.
-    return !Call->getParent()->getParent()->isPresplitCoroutine();
+    // at coroutine suspend points or fiber switches (/GT).
+    return !Call->getParent()->getParent()->isPresplitCoroutine() &&
+           !Call->getParent()->getParent()->hasFnAttribute("fiber-safe-tls");
   default:
     return false;
   }

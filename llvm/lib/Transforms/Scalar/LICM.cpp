@@ -955,6 +955,10 @@ bool llvm::canSinkOrHoistInst(Instruction &I,
     // we better model semantics of thread local globals.
     if (CI->getFunction()->isPresplitCoroutine())
       return false;
+    if (auto *II = dyn_cast<IntrinsicInst>(CI);
+        II && II->getIntrinsicID() == Intrinsic::threadlocal_address &&
+        CI->getFunction()->hasFnAttribute("fiber-safe-tls"))
+      return false;
 
     using namespace PatternMatch;
     if (match(CI, m_Intrinsic<Intrinsic::assume>()))
