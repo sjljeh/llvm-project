@@ -905,6 +905,99 @@ void CodeGenFunction::EmitIndirectGotoStmt(const IndirectGotoStmt &S) {
     addInstToCurrentSourceAtom(CurBB->getTerminator(), nullptr);
 }
 
+static bool isTriviallyEmptyStmt(const Stmt *S) {
+  if (!S || isa<NullStmt>(S))
+    return true;
+  if (const auto *CS = dyn_cast<CompoundStmt>(S))
+    return llvm::all_of(CS->body(), isTriviallyEmptyStmt);
+  return false;
+}
+
+/// Returns true if \p E is a pure, non-trapping scalar expression whose
+/// evaluation can be elided when used solely as the condition of an empty
+/// `if` statement in MSVC compatibility mode (matching MSVC `/Od`, which drops
+/// `if (extern_sym == -1) {}` without referencing `extern_sym`).
+static bool isSafeToElideMSDeadIfCond(const Expr *E, const ASTContext &Ctx) {
+  if (!E || E->HasSideEffects(Ctx))
+    return false;
+
+  E = E->IgnoreParens();
+  if (isa<IntegerLiteral, CharacterLiteral, CXXBoolLiteralExpr,
+          FloatingLiteral, UnaryExprOrTypeTraitExpr, ConstantExpr>(E))
+    return true;
+
+  if (const auto *DRE = dyn_cast<DeclRefExpr>(E)) {
+    const auto *VD = dyn_cast<VarDecl>(DRE->getDecl());
+    if (!VD)
+      return isa<EnumConstantDecl>(DRE->getDecl());
+    if (VD->getType().isVolatileQualified() || VD->getType()->isAtomicType() ||
+        VD->getType()->isReferenceType())
+      return false;
+    return VD->getType()->isScalarType();
+  }
+
+  if (const auto *CE = dyn_cast<CastExpr>(E)) {
+    switch (CE->getCastKind()) {
+    case CK_LValueToRValue:
+    case CK_NoOp:
+    case CK_IntegralCast:
+    case CK_IntegralToBoolean:
+    case CK_BooleanToSignedIntegral:
+    case CK_PointerToBoolean:
+    case CK_NullToPointer:
+    case CK_BitCast:
+      return isSafeToElideMSDeadIfCond(CE->getSubExpr(), Ctx);
+    default:
+      return false;
+    }
+  }
+
+  if (const auto *UO = dyn_cast<UnaryOperator>(E)) {
+    switch (UO->getOpcode()) {
+    case UO_Plus:
+    case UO_Minus:
+    case UO_Not:
+    case UO_LNot:
+    case UO_Extension:
+      return isSafeToElideMSDeadIfCond(UO->getSubExpr(), Ctx);
+    default:
+      return false;
+    }
+  }
+
+  if (const auto *BO = dyn_cast<BinaryOperator>(E)) {
+    switch (BO->getOpcode()) {
+    case BO_Mul:
+    case BO_Add:
+    case BO_Sub:
+    case BO_Shl:
+    case BO_Shr:
+    case BO_LT:
+    case BO_GT:
+    case BO_LE:
+    case BO_GE:
+    case BO_EQ:
+    case BO_NE:
+    case BO_And:
+    case BO_Xor:
+    case BO_Or:
+    case BO_LAnd:
+    case BO_LOr:
+      return isSafeToElideMSDeadIfCond(BO->getLHS(), Ctx) &&
+             isSafeToElideMSDeadIfCond(BO->getRHS(), Ctx);
+    default:
+      return false;
+    }
+  }
+
+  if (const auto *CO = dyn_cast<ConditionalOperator>(E))
+    return isSafeToElideMSDeadIfCond(CO->getCond(), Ctx) &&
+           isSafeToElideMSDeadIfCond(CO->getTrueExpr(), Ctx) &&
+           isSafeToElideMSDeadIfCond(CO->getFalseExpr(), Ctx);
+
+  return false;
+}
+
 void CodeGenFunction::EmitIfStmt(const IfStmt &S) {
   const Stmt *Else = S.getElse();
 
@@ -972,6 +1065,17 @@ void CodeGenFunction::EmitIfStmt(const IfStmt &S) {
       return;
     }
   }
+
+  // In MSVC compatibility mode, an `if` whose branches are both empty and
+  // whose condition has no side effects or trapping operations (e.g. CRT's
+  // `if (__globallocalestatus == -1) {}`) is elided even at -O0 so it does not
+  // introduce an unresolved external symbol reference.
+  if (getLangOpts().MSVCCompat && !S.getConditionVariable() &&
+      !CGM.getCodeGenOpts().CoverageMapping &&
+      !CGM.getCodeGenOpts().hasProfileClangInstr() &&
+      isTriviallyEmptyStmt(S.getThen()) && isTriviallyEmptyStmt(Else) &&
+      isSafeToElideMSDeadIfCond(S.getCond(), getContext()))
+    return;
 
   auto HasSkip = hasSkipCounter(&S);
 
