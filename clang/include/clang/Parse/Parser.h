@@ -8920,6 +8920,7 @@ private:
   /// comparison. This will often fail and produce an ambiguity, but should
   /// never be wrong if it returns True or False.
   TPResult isTemplateArgumentList(unsigned TokensToSkip);
+  bool isUndeclaredTemplateArgList(unsigned TokensToSkip);
 
   /// Determine whether an '(' after an 'explicit' keyword is part of a C++20
   /// 'explicit(bool)' declaration, in earlier language modes where that is an

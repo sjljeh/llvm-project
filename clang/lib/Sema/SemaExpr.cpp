@@ -2848,6 +2848,18 @@ bool Sema::DiagnoseEmptyLookup(Scope *S, CXXScopeSpec &SS, LookupResult &R,
 /// recover successfully in static methods, instance methods, and other contexts
 /// where 'this' is available.  This doesn't precisely match MSVC's
 /// instantiation model, but it's close enough.
+bool Sema::isInClassWithDependentBases() {
+  QualType ThisType = getCurrentThisType();
+  const CXXRecordDecl *RD = nullptr;
+  if (!ThisType.isNull())
+    RD = ThisType->getPointeeType()->getAsCXXRecordDecl();
+  else if (const auto *MD = dyn_cast<CXXMethodDecl>(CurContext))
+    RD = MD->getParent();
+  else if (const auto *CurRD = dyn_cast<CXXRecordDecl>(CurContext))
+    RD = CurRD;
+  return RD && RD->hasDefinition() && RD->hasAnyDependentBases();
+}
+
 static Expr *
 recoverFromMSUnqualifiedLookup(Sema &S, ASTContext &Context,
                                DeclarationNameInfo &NameInfo,

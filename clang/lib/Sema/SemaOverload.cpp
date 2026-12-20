@@ -14601,6 +14601,18 @@ static bool DiagnoseTwoPhaseLookup(
         }
       }
 
+      if (SemaRef.getLangOpts().MSVCCompat &&
+          SemaRef.getLangOpts().DelayedTemplateParsing &&
+          CSK == OverloadCandidateSet::CSK_Normal) {
+        // Under MSVC delayed template parsing (non-/permissive- mode),
+        // unqualified function calls in template signatures (such as trailing
+        // decltype return types) perform instantiation-time lookup rather than
+        // failing two-phase name lookup.
+        SemaRef.Diag(R.getNameLoc(), diag::ext_ms_not_found_by_two_phase_lookup)
+            << R.getLookupName();
+        return true;
+      }
+
       SemaRef.Diag(R.getNameLoc(), diag::err_not_found_by_two_phase_lookup)
         << R.getLookupName();
       if (SuggestedNamespaces.empty()) {

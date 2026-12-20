@@ -526,7 +526,7 @@ bool Parser::ParseOptionalCXXScopeSpecifier(
         // error recovery. But before we commit to this, check that we actually
         // have something that looks like a template-argument-list next.
         if (!IsTypename && TNK == TNK_Undeclared_template &&
-            isTemplateArgumentList(1) == TPResult::False)
+            !isUndeclaredTemplateArgList(1))
           break;
 
         RestoreScopeSpecRange(ScopeRange);
@@ -2337,8 +2337,7 @@ bool Parser::ParseUnqualifiedIdTemplateId(
       // If lookup found nothing but we're assuming that this is a template
       // name, double-check that makes sense syntactically before committing
       // to it.
-      if (TNK == TNK_Undeclared_template &&
-          isTemplateArgumentList(0) == TPResult::False)
+      if (TNK == TNK_Undeclared_template && !isUndeclaredTemplateArgList(0))
         return false;
 
       if (TNK == TNK_Non_template && MemberOfUnknownSpecialization &&

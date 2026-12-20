@@ -2079,6 +2079,22 @@ Parser::TPResult Parser::isTemplateArgumentList(unsigned TokensToSkip) {
   return TPResult::False;
 }
 
+bool Parser::isUndeclaredTemplateArgList(unsigned TokensToSkip) {
+  TPResult TPR = isTemplateArgumentList(TokensToSkip);
+  if (TPR == TPResult::False)
+    return false;
+  // In MSVC delayed-template-parsing mode inside a class template with
+  // dependent bases, an unqualified name followed by '<' is likely a member
+  // of a dependent base compared with '<' rather than an undeclared function
+  // template unless the following tokens are unambiguously a template argument
+  // list (e.g. `fn_tmpl<int>(...)`).
+  if (TPR == TPResult::Ambiguous && getLangOpts().MSVCCompat &&
+      getLangOpts().DelayedTemplateParsing &&
+      Actions.isInClassWithDependentBases())
+    return false;
+  return true;
+}
+
 Parser::TPResult Parser::isExplicitBool() {
   assert(Tok.is(tok::l_paren) && "expected to be looking at a '(' token");
 
