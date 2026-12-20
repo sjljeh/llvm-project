@@ -2521,7 +2521,20 @@ NamedDecl *Sema::LazilyCreateBuiltin(IdentifierInfo *II, unsigned ID,
     return nullptr;
   }
 
-  if (!ForRedeclaration &&
+  auto IsMSVCImplicitCIntrinsic = [&]() {
+    if (!LangOpts.MSVCCompat || LangOpts.CPlusPlus)
+      return false;
+    if (!Context.BuiltinInfo.isTSBuiltin(ID))
+      return false;
+    const char *Header = Context.BuiltinInfo.getHeaderName(ID);
+    if (!Header)
+      return false;
+    StringRef H(Header);
+    return H == "intrin.h" || H == "xmmintrin.h" || H == "emmintrin.h" ||
+           H == "immintrin.h" || H == "arm_acle.h";
+  };
+
+  if (!ForRedeclaration && !IsMSVCImplicitCIntrinsic() &&
       (Context.BuiltinInfo.isPredefinedLibFunction(ID) ||
        Context.BuiltinInfo.isHeaderDependentFunction(ID))) {
     Diag(Loc, LangOpts.C99 ? diag::ext_implicit_lib_function_decl_c99
