@@ -3307,8 +3307,7 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
     bool HasSymbolRef = SM.getSym() && !SM.getSymSubtrahend() &&
                         !SM.isAbsSym() && !IsNonPlainSpecifier;
     if (is64BitMode() && HasSymbolRef && !BaseReg && !IndexReg &&
-        (PtrInOperand || SM.getElementSize() > 0 ||
-         Name.equals_insensitive("lea"))) {
+        !IsUnconditionalBranch) {
       DefaultBaseReg = X86::RIP;
     }
     if (IsUnconditionalBranch) {
