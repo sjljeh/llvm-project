@@ -9795,8 +9795,11 @@ bool CheckPrintfHandler::HandlePrintfSpecifier(
                         startSpecifier, specifierLen);
   }
 
-  // Check for invalid use of precision
-  if (!FS.hasValidPrecision()) {
+  // Check for invalid use of precision. On Windows MSVCRT, %S is a wide/narrow
+  // string specifier that validly accepts precision (e.g. "%.*S").
+  if (!FS.hasValidPrecision() &&
+      !(CS.getKind() == ConversionSpecifier::SArg &&
+        S.Context.getTargetInfo().getTriple().isOSMSVCRT())) {
     HandleInvalidAmount(FS, FS.getPrecision(), /* precision */ 1,
                         startSpecifier, specifierLen);
   }

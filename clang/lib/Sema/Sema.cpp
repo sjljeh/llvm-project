@@ -1678,7 +1678,7 @@ void Sema::ActOnEndOfTranslationUnit() {
             Diag(DiagD->getLocation(), diag::warn_unused_const_variable)
                 << DiagD << DiagRange;
         } else {
-          Diag(DiagD->getLocation(), diag::warn_unused_variable)
+          Diag(DiagD->getLocation(), diag::warn_unused_static_variable)
               << DiagD << DiagRange;
         }
       }

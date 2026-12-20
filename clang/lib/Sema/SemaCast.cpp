@@ -2540,9 +2540,13 @@ static TryCastResult TryReinterpretCast(Sema &Self, ExprResult &SrcExpr,
       bool MicrosoftException =
           Self.getLangOpts().MicrosoftExt && !DestType->isBooleanType();
       if (MicrosoftException) {
-        unsigned Diag = SrcType->isVoidPointerType()
-                            ? diag::warn_void_pointer_to_int_cast
-                            : diag::warn_pointer_to_int_cast;
+        bool IsSmallInt = Self.Context.getTypeSize(DestType) < 32;
+        unsigned Diag =
+            SrcType->isVoidPointerType()
+                ? (IsSmallInt ? diag::warn_void_pointer_to_small_int_cast
+                              : diag::warn_void_pointer_to_int_cast)
+                : (IsSmallInt ? diag::warn_pointer_to_small_int_cast
+                              : diag::warn_pointer_to_int_cast);
         Self.Diag(OpRange.getBegin(), Diag) << SrcType << DestType << OpRange;
       } else {
         msg = diag::err_bad_reinterpret_cast_small_int;
@@ -3374,14 +3378,18 @@ void CastOperation::CheckCStyleCast() {
       // If the result cannot be represented in the integer type, the behavior
       // is undefined. The result need not be in the range of values of any
       // integer type.
+      bool IsSmallInt = Self.Context.getTypeSize(DestType) < 32;
       unsigned Diag;
       if (SrcType->isVoidPointerType())
-        Diag = DestType->isEnumeralType() ? diag::warn_void_pointer_to_enum_cast
-                                          : diag::warn_void_pointer_to_int_cast;
+        Diag = DestType->isEnumeralType()
+                   ? diag::warn_void_pointer_to_enum_cast
+                   : (IsSmallInt ? diag::warn_void_pointer_to_small_int_cast
+                                 : diag::warn_void_pointer_to_int_cast);
       else if (DestType->isEnumeralType())
         Diag = diag::warn_pointer_to_enum_cast;
       else
-        Diag = diag::warn_pointer_to_int_cast;
+        Diag = IsSmallInt ? diag::warn_pointer_to_small_int_cast
+                          : diag::warn_pointer_to_int_cast;
       Self.Diag(OpRange.getBegin(), Diag) << SrcType << DestType << OpRange;
     }
   }

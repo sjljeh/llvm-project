@@ -1288,8 +1288,14 @@ def UnevaluatedExpression : DiagGroup<"unevaluated-expression",
 def UnusedValue : DiagGroup<"unused-value", [UnusedComparison, UnusedResult,
                                              UnevaluatedExpression]>;
 def UnusedConstVariable : DiagGroup<"unused-const-variable">;
+def UnusedLocalVariable : DiagGroup<"unused-local-variable">;
+def UnusedInitializedLocalVariable
+    : DiagGroup<"unused-initialized-local-variable">;
+def UnusedStaticVariable : DiagGroup<"unused-static-variable">;
 def UnusedVariable : DiagGroup<"unused-variable",
-                               [UnusedConstVariable]>;
+                               [UnusedConstVariable, UnusedLocalVariable,
+                                UnusedInitializedLocalVariable,
+                                UnusedStaticVariable]>;
 def UnusedButSetGlobal : DiagGroup<"unused-but-set-global">;
 def UnusedButSetVariable
     : DiagGroup<"unused-but-set-variable", [UnusedButSetGlobal]>;
@@ -1455,10 +1461,15 @@ def FormatOverflow: DiagGroup<"format-overflow", [FormatOverflowNonKprintf]>;
 def FormatTruncationNonKprintf: DiagGroup<"format-truncation-non-kprintf">;
 def FormatTruncation: DiagGroup<"format-truncation", [FormatTruncationNonKprintf]>;
 
+def FormatTypeMismatch : DiagGroup<"format-type-mismatch",
+                                   [FormatExtraArgs, FormatZeroLength,
+                                    FormatInvalidSpecifier,
+                                    FormatInsufficientArgs, FormatOverflow,
+                                    FormatTruncation]>,
+                         DiagCategory<"Format String Issue">;
 def Format : DiagGroup<"format",
-                       [FormatExtraArgs, FormatZeroLength, NonNull,
-                        FormatSecurity, FormatY2K, FormatInvalidSpecifier,
-                        FormatInsufficientArgs, FormatOverflow, FormatTruncation]>,
+                       [FormatTypeMismatch, NonNull, FormatSecurity,
+                        FormatY2K]>,
              DiagCategory<"Format String Issue">;
 def FormatNonLiteral : DiagGroup<"format-nonliteral", [MissingFormatAttribute]>;
 def Format2 : DiagGroup<"format=2",
@@ -1471,13 +1482,22 @@ def IncompatibleExceptionSpec : DiagGroup<"incompatible-exception-spec">;
 def IntToVoidPointerCast : DiagGroup<"int-to-void-pointer-cast">;
 def IntToPointerCast : DiagGroup<"int-to-pointer-cast",
                                  [IntToVoidPointerCast]>;
+def VoidPointerToSmallIntCast : DiagGroup<"void-pointer-to-small-int-cast">;
+def PointerToSmallIntCast : DiagGroup<"pointer-to-small-int-cast",
+                                      [VoidPointerToSmallIntCast]>;
+def VoidPointerToInt32Cast : DiagGroup<"void-pointer-to-int32-cast">;
+def PointerToInt32Cast : DiagGroup<"pointer-to-int32-cast",
+                                   [VoidPointerToInt32Cast]>;
 def VoidPointerToEnumCast : DiagGroup<"void-pointer-to-enum-cast">;
 def VoidPointerToIntCast : DiagGroup<"void-pointer-to-int-cast",
-                                     [VoidPointerToEnumCast]>;
+                                     [VoidPointerToEnumCast,
+                                      VoidPointerToInt32Cast,
+                                      VoidPointerToSmallIntCast]>;
 def PointerToEnumCast : DiagGroup<"pointer-to-enum-cast",
                                   [VoidPointerToEnumCast]>;
 def PointerToIntCast : DiagGroup<"pointer-to-int-cast",
-                                 [PointerToEnumCast, VoidPointerToIntCast]>;
+                                 [PointerToEnumCast, VoidPointerToIntCast,
+                                  PointerToInt32Cast, PointerToSmallIntCast]>;
 def VoidPointerDeref : DiagGroup<"void-ptr-dereference">;
 
 def FUseLdPath : DiagGroup<"fuse-ld-path">;

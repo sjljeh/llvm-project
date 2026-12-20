@@ -3743,11 +3743,15 @@ ExprResult Sema::BuildPredefinedExpr(SourceLocation Loc,
         PredefinedExpr::ComputeName(IK, currentDecl, ForceElaboratedPrinting);
     unsigned Length = Str.length();
 
+    bool NonConstMSPredef = !getLangOpts().CPlusPlus &&
+                            getLangOpts().MSVCCompat &&
+                            IK != PredefinedIdentKind::Func;
     llvm::APInt LengthI(32, Length + 1);
     if (IK == PredefinedIdentKind::LFunction ||
         IK == PredefinedIdentKind::LFuncSig) {
-      ResTy =
-          Context.adjustStringLiteralBaseType(Context.WideCharTy.withConst());
+      QualType BaseTy = NonConstMSPredef ? Context.WideCharTy
+                                         : Context.WideCharTy.withConst();
+      ResTy = Context.adjustStringLiteralBaseType(BaseTy);
       SmallString<32> RawChars;
       ConvertUTF8ToWideString(Context.getTypeSizeInChars(ResTy).getQuantity(),
                               Str, RawChars);
@@ -3757,7 +3761,9 @@ ExprResult Sema::BuildPredefinedExpr(SourceLocation Loc,
       SL = StringLiteral::Create(Context, RawChars, StringLiteralKind::Wide,
                                  /*Pascal*/ false, ResTy, Loc);
     } else {
-      ResTy = Context.adjustStringLiteralBaseType(Context.CharTy.withConst());
+      QualType BaseTy =
+          NonConstMSPredef ? Context.CharTy : Context.CharTy.withConst();
+      ResTy = Context.adjustStringLiteralBaseType(BaseTy);
       ResTy = Context.getConstantArrayType(ResTy, LengthI, nullptr,
                                            ArraySizeModifier::Normal,
                                            /*IndexTypeQuals*/ 0);
@@ -10008,6 +10014,7 @@ static AssignConvertType checkPointerTypesForAssignment(Sema &S,
     // the eventual target type is the same and the pointers have the same
     // level of indirection, this must be the issue.
     if (isa<PointerType>(lhptee) && isa<PointerType>(rhptee)) {
+      bool DiscardsNestedQuals = false;
       do {
         std::tie(lhptee, lhq) =
           cast<PointerType>(lhptee)->getPointeeType().split().asPair();
@@ -10026,10 +10033,22 @@ static AssignConvertType checkPointerTypesForAssignment(Sema &S,
           return AssignConvertType::
               IncompatibleNestedPointerAddressSpaceMismatch;
 
+        if (!lhq.compatiblyIncludes(rhq, S.Context))
+          DiscardsNestedQuals = true;
+
       } while (isa<PointerType>(lhptee) && isa<PointerType>(rhptee));
 
-      if (lhptee == rhptee)
+      if (lhptee == rhptee) {
+        // MSVC C never emits C4090 for adding qualifiers to nested pointer
+        // levels (e.g. 'char **' -> 'const char **'). Starting in VS 2022
+        // (19.30+), MSVC also accepts discarding nested qualifiers in C,
+        // while VS 2019 (19.29) still diagnoses C4090 when discarding them.
+        if (S.getLangOpts().MSVCCompat && !S.getLangOpts().CPlusPlus &&
+            (!DiscardsNestedQuals ||
+             S.getLangOpts().isCompatibleWithMSVC(LangOptions::MSVC2022_3)))
+          return ConvTy;
         return AssignConvertType::IncompatibleNestedPointerQualifiers;
+      }
     }
 
     // General pointer incompatibility takes priority over qualifiers.

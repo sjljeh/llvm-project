@@ -6,7 +6,7 @@
 // WD-SAME: "-Wno-incompatible-function-pointer-types"
 // WD-SAME: "-Wno-c++11-narrowing"
 // WD-SAME: "-Wno-incompatible-pointer-types-discards-qualifiers"
-// WD-SAME: "-Wno-unused-variable"
+// WD-SAME: "-Wno-unused-local-variable"
 // WD-SAME: "-Wno-pointer-sign"
 // WD-SAME: "-Wno-microsoft-ref-bind-to-temp"
 // WD-NOT: argument unused
@@ -16,7 +16,7 @@
 // WE-SAME: "-Werror=implicit-function-declaration"
 // WE-SAME: "-Werror=incompatible-pointer-types-discards-qualifiers"
 // WE-SAME: "-Werror=incompatible-pointer-types"
-// WE-SAME: "-Werror=format"
+// WE-SAME: "-Werror=format-type-mismatch"
 // WE-SAME: "-Werror=return-type"
 // WE-NOT: argument unused
 

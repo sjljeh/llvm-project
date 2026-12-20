@@ -485,6 +485,12 @@ def warn_unused_but_set_parameter : Warning<"parameter %0 set but not used">,
   InGroup<UnusedButSetParameter>, DefaultIgnore;
 def warn_unused_variable : Warning<"unused variable %0">,
   InGroup<UnusedVariable>, DefaultIgnore;
+def warn_unused_local_variable : Warning<"unused variable %0">,
+  InGroup<UnusedLocalVariable>, DefaultIgnore;
+def warn_unused_initialized_local_variable : Warning<"unused variable %0">,
+  InGroup<UnusedInitializedLocalVariable>, DefaultIgnore;
+def warn_unused_static_variable : Warning<"unused variable %0">,
+  InGroup<UnusedStaticVariable>, DefaultIgnore;
 def warn_unused_but_set_variable : Warning<"variable %0 set but not used">,
   InGroup<UnusedButSetVariable>, DefaultIgnore;
 def warn_unused_but_set_global : Warning<"variable %0 set but not used">,
@@ -4853,13 +4859,19 @@ def warn_int_to_void_pointer_cast : Warning<
   InGroup<IntToVoidPointerCast>;
 def warn_pointer_to_int_cast : Warning<
   "cast to smaller integer type %1 from %0">,
-  InGroup<PointerToIntCast>;
+  InGroup<PointerToInt32Cast>;
+def warn_pointer_to_small_int_cast : Warning<
+  "cast to smaller integer type %1 from %0">,
+  InGroup<PointerToSmallIntCast>;
 def warn_pointer_to_enum_cast : Warning<
   warn_pointer_to_int_cast.Summary>,
   InGroup<PointerToEnumCast>;
 def warn_void_pointer_to_int_cast : Warning<
   "cast to smaller integer type %1 from %0">,
-  InGroup<VoidPointerToIntCast>;
+  InGroup<VoidPointerToInt32Cast>;
+def warn_void_pointer_to_small_int_cast : Warning<
+  "cast to smaller integer type %1 from %0">,
+  InGroup<VoidPointerToSmallIntCast>;
 def warn_void_pointer_to_enum_cast : Warning<
   warn_void_pointer_to_int_cast.Summary>,
   InGroup<VoidPointerToEnumCast>;
@@ -10929,19 +10941,19 @@ def warn_printf_data_arg_not_used : Warning<
 def warn_format_invalid_conversion : Warning<
   "invalid conversion specifier '%0'">, InGroup<FormatInvalidSpecifier>;
 def warn_printf_incomplete_specifier : Warning<
-  "incomplete format specifier">, InGroup<Format>;
+  "incomplete format specifier">, InGroup<FormatTypeMismatch>;
 def warn_missing_format_string : Warning<
-  "format string missing">, InGroup<Format>;
+  "format string missing">, InGroup<FormatTypeMismatch>;
 def warn_scanf_nonzero_width : Warning<
   "zero field width in scanf format string is unused">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_format_unsupported_type : Warning<
   "format specifies type %0 which is not supported yet">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_format_conversion_argument_type_mismatch : Warning<
   "format specifies type %0 but the argument has "
   "%select{type|underlying type}2 %1">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def err_format_conversion_argument_type_mismatch : Error<
   "format specifies type %0 but the argument has "
   "%select{type|underlying type}2 %1">;
@@ -10958,22 +10970,22 @@ def warn_format_conversion_argument_type_mismatch_confusion : Warning<
 def warn_format_argument_needs_cast : Warning<
   "%select{values of type|enum values with underlying type}2 '%0' should not "
   "be used as format arguments; add an explicit cast to %1 instead">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_format_argument_needs_cast_pedantic : Warning<
   warn_format_argument_needs_cast.Summary>,
   InGroup<FormatPedantic>, DefaultIgnore;
 def warn_printf_positional_arg_exceeds_data_args : Warning <
   "data argument position '%0' exceeds the number of data arguments (%1)">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_format_zero_positional_specifier : Warning<
   "position arguments in format strings start counting at 1 (not 0)">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_format_invalid_positional_specifier : Warning<
   "invalid position specified for %select{field width|field precision}0">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_format_mix_positional_nonpositional_args : Warning<
   "cannot mix positional and non-positional arguments in format string">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_static_array_too_small : Warning<
   "array argument is too small; %select{contains %0 elements|is of size %0}2,"
   " callee requires at least %1">,
@@ -10983,28 +10995,28 @@ def note_callee_static_array : Note<
 def warn_empty_format_string : Warning<
   "format string is empty">, InGroup<FormatZeroLength>;
 def warn_format_string_is_wide_literal : Warning<
-  "format string should not be a wide string">, InGroup<Format>;
+  "format string should not be a wide string">, InGroup<FormatTypeMismatch>;
 def warn_printf_format_string_contains_null_char : Warning<
-  "format string contains '\\0' within the string body">, InGroup<Format>;
+  "format string contains '\\0' within the string body">, InGroup<FormatTypeMismatch>;
 def warn_printf_format_string_not_null_terminated : Warning<
-  "format string is not null-terminated">, InGroup<Format>;
+  "format string is not null-terminated">, InGroup<FormatTypeMismatch>;
 def warn_printf_asterisk_missing_arg : Warning<
   "'%select{*|.*}0' specified field %select{width|precision}0 is missing a matching 'int' argument">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_printf_asterisk_wrong_type : Warning<
   "field %select{width|precision}0 should have type %1, but argument has type %2">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def err_printf_asterisk_wrong_type : Error<
   "field %select{width|precision}0 should have type %1, but argument has type %2">;
 def warn_printf_nonsensical_optional_amount: Warning<
   "%select{field width|precision}0 used with '%1' conversion specifier, resulting in undefined behavior">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_printf_nonsensical_flag: Warning<
   "flag '%0' results in undefined behavior with '%1' conversion specifier">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_format_nonsensical_length: Warning<
   "length modifier '%0' results in undefined behavior or no effect with '%1' conversion specifier">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_format_non_standard_positional_arg: Warning<
   "positional arguments are not supported by ISO C">, InGroup<FormatNonStandard>, DefaultIgnore;
 def warn_format_non_standard: Warning<
@@ -11017,34 +11029,34 @@ def err_invalid_mask_type_size : Error<
   "mask type size must be between 1-byte and 8-bytes">;
 def warn_format_invalid_annotation : Warning<
   "using '%0' format specifier annotation outside of os_log()/os_trace()">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_format_P_no_precision : Warning<
   "using '%%P' format specifier without precision">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_format_P_with_objc_pointer : Warning<
   "using '%%P' format specifier with an Objective-C pointer results in dumping runtime object structure, not object value">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_printf_ignored_flag: Warning<
   "flag '%0' is ignored when flag '%1' is present">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_printf_empty_objc_flag: Warning<
   "missing object format flag">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_printf_ObjCflags_without_ObjCConversion: Warning<
   "object format flags cannot be used with '%0' conversion specifier">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_printf_invalid_objc_flag: Warning<
     "'%0' is not a valid object format flag">,
-    InGroup<Format>;
+    InGroup<FormatTypeMismatch>;
 def warn_printf_narg_not_supported : Warning<
     "'%%n' specifier not supported on this platform">,
-    InGroup<Format>;
+    InGroup<FormatTypeMismatch>;
 def warn_scanf_scanlist_incomplete : Warning<
   "no closing ']' for '%%[' in scanf format string">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_format_bool_as_character : Warning<
   "using '%0' format specifier, but argument has boolean value">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def note_format_string_defined : Note<"format string is defined here">;
 def note_format_fix_specifier : Note<"did you mean to use '%0'?">;
 def note_printf_c_str: Note<"did you mean to call the %0 method?">;
@@ -11052,19 +11064,19 @@ def note_format_security_fixit: Note<
   "treat the string as an argument to avoid this">;
 def warn_format_string_type_incompatible : Warning<
   "passing '%0' format string where '%1' format string is expected">,
-  InGroup<Format>;
+  InGroup<FormatTypeMismatch>;
 def warn_format_cmp_role_mismatch : Warning<
   "format argument is %select{a value|an indirect field width|an indirect "
   "precision|an auxiliary value}0, but it should be %select{a value|an indirect "
-  "field width|an indirect precision|an auxiliary value}1">, InGroup<Format>;
+  "field width|an indirect precision|an auxiliary value}1">, InGroup<FormatTypeMismatch>;
 def warn_format_cmp_modifierfor_mismatch : Warning<
   "format argument modifies specifier at position %0, but it should modify "
-  "specifier at position %1">, InGroup<Format>;
+  "specifier at position %1">, InGroup<FormatTypeMismatch>;
 def warn_format_cmp_sensitivity_mismatch : Warning<
   "argument sensitivity is %select{unspecified|private|public|sensitive}0, but "
-  "it should be %select{unspecified|private|public|sensitive}1">, InGroup<Format>;
+  "it should be %select{unspecified|private|public|sensitive}1">, InGroup<FormatTypeMismatch>;
 def warn_format_cmp_specifier_mismatch : Warning<
-  "format specifier '%0' is incompatible with '%1'">, InGroup<Format>;
+  "format specifier '%0' is incompatible with '%1'">, InGroup<FormatTypeMismatch>;
 def warn_format_cmp_specifier_sign_mismatch
     : Warning<"signedness of format specifier '%0' is incompatible with '%1'">,
       InGroup<FormatSignedness>,

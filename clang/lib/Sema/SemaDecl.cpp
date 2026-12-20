@@ -2222,9 +2222,36 @@ void Sema::DiagnoseUnusedDecl(const NamedDecl *D, DiagReceiverTy DiagReceiver) {
   GenerateFixForUnusedDecl(D, Context, Hint);
 
   unsigned DiagID;
-  if (isa<VarDecl>(D) && cast<VarDecl>(D)->isExceptionVariable())
-    DiagID = diag::warn_unused_exception_param;
-  else if (isa<LabelDecl>(D))
+  if (const auto *VD = dyn_cast<VarDecl>(D)) {
+    if (VD->isExceptionVariable()) {
+      DiagID = diag::warn_unused_exception_param;
+    } else if (VD->isStaticLocal()) {
+      DiagID = diag::warn_unused_static_variable;
+    } else {
+      const Expr *Init = VD->getInit();
+      if (const auto *Cleanups = dyn_cast_if_present<ExprWithCleanups>(Init))
+        Init = Cleanups->getSubExpr();
+      bool HasExplicitInit = false;
+      if (Init) {
+        const Expr *Inner = Init->IgnoreImpCasts();
+        if (const auto *CE = dyn_cast<CXXConstructExpr>(Inner))
+          HasExplicitInit =
+              CE->getNumArgs() > 0 || CE->getParenOrBraceRange().isValid();
+        else
+          HasExplicitInit = true;
+      }
+      if (HasExplicitInit) {
+        // MSVC 19.29 (VS 2019) does not diagnose C4189 for unused local
+        // constexpr variables, whereas VS 2022+ (19.30+) does.
+        if (getLangOpts().MSVCCompat && VD->isConstexpr() &&
+            !getLangOpts().isCompatibleWithMSVC(LangOptions::MSVC2022_3))
+          return;
+        DiagID = diag::warn_unused_initialized_local_variable;
+      } else {
+        DiagID = diag::warn_unused_local_variable;
+      }
+    }
+  } else if (isa<LabelDecl>(D))
     DiagID = diag::warn_unused_label;
   else
     DiagID = diag::warn_unused_variable;
