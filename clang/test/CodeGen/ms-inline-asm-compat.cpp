@@ -164,3 +164,55 @@ EO_While:;
 // IR: jae L__MSASMLABEL_.${:uid}__EO_While
 // IR: jmp L__MSASMLABEL_.${:uid}__While_1
 // IR: L__MSASMLABEL_.${:uid}__EO_While:
+
+// 8. SIZE / TYPE / LENGTH operators on type names (typedefs, C++ structs,
+//    qualified names, array/pointer typedefs, and builtin scalar types).
+typedef struct _UDFPartMap {
+  unsigned short PartitionNum;
+  unsigned short Pad;
+  unsigned long PartitionRoot;
+  unsigned long Extra[3];
+} UDFPartMap, *PUDFPartMap;
+
+typedef int Arr4[4];
+namespace NS {
+struct Inner {
+  char buf[12];
+};
+} // namespace NS
+
+extern "C" void test_size_type_length_typename(void) {
+  int arr[4];
+  (void)arr;
+  __asm {
+    add ebx, size UDFPartMap
+    add ebx, Size UDFPartMap * 2
+    mov eax, type UDFPartMap
+    mov eax, length UDFPartMap
+    mov eax, size PUDFPartMap
+    mov eax, size Arr4
+    mov eax, type Arr4
+    mov eax, length Arr4
+    mov eax, size NS::Inner
+    mov eax, type int
+    mov eax, type double
+    mov eax, size arr
+    mov eax, type arr
+    mov eax, length arr
+  }
+}
+// IR-LABEL: define dso_local void @test_size_type_length_typename()
+// IR: add ebx, $$20
+// IR: add ebx, $$40
+// IR: mov eax, $$20
+// IR: mov eax, $$1
+// IR: mov eax, $$4
+// IR: mov eax, $$16
+// IR: mov eax, $$16
+// IR: mov eax, $$1
+// IR: mov eax, $$12
+// IR: mov eax, $$4
+// IR: mov eax, $$8
+// IR: mov eax, $$16
+// IR: mov eax, $$4
+// IR: mov eax, $$4

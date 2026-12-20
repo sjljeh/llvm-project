@@ -11644,10 +11644,12 @@ public:
 
   void FillInlineAsmIdentifierInfo(Expr *Res,
                                    llvm::InlineAsmIdentifierInfo &Info);
+  void FillInlineAsmTypeInfo(QualType T, llvm::InlineAsmIdentifierInfo &Info);
   ExprResult LookupInlineAsmIdentifier(CXXScopeSpec &SS,
                                        SourceLocation TemplateKWLoc,
                                        UnqualifiedId &Id,
-                                       bool IsUnevaluatedContext);
+                                       bool IsUnevaluatedContext,
+                                       QualType *TypeResult = nullptr);
   bool LookupInlineAsmField(StringRef Base, StringRef Member, unsigned &Offset,
                             SourceLocation AsmLoc);
   ExprResult LookupInlineAsmVarDeclField(Expr *RefExpr, StringRef Member,

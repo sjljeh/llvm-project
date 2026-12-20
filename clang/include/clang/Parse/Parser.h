@@ -7867,7 +7867,8 @@ public:
   /// Parse an identifier in an MS-style inline assembly block.
   ExprResult ParseMSAsmIdentifier(llvm::SmallVectorImpl<Token> &LineToks,
                                   unsigned &NumLineToksConsumed,
-                                  bool IsUnevaluated);
+                                  bool IsUnevaluated,
+                                  QualType *TypeResult = nullptr);
 
 private:
   /// ParseAsmStatement - Parse a GNU extended asm statement.

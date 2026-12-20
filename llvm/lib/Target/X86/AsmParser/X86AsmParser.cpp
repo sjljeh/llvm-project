@@ -2946,10 +2946,10 @@ bool X86AsmParser::ParseIntelImagerelOperator(const MCExpr *&Val, StringRef &ID,
 // Query a candidate string for being an Intel assembly operator
 // Report back its kind, or IOK_INVALID if does not evaluated as a known one
 unsigned X86AsmParser::IdentifyIntelInlineAsmOperator(StringRef Name) {
-  return StringSwitch<unsigned>(Name)
-      .Cases({"TYPE", "type"}, IOK_TYPE)
-      .Cases({"SIZE", "size"}, IOK_SIZE)
-      .Cases({"LENGTH", "length"}, IOK_LENGTH)
+  return StringSwitch<unsigned>(Name.lower())
+      .Case("type", IOK_TYPE)
+      .Case("size", IOK_SIZE)
+      .Case("length", IOK_LENGTH)
       .Default(IOK_INVALID);
 }
 

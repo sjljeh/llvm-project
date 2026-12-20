@@ -91,8 +91,10 @@ void ClangAsmParserCallback::LookupInlineAsmIdentifier(
   findTokensForString(LineBuf, LineToks, FirstOrigToken);
 
   unsigned NumConsumedToks;
-  ExprResult Result = TheParser.ParseMSAsmIdentifier(LineToks, NumConsumedToks,
-                                                     IsUnevaluatedContext);
+  QualType TypeResult;
+  ExprResult Result = TheParser.ParseMSAsmIdentifier(
+      LineToks, NumConsumedToks, IsUnevaluatedContext,
+      IsUnevaluatedContext ? &TypeResult : nullptr);
 
   // If we consumed the entire line, tell MC that.
   // Also do this if we consumed nothing as a way of reporting failure.
@@ -118,6 +120,10 @@ void ClangAsmParserCallback::LookupInlineAsmIdentifier(
   }
 
   // Initialize Info with the lookup result.
+  if (!TypeResult.isNull()) {
+    TheParser.getActions().FillInlineAsmTypeInfo(TypeResult, Info);
+    return;
+  }
   if (!Result.isUsable())
     return;
   TheParser.getActions().FillInlineAsmIdentifierInfo(Result.get(), Info);
@@ -197,7 +203,8 @@ void ClangAsmParserCallback::handleDiagnostic(const llvm::SMDiagnostic &D) {
 
 ExprResult Parser::ParseMSAsmIdentifier(llvm::SmallVectorImpl<Token> &LineToks,
                                         unsigned &NumLineToksConsumed,
-                                        bool IsUnevaluatedContext) {
+                                        bool IsUnevaluatedContext,
+                                        QualType *TypeResult) {
   // Push a fake token on the end so that we don't overrun the token
   // stream.  We use ';' because it expression-parsing should never
   // overrun it.
@@ -230,6 +237,25 @@ ExprResult Parser::ParseMSAsmIdentifier(llvm::SmallVectorImpl<Token> &LineToks,
   if (Tok.is(tok::kw_this)) {
     Result = ParseCXXThis();
     Invalid = false;
+  } else if (IsUnevaluatedContext && TypeResult && SS.isEmpty() &&
+             Tok.isOneOf(tok::kw_char, tok::kw_short, tok::kw_int, tok::kw_long,
+                         tok::kw_float, tok::kw_double, tok::kw_bool,
+                         tok::kw_wchar_t, tok::kw___int64)) {
+    ASTContext &Ctx = Actions.Context;
+    switch (Tok.getKind()) {
+    case tok::kw_char:    *TypeResult = Ctx.CharTy; break;
+    case tok::kw_short:   *TypeResult = Ctx.ShortTy; break;
+    case tok::kw_int:     *TypeResult = Ctx.IntTy; break;
+    case tok::kw_long:    *TypeResult = Ctx.LongTy; break;
+    case tok::kw_float:   *TypeResult = Ctx.FloatTy; break;
+    case tok::kw_double:  *TypeResult = Ctx.DoubleTy; break;
+    case tok::kw_bool:    *TypeResult = Ctx.BoolTy; break;
+    case tok::kw_wchar_t: *TypeResult = Ctx.WCharTy; break;
+    case tok::kw___int64: *TypeResult = Ctx.LongLongTy; break;
+    default: llvm_unreachable("unexpected builtin type token");
+    }
+    ConsumeToken();
+    Invalid = false;
   } else {
     Invalid =
         ParseUnqualifiedId(SS, /*ObjectType=*/nullptr,
@@ -240,7 +266,8 @@ ExprResult Parser::ParseMSAsmIdentifier(llvm::SmallVectorImpl<Token> &LineToks,
                            /*AllowDeductionGuide=*/false, &TemplateKWLoc, Id);
     // Perform the lookup.
     Result = Actions.LookupInlineAsmIdentifier(SS, TemplateKWLoc, Id,
-                                               IsUnevaluatedContext);
+                                               IsUnevaluatedContext,
+                                               TypeResult);
   }
   // While the next two tokens are 'period' 'identifier', repeatedly parse it as
   // a field access. We have to avoid consuming assembler directives that look

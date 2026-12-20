@@ -881,10 +881,42 @@ void Sema::FillInlineAsmIdentifierInfo(Expr *Res,
   Info.setVar(Res, IsGlobalLV, Size, Type);
 }
 
+void Sema::FillInlineAsmTypeInfo(QualType T,
+                                 llvm::InlineAsmIdentifierInfo &Info) {
+  if (T->isDependentType() || T->isIncompleteType())
+    return;
+  unsigned Size = Context.getTypeSizeInChars(T).getQuantity();
+  if (Size == 0)
+    return;
+  // In MSVC inline assembly, TYPE/SIZE/LENGTH on a type name evaluate to
+  // sizeof(T), sizeof(T), and 1 respectively (even for array typedefs).
+  Info.setVar(/*decl=*/nullptr, /*isGlobalLV=*/false, Size, Size);
+}
+
 ExprResult Sema::LookupInlineAsmIdentifier(CXXScopeSpec &SS,
                                            SourceLocation TemplateKWLoc,
                                            UnqualifiedId &Id,
-                                           bool IsUnevaluatedContext) {
+                                           bool IsUnevaluatedContext,
+                                           QualType *TypeResult) {
+
+  if (IsUnevaluatedContext && TypeResult &&
+      Id.getKind() == UnqualifiedIdKind::IK_Identifier && Id.Identifier) {
+    LookupResult R(*this, Id.Identifier, Id.getBeginLoc(), LookupOrdinaryName);
+    R.suppressDiagnostics();
+    if (LookupParsedName(R, getCurScope(), &SS, /*ObjectType=*/QualType()) &&
+        R.isSingleResult()) {
+      if (auto *TD = dyn_cast<TypeDecl>(R.getFoundDecl())) {
+        MarkAnyDeclReferenced(TD->getLocation(), TD, /*OdrUse=*/false);
+        QualType T = Context.getTypeDeclType(TD);
+        if (!T->isDependentType() &&
+            RequireCompleteType(Id.getBeginLoc(), T,
+                                diag::err_asm_incomplete_type))
+          return ExprError();
+        *TypeResult = T;
+        return ExprEmpty();
+      }
+    }
+  }
 
   if (IsUnevaluatedContext)
     PushExpressionEvaluationContext(
