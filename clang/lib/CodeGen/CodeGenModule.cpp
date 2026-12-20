@@ -1305,6 +1305,51 @@ void CodeGenModule::Release() {
   llvm::stable_sort(GlobalCtors, [](const Structor &L, const Structor &R) {
     return L.LexOrder < R.LexOrder;
   });
+  if (getTriple().isOSBinFormatCOFF() && !Context.SectionInfos.empty()) {
+    auto RefreshCOFFSectionFlags = [&](llvm::GlobalObject *GO) {
+      auto It = Context.SectionInfos.find(GO->getSection());
+      if (It == Context.SectionInfos.end())
+        return;
+      unsigned SectionFlags = It->second.SectionFlags;
+      unsigned COFFFlags = 0;
+      if (SectionFlags & ASTContext::PSF_Execute)
+        COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_EXECUTE;
+      if (SectionFlags & ASTContext::PSF_Shared)
+        COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_SHARED;
+      if (SectionFlags & ASTContext::PSF_Discard)
+        COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_DISCARDABLE;
+      if (SectionFlags & ASTContext::PSF_NoPage)
+        COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_NOT_PAGED;
+      if (SectionFlags & ASTContext::PSF_NoCache)
+        COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_NOT_CACHED;
+      if (SectionFlags & ASTContext::PSF_Remove)
+        COFFFlags |= llvm::COFF::IMAGE_SCN_LNK_REMOVE;
+      if (auto *GV = dyn_cast<llvm::GlobalVariable>(GO)) {
+        if (!(SectionFlags & ASTContext::PSF_Implicit)) {
+          if ((SectionFlags & ASTContext::PSF_Write) == 0)
+            GV->setConstant(true);
+          else
+            GV->setConstant(false);
+        }
+        if ((SectionFlags & ASTContext::PSF_ZeroInit) && !GV->isConstant() &&
+            GV->hasInitializer() && GV->getInitializer()->isNullValue())
+          COFFFlags |= llvm::COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA;
+        if (COFFFlags)
+          GV->addAttribute("coff-section-flags", llvm::utostr(COFFFlags));
+      } else if (auto *F = dyn_cast<llvm::Function>(GO)) {
+        COFFFlags &= ~llvm::COFF::IMAGE_SCN_MEM_EXECUTE;
+        if (COFFFlags)
+          F->addFnAttr("coff-section-flags", llvm::utostr(COFFFlags));
+      }
+    };
+    for (llvm::Function &F : TheModule)
+      if (!F.isDeclaration() && F.hasSection())
+        RefreshCOFFSectionFlags(&F);
+    for (llvm::GlobalVariable &GV : TheModule.globals())
+      if (!GV.isDeclaration() && GV.hasSection())
+        RefreshCOFFSectionFlags(&GV);
+  }
+
   EmitCtorList(GlobalCtors, "llvm.global_ctors");
   EmitCtorList(GlobalDtors, "llvm.global_dtors");
   EmitGlobalAnnotations();

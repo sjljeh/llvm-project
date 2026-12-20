@@ -924,11 +924,18 @@ bool Sema::UnifySection(StringRef SectionName, int SectionFlags,
       SectionName, Decl, PragmaLocation, SectionFlags);
   if (Inserted)
     return false;
-  // A pre-declared section takes precedence w/o diagnostic.
+  // A pre-declared explicit #pragma section takes precedence over an implicit
+  // section attribute/pragma as long as code segments aren't placed into
+  // non-executable sections (matching MSVC C2985). MSVC also permits data
+  // variables with __declspec(allocate) / section attributes in an existing
+  // executable section.
   const auto &Section = SectionIt->second;
   if (Section.SectionFlags == SectionFlags ||
       ((SectionFlags & ASTContext::PSF_Implicit) &&
-       !(Section.SectionFlags & ASTContext::PSF_Implicit)))
+       (!(SectionFlags & ASTContext::PSF_Execute) ||
+        (Section.SectionFlags & ASTContext::PSF_Execute)) &&
+       (!(Section.SectionFlags & ASTContext::PSF_Implicit) ||
+        (Section.SectionFlags & ASTContext::PSF_Execute))))
     return false;
   Diag(Decl->getLocation(), diag::err_section_conflict) << Decl << Section;
   if (Section.Decl)
@@ -948,7 +955,10 @@ bool Sema::UnifySection(StringRef SectionName,
     const auto &Section = SectionIt->second;
     if (Section.SectionFlags == SectionFlags)
       return false;
-    if (!(Section.SectionFlags & ASTContext::PSF_Implicit)) {
+    bool IsImplicit = (Section.SectionFlags & ASTContext::PSF_Implicit) != 0;
+    bool ExecMismatch = ((Section.SectionFlags & ASTContext::PSF_Execute) !=
+                         (SectionFlags & ASTContext::PSF_Execute));
+    if (!IsImplicit || ExecMismatch) {
       Diag(PragmaSectionLocation, diag::err_section_conflict)
           << "this" << Section;
       if (Section.Decl)
@@ -985,6 +995,23 @@ void Sema::ActOnPragmaMSSeg(SourceLocation PragmaLocation,
     if (SegmentName->getString() == ".drectve" &&
         Context.getTargetInfo().getCXXABI().isMicrosoft())
       Diag(PragmaLocation, diag::warn_attribute_section_drectve) << PragmaName;
+
+    if (getLangOpts().MSVCCompat) {
+      auto It = Context.SectionInfos.find(SegmentName->getString());
+      if (It != Context.SectionInfos.end()) {
+        bool WantExec = (PragmaName == "code_seg");
+        bool HasExec = (It->second.SectionFlags & ASTContext::PSF_Execute) != 0;
+        if (WantExec != HasExec) {
+          Diag(PragmaLocation, diag::err_section_conflict)
+              << "this" << It->second;
+          if (It->second.Decl)
+            Diag(It->second.Decl->getLocation(), diag::note_declared_at);
+          if (It->second.PragmaSectionLocation.isValid())
+            Diag(It->second.PragmaSectionLocation,
+                 diag::note_pragma_entered_here);
+        }
+      }
+    }
   }
 
   Stack->Act(PragmaLocation, Action, StackSlotLabel, SegmentName);

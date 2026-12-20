@@ -3588,10 +3588,12 @@ static void handleSectionAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   if (NewAttr) {
     D->addAttr(NewAttr);
     if (isa<FunctionDecl, FunctionTemplateDecl, ObjCMethodDecl,
-            ObjCPropertyDecl>(D))
-      S.UnifySection(NewAttr->getName(),
-                     ASTContext::PSF_Execute | ASTContext::PSF_Read,
-                     cast<NamedDecl>(D));
+            ObjCPropertyDecl>(D)) {
+      int Flags = ASTContext::PSF_Execute | ASTContext::PSF_Read;
+      if (S.getLangOpts().MSVCCompat || AL.isDeclspecAttribute())
+        Flags |= ASTContext::PSF_Implicit;
+      S.UnifySection(NewAttr->getName(), Flags, cast<NamedDecl>(D));
+    }
   }
 }
 
@@ -3694,8 +3696,15 @@ static void handleCodeSegAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
     }
     D->dropAttr<CodeSegAttr>();
   }
-  if (CodeSegAttr *CSA = S.mergeCodeSegAttr(D, AL, Str))
+  if (CodeSegAttr *CSA = S.mergeCodeSegAttr(D, AL, Str)) {
     D->addAttr(CSA);
+    if (S.getLangOpts().MSVCCompat &&
+        isa<FunctionDecl, FunctionTemplateDecl>(D))
+      S.UnifySection(CSA->getName(),
+                     ASTContext::PSF_Execute | ASTContext::PSF_Read |
+                         ASTContext::PSF_Implicit,
+                     cast<NamedDecl>(D));
+  }
 }
 
 bool Sema::checkTargetAttr(SourceLocation LiteralLoc, StringRef AttrStr) {
