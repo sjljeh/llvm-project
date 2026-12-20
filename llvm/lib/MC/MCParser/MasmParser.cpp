@@ -515,6 +515,13 @@ private:
   /// Maps data location names to types.
   StringMap<AsmTypeInfo> KnownType;
 
+  /// Forward-scanned variable -> struct/typedef type names for resolving
+  /// forward-referenced struct variable fields (e.g. `Var.Field`).
+  mutable StringMap<std::string> ForwardVarTypeNames;
+  mutable unsigned ForwardVarScannedBufCount = 0;
+  void scanForwardStructVarDecls() const;
+  bool findKnownOrForwardType(StringRef Name, AsmTypeInfo &Info) const;
+
   /// Stack of active macro instantiations.
   std::vector<MacroInstantiation*> ActiveMacros;
 
@@ -2461,9 +2468,7 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
           TargetType = FVar.Type;
           IsDataOrField = true;
           Found = true;
-        } else if (auto It = KnownType.find(identifierKey(TargetName));
-                   It != KnownType.end()) {
-          TargetType = It->second;
+        } else if (findKnownOrForwardType(TargetName, TargetType)) {
           IsDataOrField = true;
           Found = true;
         } else {
@@ -2661,10 +2666,9 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
     }
     if (TypeInfo) {
       if (Info.Type.Name.empty()) {
-        auto TypeIt = KnownType.find(identifierKey(Identifier));
-        if (TypeIt != KnownType.end()) {
-          Info.Type = TypeIt->second;
-        }
+        AsmTypeInfo FoundType;
+        if (findKnownOrForwardType(Identifier, FoundType))
+          Info.Type = FoundType;
       }
 
       *TypeInfo = Info.Type;
@@ -8183,6 +8187,228 @@ bool MasmParser::lookUpField(StringRef Name, AsmFieldInfo &Info) const {
   return lookUpField(Base, Member, Info);
 }
 
+void MasmParser::scanForwardStructVarDecls() const {
+  unsigned NumBufs = SrcMgr.getNumBuffers();
+  if (ForwardVarScannedBufCount == NumBufs)
+    return;
+  ForwardVarScannedBufCount = NumBufs;
+  ForwardVarTypeNames.clear();
+
+  auto StripComment = [](StringRef Line) -> StringRef {
+    bool InSingle = false;
+    bool InDouble = false;
+    for (size_t I = 0, E = Line.size(); I < E; ++I) {
+      char C = Line[I];
+      if (InSingle) {
+        if (C == '\'')
+          InSingle = false;
+      } else if (InDouble) {
+        if (C == '"')
+          InDouble = false;
+      } else if (C == '\'') {
+        InSingle = true;
+      } else if (C == '"') {
+        InDouble = true;
+      } else if (C == ';') {
+        return Line.slice(0, I);
+      }
+    }
+    return Line;
+  };
+
+  auto NextWord = [](StringRef &S) -> StringRef {
+    S = S.ltrim(" \t\r");
+    if (S.empty())
+      return StringRef();
+    size_t I = 0;
+    while (I < S.size() && S[I] != ' ' && S[I] != '\t' && S[I] != '\r' &&
+           S[I] != ',' && S[I] != '<' && S[I] != '{')
+      ++I;
+    if (I == 0) {
+      StringRef Tok = S.slice(0, 1);
+      S = S.drop_front(1);
+      return Tok;
+    }
+    StringRef Tok = S.slice(0, I);
+    S = S.drop_front(I);
+    return Tok;
+  };
+
+  auto IsBlockStart = [](StringRef First) {
+    return First.equals_insensitive("repeat") ||
+           First.equals_insensitive("rept") ||
+           First.equals_insensitive("for") ||
+           First.equals_insensitive("forc") ||
+           First.equals_insensitive("irp") ||
+           First.equals_insensitive("irpc") ||
+           First.equals_insensitive("while");
+  };
+
+  // Pass 1: collect all STRUCT/STRUC/UNION/TYPEDEF names across loaded buffers.
+  StringSet<> KnownTypeNames;
+  for (const auto &Entry : Structs)
+    KnownTypeNames.insert(Entry.getKey());
+  for (const auto &Entry : Typedefs)
+    KnownTypeNames.insert(Entry.getKey());
+
+  for (unsigned BufID = 1; BufID <= NumBufs; ++BufID) {
+    const MemoryBuffer *Buf = SrcMgr.getMemoryBuffer(BufID);
+    if (!Buf)
+      continue;
+    StringRef Data = Buf->getBuffer();
+    unsigned StructDepth = 0;
+    unsigned MacroDepth = 0;
+    while (!Data.empty()) {
+      auto [RawLine, Rest] = Data.split('\n');
+      Data = Rest;
+      StringRef Line = StripComment(RawLine).trim();
+      if (Line.empty())
+        continue;
+      StringRef S = Line;
+      StringRef T0 = NextWord(S);
+      StringRef T1 = NextWord(S);
+      if (T0.equals_insensitive("endm")) {
+        if (MacroDepth > 0)
+          --MacroDepth;
+        continue;
+      }
+      if (T1.equals_insensitive("macro") || IsBlockStart(T0)) {
+        ++MacroDepth;
+        continue;
+      }
+      if (MacroDepth > 0)
+        continue;
+      if (T1.equals_insensitive("struct") || T1.equals_insensitive("struc") ||
+          T1.equals_insensitive("union")) {
+        if (StructDepth == 0 && !T0.empty())
+          KnownTypeNames.insert(identifierKey(T0));
+        ++StructDepth;
+      } else if (T1.equals_insensitive("ends")) {
+        if (StructDepth > 0)
+          --StructDepth;
+      } else if (StructDepth == 0 && T1.equals_insensitive("typedef") &&
+                 !T0.empty()) {
+        KnownTypeNames.insert(identifierKey(T0));
+      }
+    }
+  }
+
+  if (KnownTypeNames.empty())
+    return;
+
+  // Pass 2: collect top-level typed struct variable declarations.
+  auto IsLangType = [](StringRef W) {
+    return W.equals_insensitive("c") || W.equals_insensitive("syscall") ||
+           W.equals_insensitive("stdcall") || W.equals_insensitive("pascal") ||
+           W.equals_insensitive("fortran") || W.equals_insensitive("basic");
+  };
+
+  for (unsigned BufID = 1; BufID <= NumBufs; ++BufID) {
+    const MemoryBuffer *Buf = SrcMgr.getMemoryBuffer(BufID);
+    if (!Buf)
+      continue;
+    StringRef Data = Buf->getBuffer();
+    unsigned StructDepth = 0;
+    unsigned MacroDepth = 0;
+    while (!Data.empty()) {
+      auto [RawLine, Rest] = Data.split('\n');
+      Data = Rest;
+      StringRef Line = StripComment(RawLine).trim();
+      if (Line.empty())
+        continue;
+      StringRef S = Line;
+      StringRef T0 = NextWord(S);
+      StringRef T1 = NextWord(S);
+      if (T0.equals_insensitive("endm")) {
+        if (MacroDepth > 0)
+          --MacroDepth;
+        continue;
+      }
+      if (T1.equals_insensitive("macro") || IsBlockStart(T0)) {
+        ++MacroDepth;
+        continue;
+      }
+      if (MacroDepth > 0)
+        continue;
+      if (T1.equals_insensitive("struct") || T1.equals_insensitive("struc") ||
+          T1.equals_insensitive("union")) {
+        ++StructDepth;
+        continue;
+      }
+      if (T1.equals_insensitive("ends")) {
+        if (StructDepth > 0)
+          --StructDepth;
+        continue;
+      }
+      if (StructDepth > 0)
+        continue;
+
+      if (T0.equals_insensitive("extern") || T0.equals_insensitive("extrn") ||
+          T0.equals_insensitive("externdef")) {
+        StringRef Rem = Line.drop_front(T0.size()).ltrim(" \t");
+        SmallVector<StringRef, 4> Items;
+        Rem.split(Items, ',');
+        for (StringRef Item : Items) {
+          size_t Colon = Item.find(':');
+          if (Colon == StringRef::npos)
+            continue;
+          StringRef LHS = Item.slice(0, Colon).trim();
+          StringRef RHS = Item.substr(Colon + 1).trim();
+          // Skip optional calling-convention langtype before the symbol name.
+          StringRef TmpL = LHS;
+          StringRef W0 = NextWord(TmpL);
+          StringRef W1 = NextWord(TmpL);
+          StringRef SymName = (!W1.empty() && IsLangType(W0)) ? W1 : W0;
+          StringRef TypeName = NextWord(RHS);
+          if (!SymName.empty() && !TypeName.empty() &&
+              KnownTypeNames.contains(identifierKey(TypeName)))
+            ForwardVarTypeNames.try_emplace(identifierKey(SymName),
+                                            TypeName.str());
+        }
+        continue;
+      }
+
+      if (T0.empty() || T0.ends_with(':') || T1.empty())
+        continue;
+
+      if (T1.equals_insensitive("label")) {
+        StringRef T2 = NextWord(S);
+        if (!T2.empty() && KnownTypeNames.contains(identifierKey(T2)))
+          ForwardVarTypeNames.try_emplace(identifierKey(T0), T2.str());
+      } else if (KnownTypeNames.contains(identifierKey(T1))) {
+        ForwardVarTypeNames.try_emplace(identifierKey(T0), T1.str());
+      }
+    }
+  }
+}
+
+bool MasmParser::findKnownOrForwardType(StringRef Name,
+                                        AsmTypeInfo &Info) const {
+  std::string Key = identifierKey(Name);
+  auto TypeIt = KnownType.find(Key);
+  if (TypeIt != KnownType.end()) {
+    Info = TypeIt->second;
+    return true;
+  }
+  scanForwardStructVarDecls();
+  auto FwdIt = ForwardVarTypeNames.find(Key);
+  if (FwdIt == ForwardVarTypeNames.end())
+    return false;
+  if (const StructInfo *StructPtr = findStruct(FwdIt->second)) {
+    Info.Name = StructPtr->Name;
+    Info.Size = StructPtr->Size;
+    Info.ElementSize = StructPtr->Size;
+    Info.Length = 1;
+    return true;
+  }
+  auto TDIt = Typedefs.find(identifierKey(FwdIt->second));
+  if (TDIt != Typedefs.end()) {
+    Info = TDIt->second;
+    return true;
+  }
+  return false;
+}
+
 bool MasmParser::lookUpField(StringRef Base, StringRef Member,
                              AsmFieldInfo &Info) const {
   if (Base.empty())
@@ -8195,8 +8421,13 @@ bool MasmParser::lookUpField(StringRef Base, StringRef Member,
 
   const StructInfo *StructPtr = findStruct(Base);
   auto TypeIt = KnownType.find(identifierKey(Base));
-  if (TypeIt != KnownType.end())
+  if (TypeIt != KnownType.end()) {
     StructPtr = findStruct(TypeIt->second.Name);
+  } else if (!StructPtr) {
+    AsmTypeInfo FoundType;
+    if (findKnownOrForwardType(Base, FoundType))
+      StructPtr = findStruct(FoundType.Name);
+  }
   if (StructPtr)
     return lookUpField(*StructPtr, Member, Info);
 
