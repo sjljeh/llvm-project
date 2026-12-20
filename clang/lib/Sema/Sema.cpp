@@ -1610,6 +1610,12 @@ void Sema::ActOnEndOfTranslationUnit() {
   // file-scope declarations in modules or not at all, but whether the
   // declaration is used is immaterial.
   if (!Diags.hasErrorOccurred() && TUKind != TU_ClangModule) {
+    for (const auto &[FD, BodyLoc] : DeferredInlineInfiniteRecursion) {
+      const FunctionDecl *Recent = FD->getMostRecentDecl();
+      if (Recent->isUsed() || Recent->hasAttr<DLLExportAttr>())
+        Diag(BodyLoc, diag::warn_infinite_recursive_function);
+    }
+
     // Output warning for unused file scoped decls.
     for (UnusedFileScopedDeclsType::iterator
              I = UnusedFileScopedDecls.begin(ExternalSource.get()),
@@ -1686,6 +1692,7 @@ void Sema::ActOnEndOfTranslationUnit() {
 
     emitAndClearUnusedLocalTypedefWarnings();
   }
+  DeferredInlineInfiniteRecursion.clear();
 
   if (!Diags.isIgnored(diag::warn_unused_but_set_global, SourceLocation())) {
     // Diagnose unused-but-set static globals in a deterministic order.

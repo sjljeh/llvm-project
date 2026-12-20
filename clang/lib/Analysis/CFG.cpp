@@ -3453,6 +3453,8 @@ CFGBlock *CFGBuilder::VisitSEHExceptStmt(SEHExceptStmt *ES) {
   SaveAndRestore save_scope_pos(ScopePos);
 
   addStmt(ES->getBlock());
+  if (Expr *Filter = ES->getFilterExpr())
+    addStmt(Filter);
   CFGBlock *SEHExceptBlock = Block;
   if (!SEHExceptBlock)
     SEHExceptBlock = createBlock();

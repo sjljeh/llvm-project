@@ -3830,6 +3830,11 @@ public:
   /// All the external declarations encoutered and used in the TU.
   SmallVector<DeclaratorDecl *, 4> ExternalDeclarations;
 
+  /// Inline functions with infinite recursion deferred until end of TU in
+  /// MSVC compatibility mode so uncalled header wrappers do not warn.
+  SmallVector<std::pair<const FunctionDecl *, SourceLocation>, 4>
+      DeferredInlineInfiniteRecursion;
+
   /// Generally null except when we temporarily switch decl contexts,
   /// like in \see SemaObjC::ActOnObjCTemporaryExitContainerContext.
   DeclContext *OriginalLexicalContext;

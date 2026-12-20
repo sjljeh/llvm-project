@@ -7419,6 +7419,8 @@ static void handleCFGuardAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   CFGuardAttr::GuardArg Arg;
   IdentifierInfo *II = AL.getArgAsIdent(0)->getIdentifierInfo();
   if (!CFGuardAttr::ConvertStrToGuardArg(II->getName(), Arg)) {
+    if (S.getLangOpts().MSVCCompat && II->isStr("suppress"))
+      return;
     S.Diag(AL.getLoc(), diag::warn_attribute_type_not_supported) << AL << II;
     return;
   }

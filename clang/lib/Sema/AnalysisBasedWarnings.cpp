@@ -284,6 +284,7 @@ static bool checkForRecursiveFunctionCall(const FunctionDecl *FD, CFG *cfg) {
 
 static void checkRecursiveFunction(Sema &S, const FunctionDecl *FD,
                                    const Stmt *Body, AnalysisDeclContext &AC) {
+  bool IsInlined = FD->isInlined();
   FD = FD->getCanonicalDecl();
 
   // Only run on non-templated functions and non-templated members of
@@ -300,8 +301,14 @@ static void checkRecursiveFunction(Sema &S, const FunctionDecl *FD,
     return;
 
   // Emit diagnostic if a recursive function call is detected for all paths.
-  if (checkForRecursiveFunctionCall(FD, cfg))
-    S.Diag(Body->getBeginLoc(), diag::warn_infinite_recursive_function);
+  if (checkForRecursiveFunctionCall(FD, cfg)) {
+    const FunctionDecl *Recent = FD->getMostRecentDecl();
+    if (S.getLangOpts().MSVCCompat && (IsInlined || Recent->isInlined()) &&
+        !Recent->isUsed() && !Recent->hasAttr<DLLExportAttr>())
+      S.DeferredInlineInfiniteRecursion.push_back({FD, Body->getBeginLoc()});
+    else
+      S.Diag(Body->getBeginLoc(), diag::warn_infinite_recursive_function);
+  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -1186,6 +1193,8 @@ static bool DiagnoseUninitializedUse(Sema &S, const VarDecl *VD,
       ContainsReference CR(S.Context, DRE);
       CR.Visit(Initializer);
       if (CR.doesContainReference()) {
+        if (S.getLangOpts().MSVCCompat && VD->getType()->isVectorType())
+          return false;
         S.Diag(DRE->getBeginLoc(), diag::warn_uninit_self_reference_in_init)
             << VD->getDeclName() << VD->getLocation() << DRE->getSourceRange();
         return !S.getDiagnostics().isLastDiagnosticIgnored();

@@ -17,6 +17,7 @@
 #include "clang/AST/Expr.h"
 #include "clang/AST/OperationKinds.h"
 #include "clang/AST/Stmt.h"
+#include "clang/AST/StmtCXX.h"
 #include "clang/AST/StmtObjC.h"
 #include "clang/AST/StmtVisitor.h"
 #include "clang/AST/Type.h"
@@ -288,9 +289,12 @@ private:
 
   void classify(const Expr *E, Class C);
   void ignoreRefs(const Stmt *S);
+  void ignoreRefsToVar(const Stmt *S, const VarDecl *VD);
 
 public:
   ClassifyRefs(AnalysisDeclContext &AC) : DC(cast<DeclContext>(AC.getDecl())) {}
+
+  void ignoreDiscardedVarExprStmts(const Stmt *Body);
 
   void VisitDeclStmt(const DeclStmt *DS);
   void VisitUnaryOperator(const UnaryOperator *UO);
@@ -394,8 +398,16 @@ void ClassifyRefs::VisitBinaryOperator(const BinaryOperator *BO) {
   // use.
   if (BO->isCompoundAssignmentOp())
     classify(BO->getLHS(), Use);
-  else if (BO->getOpcode() == BO_Assign || BO->getOpcode() == BO_Comma)
+  else if (BO->getOpcode() == BO_Assign || BO->getOpcode() == BO_Comma) {
     classify(BO->getLHS(), Ignore);
+    if (BO->getOpcode() == BO_Assign &&
+        DC->getParentASTContext().getLangOpts().MSVCCompat) {
+      FindVarResult LHSVar = findVar(BO->getLHS(), DC);
+      if (const VarDecl *VD = LHSVar.getDecl();
+          VD && VD->getType()->isVectorType())
+        ignoreRefsToVar(BO->getRHS(), VD);
+    }
+  }
 }
 
 void ClassifyRefs::VisitUnaryOperator(const UnaryOperator *UO) {
@@ -437,6 +449,116 @@ void ClassifyRefs::ignoreRefs(const Stmt *S) {
       continue;
     }
     llvm::append_range(Worklist, Cur->children());
+  }
+}
+
+void ClassifyRefs::ignoreRefsToVar(const Stmt *S, const VarDecl *VD) {
+  SmallVector<const Stmt *, 4> Worklist = {S};
+  while (!Worklist.empty()) {
+    const Stmt *Cur = Worklist.pop_back_val();
+    if (!Cur)
+      continue;
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(Cur)) {
+      if (DRE->getDecl() == VD)
+        Classification[DRE] = Ignore;
+      continue;
+    }
+    llvm::append_range(Worklist, Cur->children());
+  }
+}
+
+void ClassifyRefs::ignoreDiscardedVarExprStmts(const Stmt *Body) {
+  if (!Body)
+    return;
+  auto checkDiscardedStmt = [&](const Stmt *Child) {
+    if (const auto *E = dyn_cast_or_null<Expr>(Child)) {
+      if (const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenCasts()))
+        classify(DRE, Ignore);
+    }
+  };
+  SmallVector<const Stmt *, 16> Worklist = {Body};
+  while (!Worklist.empty()) {
+    const Stmt *Cur = Worklist.pop_back_val();
+    if (!Cur)
+      continue;
+    if (const auto *CS = dyn_cast<CompoundStmt>(Cur)) {
+      for (const Stmt *Sub : CS->body()) {
+        checkDiscardedStmt(Sub);
+        Worklist.push_back(Sub);
+      }
+      continue;
+    }
+    if (const auto *IS = dyn_cast<IfStmt>(Cur)) {
+      checkDiscardedStmt(IS->getThen());
+      checkDiscardedStmt(IS->getElse());
+      Worklist.push_back(IS->getThen());
+      Worklist.push_back(IS->getElse());
+      continue;
+    }
+    if (const auto *WS = dyn_cast<WhileStmt>(Cur)) {
+      checkDiscardedStmt(WS->getBody());
+      Worklist.push_back(WS->getBody());
+      continue;
+    }
+    if (const auto *DS = dyn_cast<DoStmt>(Cur)) {
+      checkDiscardedStmt(DS->getBody());
+      Worklist.push_back(DS->getBody());
+      continue;
+    }
+    if (const auto *FS = dyn_cast<ForStmt>(Cur)) {
+      checkDiscardedStmt(FS->getInit());
+      checkDiscardedStmt(FS->getInc());
+      checkDiscardedStmt(FS->getBody());
+      Worklist.push_back(FS->getBody());
+      continue;
+    }
+    if (const auto *SS = dyn_cast<SwitchStmt>(Cur)) {
+      Worklist.push_back(SS->getBody());
+      continue;
+    }
+    if (const auto *SC = dyn_cast<SwitchCase>(Cur)) {
+      checkDiscardedStmt(SC->getSubStmt());
+      Worklist.push_back(SC->getSubStmt());
+      continue;
+    }
+    if (const auto *LS = dyn_cast<LabelStmt>(Cur)) {
+      checkDiscardedStmt(LS->getSubStmt());
+      Worklist.push_back(LS->getSubStmt());
+      continue;
+    }
+    if (const auto *AS = dyn_cast<AttributedStmt>(Cur)) {
+      checkDiscardedStmt(AS->getSubStmt());
+      Worklist.push_back(AS->getSubStmt());
+      continue;
+    }
+    if (const auto *TS = dyn_cast<SEHTryStmt>(Cur)) {
+      Worklist.push_back(TS->getTryBlock());
+      Worklist.push_back(TS->getHandler());
+      continue;
+    }
+    if (const auto *ES = dyn_cast<SEHExceptStmt>(Cur)) {
+      Worklist.push_back(ES->getBlock());
+      continue;
+    }
+    if (const auto *FS = dyn_cast<SEHFinallyStmt>(Cur)) {
+      Worklist.push_back(FS->getBlock());
+      continue;
+    }
+    if (const auto *TS = dyn_cast<CXXTryStmt>(Cur)) {
+      Worklist.push_back(TS->getTryBlock());
+      for (unsigned I = 0, N = TS->getNumHandlers(); I != N; ++I)
+        Worklist.push_back(TS->getHandler(I));
+      continue;
+    }
+    if (const auto *CS = dyn_cast<CXXCatchStmt>(Cur)) {
+      Worklist.push_back(CS->getHandlerBlock());
+      continue;
+    }
+    if (const auto *FR = dyn_cast<CXXForRangeStmt>(Cur)) {
+      checkDiscardedStmt(FR->getBody());
+      Worklist.push_back(FR->getBody());
+      continue;
+    }
   }
 }
 
@@ -956,6 +1078,8 @@ void clang::runUninitializedVariablesAnalysis(
   // Precompute which expressions are uses and which are initializations.
   ClassifyRefs classification(ac);
   cfg.VisitBlockStmts(classification);
+  if (dc.getParentASTContext().getLangOpts().MSVCCompat)
+    classification.ignoreDiscardedVarExprStmts(ac.getBody());
 
   // Mark all variables uninitialized at the entry.
   const CFGBlock &entry = cfg.getEntry();

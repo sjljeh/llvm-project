@@ -1,0 +1,163 @@
+// Verify MSVC /W3 /WX parity for inline infinite recursion, MSVC declspecs,
+// variadic __fastcall, C same-width constant conversions, SEH __except filter
+// CFG modeling, SIMD self-merge initialization, and discarded variable
+// expression statements: zero false positives AND zero false negatives.
+
+// 1. MSVC-silent cases must compile cleanly under /W3 /WX.
+// RUN: %clang_cl -m64 /TC /W3 /WX /Zs -- %s
+// RUN: %clang_cl -m32 /TC /W3 /WX /Zs -- %s
+// RUN: %clang_cl -m64 /TP /W3 /WX /Zs -- %s
+// RUN: %clang_cl -m64 /TC /W3 /WX /wd4305 /DNEG_C_OVERFLOW /Zs -- %s
+
+// 2. Genuine violations (zero false negatives) must still diagnose under /W3 /WX.
+// RUN: not %clang_cl -m64 /TP /W3 /WX /DNEG_CALLED_INLINE_REC /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-REC %s
+// RUN: not %clang_cl -m64 /TP /W3 /WX /DNEG_DLLEXPORT_INLINE_REC /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-REC %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_NONINLINE_REC /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-REC %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SPECTRE_BAD /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-SPECTRE %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_GUARD_BAD /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-GUARD %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_C_OVERFLOW /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-CONV %s
+// RUN: not %clang_cl -m64 /TP /W3 /WX /DNEG_CPP_CHAR255 /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-CONV %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SIMD_UNINIT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SCALAR_SELFINIT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_REAL_UNINIT_CAST /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_REAL_UNINIT_CALL /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
+
+// ERR-REC: all paths through this function will call itself
+// ERR-SPECTRE: __declspec attribute 'spectre' is not supported
+// ERR-GUARD: 'guard' attribute argument not supported: 'bogus'
+// ERR-CONV: implicit conversion from 'int' to
+// ERR-UNINIT: is uninitialized when used
+
+// Uncalled inline infinite recursion (e.g. header wrappers) must not warn.
+static __inline int uncalled_inline_rec(int x) { return uncalled_inline_rec(x); }
+#ifdef __cplusplus
+inline int uncalled_cpp_inline_rec(int x) { return uncalled_cpp_inline_rec(x); }
+#endif
+
+// Supported MSVC declspecs and variadic __fastcall.
+__declspec(spectre(nomitigation)) int test_spectre(int x) { return x + 1; }
+__declspec(guard(suppress)) int test_guard_suppress(int x) { return x + 1; }
+int __fastcall test_varargs_fastcall(const char *fmt, ...);
+
+// In C mode, same-width positive literals assigned to signed char/short do not
+// warn under MSVC /W3.
+#ifndef __cplusplus
+char c_128 = 128;
+char c_255 = 255;
+short s_32768 = 32768;
+short s_65535 = 65535;
+void test_c_same_width_const(void) {
+  char lc = 200;
+  short ls = 40000;
+  (void)lc;
+  (void)ls;
+}
+#endif
+
+// SEH __except filter initializes variable used in handler block.
+unsigned long _exception_code(void);
+unsigned long test_seh_filter_init(volatile int *p) {
+  unsigned long code;
+  __try {
+    *p = 1;
+    return 0;
+  } __except (code = _exception_code(), 1) {
+    return code;
+  }
+}
+
+// SIMD vector self-initialization and self-assignment lane merge idioms.
+typedef double v2df __attribute__((__vector_size__(16)));
+v2df merge_lane(v2df dst, double x);
+
+v2df test_simd_self_init(double x) {
+  v2df d = merge_lane(d, x);
+  return d;
+}
+
+v2df test_simd_self_assign(double x) {
+  v2df d;
+  d = merge_lane(d, x);
+  return d;
+}
+
+// Discarded variable expression statements (like UNREFERENCED_PARAMETER).
+int test_discarded_expr_stmts(int cond) {
+  int wow64;
+  int second_page_offset;
+  int branch_var;
+  (int)wow64;
+  second_page_offset;
+  if (cond)
+    (int)branch_var;
+  return cond;
+}
+
+// Negative (must-warn) test cases:
+#ifdef NEG_CALLED_INLINE_REC
+inline int called_inline_rec(int x) { return called_inline_rec(x); }
+int call_it(int x) { return called_inline_rec(x); }
+#endif
+
+#ifdef NEG_DLLEXPORT_INLINE_REC
+__declspec(dllexport) inline int exported_inline_rec(int x) {
+  return exported_inline_rec(x);
+}
+#endif
+
+#ifdef NEG_NONINLINE_REC
+int noninline_rec(int x) { return noninline_rec(x); }
+#endif
+
+#ifdef NEG_SPECTRE_BAD
+__declspec(spectre(bogus)) int bad_spectre(int x) { return x; }
+#endif
+
+#ifdef NEG_GUARD_BAD
+__declspec(guard(bogus)) int bad_guard(int x) { return x; }
+#endif
+
+#ifdef NEG_C_OVERFLOW
+void neg_c_overflow(void) {
+  char c = 256;
+  unsigned short u = 0x10000;
+  (void)c;
+  (void)u;
+}
+#endif
+
+#ifdef NEG_CPP_CHAR255
+void neg_cpp_char255(void) {
+  char c = 255;
+  (void)c;
+}
+#endif
+
+#ifdef NEG_SIMD_UNINIT
+v2df neg_simd_uninit(void) {
+  v2df d;
+  return d;
+}
+#endif
+
+#ifdef NEG_SCALAR_SELFINIT
+int neg_scalar_selfinit(void) {
+  int x = x + 1;
+  return x;
+}
+#endif
+
+#ifdef NEG_REAL_UNINIT_CAST
+int neg_real_uninit_cast(void) {
+  int a;
+  return (int)a;
+}
+#endif
+
+#ifdef NEG_REAL_UNINIT_CALL
+void sink_int(int x);
+void neg_real_uninit_call(void) {
+  int a;
+  sink_int(a);
+}
+#endif
