@@ -853,7 +853,12 @@ def : DiagGroup<"inline">;
 def : DiagGroup<"invalid-pch">;
 def GNULabelsAsValue : DiagGroup<"gnu-label-as-value">;
 def GNULineMarker : DiagGroup<"gnu-line-marker">;
-def LiteralRange : DiagGroup<"literal-range">;
+def LiteralRangeOverflow : DiagGroup<"literal-range-overflow">;
+def LiteralRangeUnderflow : DiagGroup<"literal-range-underflow">;
+def LiteralRangeCompare : DiagGroup<"literal-range-compare">;
+def LiteralRange : DiagGroup<"literal-range",
+                             [LiteralRangeOverflow, LiteralRangeUnderflow,
+                              LiteralRangeCompare]>;
 def LocalTypeTemplateArgs : DiagGroup<"local-type-template-args",
                                       [CXX98CompatLocalTypeTemplateArgs]>;
 def RangeLoopConstruct : DiagGroup<"range-loop-construct">;
@@ -1212,6 +1217,7 @@ def MethodDuplicate : DiagGroup<"duplicate-method-match">;
 def ObjCCStringFormat : DiagGroup<"cstring-format-directive">;
 def CoveredSwitchDefault : DiagGroup<"covered-switch-default">;
 def SwitchBool     : DiagGroup<"switch-bool">;
+def SwitchConstantCondition : DiagGroup<"switch-constant-condition">;
 def SwitchEnum     : DiagGroup<"switch-enum">;
 def Switch         : DiagGroup<"switch">;
 def ImplicitFallthroughPerFunction :

@@ -38,3 +38,26 @@
 // OVERRIDE-SAME: "-Wno-pointer-sign"
 // OVERRIDE-SAME: "-Werror=unused-function"
 // OVERRIDE-SAME: "-Wpointer-sign"
+
+// Version-gated MSVC C5286/C5287 enum diagnostics in C mode:
+// suppressed for compatibility version < 19.44, enabled for >= 19.44.
+// RUN: %clang_cl /TC /W3 -fms-compatibility-version=19.29 -### -- %s 2>&1 | FileCheck -check-prefix=ENUM-OLD %s
+// RUN: %clang_cl /TC /W3 -fms-compatibility-version=19.33 -### -- %s 2>&1 | FileCheck -check-prefix=ENUM-OLD %s
+// ENUM-OLD: "-Wno-switch-constant-condition"
+// ENUM-OLD-SAME: "-Wno-literal-range-underflow"
+// ENUM-OLD-SAME: "-Wno-literal-range-compare"
+// ENUM-OLD-SAME: "-Wno-implicit-enum-enum-cast"
+// ENUM-OLD-SAME: "-Wno-enum-compare"
+
+// RUN: %clang_cl /TC /W3 -fms-compatibility-version=19.44 -### -- %s 2>&1 | FileCheck -check-prefix=ENUM-NEW %s
+// RUN: %clang_cl /TC /W3 -fms-compatibility-version=19.53 -### -- %s 2>&1 | FileCheck -check-prefix=ENUM-NEW %s
+// ENUM-NEW: "-Wno-switch-constant-condition"
+// ENUM-NEW-NOT: "-Wno-implicit-enum-enum-cast"
+// ENUM-NEW-NOT: "-Wno-enum-compare"
+
+// In C++ mode, MSVC /W3 does not warn on mixed-enum comparisons/arithmetic
+// regardless of toolset version (C5054 is /W4).
+// RUN: %clang_cl /TP /W3 -fms-compatibility-version=19.53 -### -- %s 2>&1 | FileCheck -check-prefix=ENUM-CPP %s
+// ENUM-CPP: "-Wno-enum-compare"
+// ENUM-CPP-SAME: "-Wno-enum-compare-conditional"
+// ENUM-CPP-SAME: "-Wno-deprecated-enum-enum-conversion"

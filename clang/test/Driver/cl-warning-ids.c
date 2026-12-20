@@ -34,6 +34,17 @@
 // WLEVEL4: "-Wvisibility"
 // WLEVEL4-SAME: "-Wpointer-sign"
 
+// RUN: %clang_cl /wd4056 /wd4717 /wd5054 /wd5286 /wd5287 -### -- %s 2>&1 | FileCheck -check-prefix=WD2 %s
+// WD2: "-cc1"
+// WD2-SAME: "-Wno-literal-range-overflow"
+// WD2-SAME: "-Wno-infinite-recursion"
+// WD2-SAME: "-Wno-deprecated-enum-compare"
+// WD2-SAME: "-Wno-deprecated-enum-compare-conditional"
+// WD2-SAME: "-Wno-deprecated-enum-enum-conversion"
+// WD2-SAME: "-Wno-implicit-enum-enum-cast"
+// WD2-SAME: "-Wno-enum-compare-switch"
+// WD2-SAME: "-Wno-enum-compare"
+
 // Unknown warning IDs remain silently accepted.
 // RUN: %clang_cl /wd9999 /we9999 /w19999 -### -- %s 2>&1 | FileCheck -check-prefix=UNKNOWN %s
 // UNKNOWN: "-cc1"

@@ -24,6 +24,7 @@ clang::diagGroupsFromCLWarningID(unsigned CLWarningID) {
   case 4018: return {diag::Group::SignCompare};
   case 4047: return {diag::Group::IntConversion,
                      diag::Group::IncompatiblePointerTypes};
+  case 4056: return {diag::Group::LiteralRangeOverflow};
   case 4057: return {diag::Group::PointerSign};
   case 4068: return {diag::Group::UnknownPragmas};
   case 4090: return {diag::Group::IncompatiblePointerTypesDiscardsQualifiers};
@@ -62,10 +63,17 @@ clang::diagGroupsFromCLWarningID(unsigned CLWarningID) {
   case 4701: return {diag::Group::UninitializedSometimes};
   case 4715: return {diag::Group::ReturnType};
   case 4716: return {diag::Group::ReturnType};
+  case 4717: return {diag::Group::InfiniteRecursion};
   case 4723: return {diag::Group::DivZero};
   case 4838: return {diag::Group::CXX11Narrowing};
   case 4910: return {diag::Group::DllexportExplicitInstantiationDecl};
   case 4996: return {diag::Group::DeprecatedDeclarations};
+  case 5054: return {diag::Group::DeprecatedEnumCompare,
+                     diag::Group::DeprecatedEnumCompareConditional,
+                     diag::Group::DeprecatedEnumEnumConversion};
+  case 5286: return {diag::Group::ImplicitEnumEnumCast,
+                     diag::Group::EnumCompareSwitch};
+  case 5287: return {diag::Group::EnumCompare};
   }
   return {};
 }

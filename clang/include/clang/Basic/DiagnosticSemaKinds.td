@@ -238,14 +238,14 @@ def ext_string_literal_from_predefined : ExtWarn<
   InGroup<MicrosoftStringLiteralFromPredefined>;
 def warn_float_overflow : Warning<
   "magnitude of floating-point constant too large for type %0; maximum is %1">,
-   InGroup<LiteralRange>;
+   InGroup<LiteralRangeOverflow>;
 def warn_float_underflow : Warning<
   "magnitude of floating-point constant too small for type %0; minimum is %1">,
-  InGroup<LiteralRange>;
+  InGroup<LiteralRangeUnderflow>;
 def warn_float_compare_literal : Warning<
   "floating-point comparison is always %select{true|false}0; "
   "constant cannot be represented exactly in type %1">,
-  InGroup<LiteralRange>;
+  InGroup<LiteralRangeCompare>;
 def warn_double_const_requires_fp64 : Warning<
   "double precision constant requires %select{cl_khr_fp64|cl_khr_fp64 and __opencl_c_fp64}0, "
   "casting to single precision">;
@@ -11528,7 +11528,8 @@ def err_duplicate_case_differing_expr : Error<
   "duplicate case value: '%0' and '%1' both equal '%2'">;
 def warn_case_empty_range : Warning<"empty case range specified">;
 def warn_missing_case_for_condition :
-  Warning<"no case matching constant switch condition '%0'">;
+  Warning<"no case matching constant switch condition '%0'">,
+  InGroup<SwitchConstantCondition>;
 def err_loop_attr_conflict : Error<
   "conflicting loop attribute %0">;
 def err_attribute_power_of_two_in_range : Error<

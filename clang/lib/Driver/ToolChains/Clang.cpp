@@ -7033,6 +7033,7 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
             "-Wshift-op-parentheses",
             "-Wno-switch",
             "-Wno-switch-bool",
+            "-Wno-switch-constant-condition",
             "-Wno-misleading-indentation",
             "-Wno-char-subscripts",
             "-Wno-comment",
@@ -7059,9 +7060,43 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
             "-Wno-move",
             "-Wno-range-loop-construct",
             "-Wno-trigraphs",
+            "-Wno-absolute-value",
+            "-Wno-array-bounds",
+            "-Wno-uninitialized-const-pointer",
+            "-Wno-single-bit-bitfield-constant-conversion",
+            "-Wno-cast-calling-convention",
+            "-Wno-main",
+            "-Wno-main-return-type",
+            "-Wno-suspicious-memaccess",
+            "-Wno-literal-range-underflow",
+            "-Wno-literal-range-compare",
+            "-Wno-reinterpret-base-class",
+            "-Wno-implicit-exception-spec-mismatch",
+            "-Wno-missing-prototype-for-cc",
+            "-Wno-strncat-size",
+            "-Wno-alloc-size",
+            "-Wno-string-compare",
+            "-Wno-null-dereference",
+            "-Wno-fortify-source",
+            "-Wno-default-const-init-unsafe",
         };
         for (const char *Flag : MSW3Suppressions)
           CmdArgs.push_back(Flag);
+        if (types::isCXX(InputType)) {
+          // MSVC /W1../W3 does not warn on mixed-enum comparisons or arithmetic
+          // in C++ (C5054 and C4063 are Level 4).
+          CmdArgs.push_back("-Wno-enum-compare");
+          CmdArgs.push_back("-Wno-enum-compare-conditional");
+          CmdArgs.push_back("-Wno-deprecated-enum-enum-conversion");
+        } else {
+          // MSVC introduced C5286 (implicit enum-to-enum conversion) and C5287
+          // (comparing different enum types) in C mode in toolset 19.44.
+          VersionTuple MSVT = TC.computeMSVCVersion(/*D=*/nullptr, Args);
+          if (MSVT.empty() || MSVT < VersionTuple(19, 44)) {
+            CmdArgs.push_back("-Wno-implicit-enum-enum-cast");
+            CmdArgs.push_back("-Wno-enum-compare");
+          }
+        }
       }
     }
   }
