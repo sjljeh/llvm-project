@@ -5629,6 +5629,16 @@ static bool isConvergentIntrinsic(const llvm::Function *F) {
   return F->isConvergent();
 }
 
+static llvm::CallingConv::ID
+getRuntimeCallCC(llvm::FunctionCallee Callee, llvm::CallingConv::ID DefaultCC) {
+  const llvm::Value *V = Callee.getCallee()->stripPointerCasts();
+  if (const auto *GA = dyn_cast<llvm::GlobalAlias>(V))
+    V = GA->getAliaseeObject();
+  if (const auto *Fn = dyn_cast_or_null<llvm::Function>(V))
+    return Fn->getCallingConv();
+  return DefaultCC;
+}
+
 /// Emits a simple call (never an invoke) to the given runtime function.
 llvm::CallInst *CodeGenFunction::EmitRuntimeCall(llvm::FunctionCallee callee,
                                                  ArrayRef<llvm::Value *> args,
@@ -5640,7 +5650,7 @@ llvm::CallInst *CodeGenFunction::EmitRuntimeCall(llvm::FunctionCallee callee,
     addConvergenceControlBundle(BundleList);
 
   llvm::CallInst *call = Builder.CreateCall(callee, args, BundleList, name);
-  call->setCallingConv(getRuntimeCC());
+  call->setCallingConv(getRuntimeCallCC(callee, getRuntimeCC()));
   assert((IsConvergent == call->isConvergent() ||
           (!IsConvergent && !CGM.shouldEmitConvergenceTokens())) &&
          "runtime call convergence doesn't match its declaration");
@@ -5691,16 +5701,17 @@ void CodeGenFunction::EmitNoreturnRuntimeCallOrInvoke(
     llvm::FunctionCallee callee, ArrayRef<llvm::Value *> args) {
   SmallVector<llvm::OperandBundleDef, 1> BundleList =
       getBundlesForFunclet(callee.getCallee());
+  llvm::CallingConv::ID CC = getRuntimeCallCC(callee, getRuntimeCC());
 
   if (getInvokeDest()) {
     llvm::InvokeInst *invoke = Builder.CreateInvoke(
         callee, getUnreachableBlock(), getInvokeDest(), args, BundleList);
     invoke->setDoesNotReturn();
-    invoke->setCallingConv(getRuntimeCC());
+    invoke->setCallingConv(CC);
   } else {
     llvm::CallInst *call = Builder.CreateCall(callee, args, BundleList);
     call->setDoesNotReturn();
-    call->setCallingConv(getRuntimeCC());
+    call->setCallingConv(CC);
     if (MSVCXXNoexcept && !call->doesNotThrow())
       call->setTailCallKind(llvm::CallInst::TCK_NoTail);
     Builder.CreateUnreachable();
@@ -5720,7 +5731,7 @@ CodeGenFunction::EmitRuntimeCallOrInvoke(llvm::FunctionCallee callee,
                                          ArrayRef<llvm::Value *> args,
                                          const Twine &name) {
   llvm::CallBase *call = EmitCallOrInvoke(callee, args, name);
-  call->setCallingConv(getRuntimeCC());
+  call->setCallingConv(getRuntimeCallCC(callee, getRuntimeCC()));
   return call;
 }
 
