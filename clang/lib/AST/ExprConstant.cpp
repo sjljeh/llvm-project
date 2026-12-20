@@ -20615,8 +20615,14 @@ bool IntExprEvaluator::VisitCastExpr(const CastExpr *E) {
         unsigned DestBits = Info.Ctx.getTypeSize(DestType);
         return DestBits >= 32 && DestBits <= Info.Ctx.getTypeSize(SrcType);
       }
-      // Only allow casts of lvalues if they are lossless.
-      return Info.Ctx.getTypeSize(DestType) == Info.Ctx.getTypeSize(SrcType);
+      // Only allow casts of lvalues if they are lossless, or widening in MSVC
+      // compatibility mode (zero-extended in static initializers).
+      uint64_t DestSize = Info.Ctx.getTypeSize(DestType);
+      uint64_t SrcSize = Info.Ctx.getTypeSize(SrcType);
+      if (DestSize == SrcSize)
+        return true;
+      return Info.Ctx.getLangOpts().MSVCCompat && Result.isLValue() &&
+             DestSize > SrcSize;
     }
 
     if (Info.Ctx.getLangOpts().CPlusPlus && DestType->isEnumeralType()) {
@@ -20667,11 +20673,13 @@ bool IntExprEvaluator::VisitCastExpr(const CastExpr *E) {
 
     if (LV.getLValueBase()) {
       CCEDiag(E, diag::note_constexpr_has_lvalue) << E->getSourceRange();
-      // Only allow based lvalue casts if they are lossless.
-      // FIXME: Allow a larger integer size than the pointer size, and allow
-      // narrowing back down to pointer width in subsequent integral casts.
+      // Only allow based lvalue casts if they are lossless, or widening in
+      // MSVC compatibility mode (zero-extended in static initializers).
       // FIXME: Check integer type's active bits, not its type size.
-      if (Info.Ctx.getTypeSize(DestType) != Info.Ctx.getTypeSize(SrcType))
+      uint64_t DestSize = Info.Ctx.getTypeSize(DestType);
+      uint64_t SrcSize = Info.Ctx.getTypeSize(SrcType);
+      if (DestSize != SrcSize &&
+          !(Info.Ctx.getLangOpts().MSVCCompat && DestSize > SrcSize))
         return Error(E);
 
       LV.Designator.setInvalid();

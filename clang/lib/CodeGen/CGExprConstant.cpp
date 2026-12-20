@@ -2111,6 +2111,27 @@ llvm::Constant *ConstantEmitter::emitForMemory(CodeGenModule &CGM,
     }
   }
 
+  // LLVM's AsmPrinter rejects widening ptrtoint constant expressions in static
+  // initializers (e.g. a 32-bit pointer cast to a 64-bit integer on i386 MSVC).
+  // Lower them to a packed struct containing a pointer-sized ptrtoint plus zero
+  // padding bytes in target endian order.
+  if (auto *CE = dyn_cast<llvm::ConstantExpr>(C);
+      CE && CE->getOpcode() == llvm::Instruction::PtrToInt) {
+    llvm::Constant *PtrOp = CE->getOperand(0);
+    const llvm::DataLayout &DL = CGM.getDataLayout();
+    uint64_t DestBytes = DL.getTypeAllocSize(CE->getType()).getFixedValue();
+    uint64_t PtrBytes = DL.getTypeAllocSize(PtrOp->getType()).getFixedValue();
+    if (DestBytes > PtrBytes) {
+      llvm::Type *IntPtrTy = DL.getIntPtrType(PtrOp->getType());
+      llvm::Constant *Low = llvm::ConstantExpr::getPtrToInt(PtrOp, IntPtrTy);
+      llvm::Constant *Pad = llvm::ConstantAggregateZero::get(
+          llvm::ArrayType::get(CGM.Int8Ty, DestBytes - PtrBytes));
+      llvm::Constant *Elts[2] = {DL.isBigEndian() ? Pad : Low,
+                                 DL.isBigEndian() ? Low : Pad};
+      return llvm::ConstantStruct::getAnon(Elts, /*Packed=*/true);
+    }
+  }
+
   if (destType->isConstantMatrixType() &&
       isMatrixRowMajor(CGM.getLangOpts(), destType)) {
     const auto *MT = destType->castAs<ConstantMatrixType>();
