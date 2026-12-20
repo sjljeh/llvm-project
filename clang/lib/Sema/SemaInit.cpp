@@ -7799,7 +7799,7 @@ void Sema::checkInitializerLifetime(const InitializedEntity &Entity,
 static void DiagnoseNarrowingInInitList(Sema &S,
                                         const ImplicitConversionSequence &ICS,
                                         QualType PreNarrowingType,
-                                        QualType EntityType,
+                                        const InitializedEntity &Entity,
                                         const Expr *PostInit);
 
 static void CheckC23ConstexprInitConversion(Sema &S, QualType FromType,
@@ -8464,7 +8464,7 @@ ExprResult InitializationSequence::Perform(Sema &S,
 
       if (Step->Kind == SK_ConversionSequenceNoNarrowing &&
           S.getLangOpts().CPlusPlus)
-        DiagnoseNarrowingInInitList(S, *Step->ICS, SourceType, Entity.getType(),
+        DiagnoseNarrowingInInitList(S, *Step->ICS, SourceType, Entity,
                                     CurInit.get());
 
       break;
@@ -9996,11 +9996,33 @@ static NarrowingKind getNarrowingKindWithEmbedExpanded(
   return NK_Not_Narrowing;
 }
 
+static bool isMSAggregateVarInit(const InitializedEntity &Entity) {
+  auto Kind = Entity.getKind();
+  if (Kind != InitializedEntity::EK_Member &&
+      Kind != InitializedEntity::EK_ArrayElement)
+    return false;
+  for (const InitializedEntity *Cur = Entity.getParent(); Cur;
+       Cur = Cur->getParent()) {
+    switch (Cur->getKind()) {
+    case InitializedEntity::EK_Variable:
+      return true;
+    case InitializedEntity::EK_Member:
+    case InitializedEntity::EK_ArrayElement:
+    case InitializedEntity::EK_Base:
+      break;
+    default:
+      return false;
+    }
+  }
+  return false;
+}
+
 static void DiagnoseNarrowingInInitList(Sema &S,
                                         const ImplicitConversionSequence &ICS,
                                         QualType PreNarrowingType,
-                                        QualType EntityType,
+                                        const InitializedEntity &Entity,
                                         const Expr *PostInit) {
+  QualType EntityType = Entity.getType();
   const StandardConversionSequence *SCS = nullptr;
   switch (ICS.getKind()) {
   case ImplicitConversionSequence::StandardConversion:
@@ -10017,13 +10039,20 @@ static void DiagnoseNarrowingInInitList(Sema &S,
   }
 
   auto MakeDiag = [&](bool IsConstRef, unsigned DefaultDiagID,
-                      unsigned ConstRefDiagID, unsigned WarnDiagID) {
+                      unsigned ConstRefDiagID, unsigned MSWarnDiagID,
+                      unsigned WarnDiagID) {
     unsigned DiagID;
     auto &L = S.getLangOpts();
     if (L.CPlusPlus11 && !L.HLSL &&
-        (!L.MicrosoftExt || L.isCompatibleWithMSVC(LangOptions::MSVC2015)))
-      DiagID = IsConstRef ? ConstRefDiagID : DefaultDiagID;
-    else
+        (!L.MicrosoftExt || L.isCompatibleWithMSVC(LangOptions::MSVC2015))) {
+      // MSVC diagnoses narrowing inside aggregate/array variable
+      // list-initialization as warning C4838 rather than hard error C2397.
+      if (L.MSVCCompat && !S.isSFINAEContext() && !IsConstRef &&
+          isMSAggregateVarInit(Entity))
+        DiagID = MSWarnDiagID;
+      else
+        DiagID = IsConstRef ? ConstRefDiagID : DefaultDiagID;
+    } else
       DiagID = WarnDiagID;
     return S.Diag(PostInit->getBeginLoc(), DiagID)
            << PostInit->getSourceRange();
@@ -10046,6 +10075,7 @@ static void DiagnoseNarrowingInInitList(Sema &S,
     QualType T = EntityType.getNonReferenceType();
     MakeDiag(T != EntityType, diag::ext_init_list_type_narrowing,
              diag::ext_init_list_type_narrowing_const_reference,
+             diag::warn_ms_init_list_type_narrowing,
              diag::warn_init_list_type_narrowing)
         << PreNarrowingType.getLocalUnqualifiedType()
         << T.getLocalUnqualifiedType();
@@ -10057,6 +10087,7 @@ static void DiagnoseNarrowingInInitList(Sema &S,
     MakeDiag(EntityType.getNonReferenceType() != EntityType,
              diag::ext_init_list_constant_narrowing,
              diag::ext_init_list_constant_narrowing_const_reference,
+             diag::warn_ms_init_list_constant_narrowing,
              diag::warn_init_list_constant_narrowing)
         << ConstantValue.getAsString(S.getASTContext(), ConstantType)
         << EntityType.getNonReferenceType().getLocalUnqualifiedType();
@@ -10068,6 +10099,7 @@ static void DiagnoseNarrowingInInitList(Sema &S,
     MakeDiag(EntityType.getNonReferenceType() != EntityType,
              diag::ext_init_list_variable_narrowing,
              diag::ext_init_list_variable_narrowing_const_reference,
+             diag::warn_ms_init_list_variable_narrowing,
              diag::warn_init_list_variable_narrowing)
         << PreNarrowingType.getLocalUnqualifiedType()
         << EntityType.getNonReferenceType().getLocalUnqualifiedType();

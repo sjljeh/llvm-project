@@ -1,0 +1,81 @@
+// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -fms-extensions -fms-compatibility -fms-compatibility-version=19.33 -std=c++17 -fsyntax-only -verify=ms %s
+// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -fms-extensions -fms-compatibility -fms-compatibility-version=19.33 -std=c++17 -Wno-c++11-narrowing -Wno-constant-conversion -Wno-literal-conversion -fsyntax-only -verify=nowarn %s
+// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++17 -fsyntax-only -verify=std %s
+
+struct Buffers {
+  const char *p;
+  unsigned long long sz;
+};
+struct SmallRect {
+  short x;
+  short y;
+};
+struct Outer {
+  SmallRect r;
+  unsigned long flags;
+};
+struct NonAgg {
+  short s;
+  NonAgg(short x) : s(x) {}
+};
+
+// Aggregate and array variable list-initialization: warning in MSVCCompat
+// (matching MSVC C4838), suppressible via -Wno-c++11-narrowing (/wd4838).
+void test_aggregate_vars(const char *drive, int a, int b, double d) {
+  Buffers bufs = { drive, drive ? 3 : 0 };
+  // ms-warning@-1 {{non-constant-expression cannot be narrowed from type 'int' to 'unsigned long long'}} ms-note@-1 {{insert an explicit cast}}
+  // std-error@-2 {{non-constant-expression cannot be narrowed from type 'int' to 'unsigned long long'}} std-note@-2 {{insert an explicit cast}}
+
+  SmallRect sr = { a, b };
+  // ms-warning@-1 2 {{non-constant-expression cannot be narrowed from type 'int' to 'short'}} ms-note@-1 2 {{insert an explicit cast}}
+  // std-error@-2 2 {{non-constant-expression cannot be narrowed from type 'int' to 'short'}} std-note@-2 2 {{insert an explicit cast}}
+
+  char c[] = { 255, 0 };
+  // ms-warning@-1 {{constant expression evaluates to 255 which cannot be narrowed to type 'char'}} ms-note@-1 {{insert an explicit cast}}
+  // ms-warning@-2 {{implicit conversion from 'int' to 'char' changes value from 255 to -1}}
+  // std-error@-3 {{constant expression evaluates to 255 which cannot be narrowed to type 'char'}} std-note@-3 {{insert an explicit cast}}
+  // std-warning@-4 {{implicit conversion from 'int' to 'char' changes value from 255 to -1}}
+
+  unsigned long u[] = { -1 };
+  // ms-warning@-1 {{constant expression evaluates to -1 which cannot be narrowed to type 'unsigned long'}} ms-note@-1 {{insert an explicit cast}}
+  // std-error@-2 {{constant expression evaluates to -1 which cannot be narrowed to type 'unsigned long'}} std-note@-2 {{insert an explicit cast}}
+
+  Outer o = { { a, b }, -1 };
+  // ms-warning@-1 2 {{non-constant-expression cannot be narrowed from type 'int' to 'short'}} ms-note@-1 2 {{insert an explicit cast}}
+  // ms-warning@-2 {{constant expression evaluates to -1 which cannot be narrowed to type 'unsigned long'}} ms-note@-2 {{insert an explicit cast}}
+  // std-error@-3 2 {{non-constant-expression cannot be narrowed from type 'int' to 'short'}} std-note@-3 2 {{insert an explicit cast}}
+  // std-error@-4 {{constant expression evaluates to -1 which cannot be narrowed to type 'unsigned long'}} std-note@-4 {{insert an explicit cast}}
+
+  int f_arr[] = { d, 1.5 };
+  // ms-warning@-1 2 {{type 'double' cannot be narrowed to 'int'}} ms-note@-1 2 {{insert an explicit cast}}
+  // ms-warning@-2 {{implicit conversion from 'double' to 'int' changes value from 1.5 to 1}}
+  // std-error@-3 2 {{type 'double' cannot be narrowed to 'int'}} std-note@-3 2 {{insert an explicit cast}}
+  // std-warning@-4 {{implicit conversion from 'double' to 'int' changes value from 1.5 to 1}}
+
+  (void)bufs; (void)sr; (void)c; (void)u; (void)o; (void)f_arr;
+}
+
+// Non-aggregate / scalar / temporary / ctor narrowing remains an error
+// (matching MSVC C2397 / C2398), unless -Wno-c++11-narrowing is passed.
+void test_non_aggregate_errors(int a, double d) {
+  short x = { a };
+  // ms-error@-1 {{non-constant-expression cannot be narrowed from type 'int' to 'short'}} ms-note@-1 {{insert an explicit cast}}
+  // std-error@-2 {{non-constant-expression cannot be narrowed from type 'int' to 'short'}} std-note@-2 {{insert an explicit cast}}
+
+  int y = { d };
+  // ms-error@-1 {{type 'double' cannot be narrowed to 'int'}} ms-note@-1 {{insert an explicit cast}}
+  // std-error@-2 {{type 'double' cannot be narrowed to 'int'}} std-note@-2 {{insert an explicit cast}}
+
+  NonAgg n = { a };
+  // ms-error@-1 {{non-constant-expression cannot be narrowed from type 'int' to 'short'}} ms-note@-1 {{insert an explicit cast}}
+  // std-error@-2 {{non-constant-expression cannot be narrowed from type 'int' to 'short'}} std-note@-2 {{insert an explicit cast}}
+
+  (void)x; (void)y; (void)n;
+}
+
+// SFINAE narrowing must still fail.
+template <class T> auto check_narrow(int) -> decltype(T{-1}, char());
+template <class T> int check_narrow(...);
+static_assert(sizeof(check_narrow<unsigned>(0)) == sizeof(int), "");
+
+// nowarn-no-diagnostics
