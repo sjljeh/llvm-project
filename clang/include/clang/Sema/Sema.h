@@ -706,9 +706,19 @@ enum class AssignConvertType {
   IncompatiblePointer,
 
   /// MSCompatibleVoidPtrPtr - Under -fms-compatibility in C mode, the
-  /// assignment converts T** to void** (or const void**) as a Microsoft
+  /// assignment converts multi-level T**..* to void**..* as a Microsoft
   /// extension.
   MSCompatibleVoidPtrPtr,
+
+  /// MSCompatibleSameWidthIntPtr - Under -fms-compatibility in C mode, the
+  /// assignment converts between pointers to same-width int/long types
+  /// (MSVC C4057).
+  MSCompatibleSameWidthIntPtr,
+
+  /// MSCompatibleFunctionPointer - Under -fms-compatibility in C mode, the
+  /// assignment converts between C function pointers differing only in
+  /// non-void->void return type or void*<->object-pointer parameters.
+  MSCompatibleFunctionPointer,
 
   /// IncompatibleFunctionPointer - The assignment is between two function
   /// pointers types that are not compatible, but we accept them as an

@@ -9370,7 +9370,7 @@ def ext_typecheck_convert_incompatible_pointer_sign : ExtWarn<
   "|%diff{casting $ to type $|casting between types}0,1}2"
   " converts between pointers to integer types %select{with different sign|"
   "where one is of the unique plain 'char' type and the other is not}3">,
-  InGroup<DiagGroup<"pointer-sign">>;
+  InGroup<PointerSign>;
 def err_typecheck_convert_incompatible_pointer_sign :
   Error<ext_typecheck_convert_incompatible_pointer_sign.Summary>;
 def ext_typecheck_convert_incompatible_pointer : ExtWarn<
@@ -9391,7 +9391,7 @@ def ext_typecheck_convert_incompatible_pointer : ExtWarn<
   "; remove *|"
   "; remove &}3">,
   InGroup<IncompatiblePointerTypes>, DefaultError;
-def ext_ms_typecheck_convert_pointer_to_void_pointer : ExtWarn<
+def ext_ms_typecheck_convert_pointer_to_void_pointer : Extension<
   "implicit conversion "
   "%select{%diff{assigning to $ from $|assigning to different types}0,1"
   "|%diff{passing $ to parameter of type $|"
@@ -9406,6 +9406,35 @@ def ext_ms_typecheck_convert_pointer_to_void_pointer : ExtWarn<
   "|%diff{casting $ to type $|casting between types}0,1}2"
   " is a Microsoft extension">,
   InGroup<MicrosoftCast>;
+def ext_ms_typecheck_convert_incompatible_function_pointer : Extension<
+  "implicit function pointer conversion "
+  "%select{%diff{assigning to $ from $|assigning to different types}0,1"
+  "|%diff{passing $ to parameter of type $|"
+  "passing to parameter of different type}0,1"
+  "|%diff{returning $ from a function with result type $|"
+  "returning from function with different return type}0,1"
+  "|%diff{converting $ to type $|converting between types}0,1"
+  "|%diff{initializing $ with an expression of type $|"
+  "initializing with expression of different type}0,1"
+  "|%diff{sending $ to parameter of type $|"
+  "sending to parameter of different type}0,1"
+  "|%diff{casting $ to type $|casting between types}0,1}2"
+  " is a Microsoft extension">,
+  InGroup<MicrosoftCast>;
+def ext_ms_typecheck_convert_pointer_same_width_int : ExtWarn<
+  "%select{%diff{assigning to $ from $|assigning to different types}0,1"
+  "|%diff{passing $ to parameter of type $|"
+  "passing to parameter of different type}0,1"
+  "|%diff{returning $ from a function with result type $|"
+  "returning from function with different return type}0,1"
+  "|%diff{converting $ to type $|converting between types}0,1"
+  "|%diff{initializing $ with an expression of type $|"
+  "initializing with expression of different type}0,1"
+  "|%diff{sending $ to parameter of type $|"
+  "sending to parameter of different type}0,1"
+  "|%diff{casting $ to type $|casting between types}0,1}2"
+  " converts between pointers to same-width integer types">,
+  InGroup<PointerSign>;
 def err_typecheck_convert_incompatible_pointer : Error<
   "incompatible pointer types "
   "%select{%diff{assigning to $ from $|assigning to different types}0,1"

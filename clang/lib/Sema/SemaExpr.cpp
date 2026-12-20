@@ -9689,6 +9689,103 @@ bool Sema::IsInvalidSMECallConversion(QualType FromType, QualType ToType) {
   return FromAttributes != ToAttributes;
 }
 
+static bool isMSCompatibleIntLongType(const ASTContext &Ctx, const Type *LT,
+                                      const Type *RT) {
+  const auto *LBT = dyn_cast<BuiltinType>(LT);
+  const auto *RBT = dyn_cast<BuiltinType>(RT);
+  if (!LBT || !RBT)
+    return false;
+  auto IsIntOrLong = [](BuiltinType::Kind K) {
+    return K == BuiltinType::Int || K == BuiltinType::UInt ||
+           K == BuiltinType::Long || K == BuiltinType::ULong;
+  };
+  return IsIntOrLong(LBT->getKind()) && IsIntOrLong(RBT->getKind()) &&
+         Ctx.getTypeSize(LBT) == Ctx.getTypeSize(RBT);
+}
+
+static bool isMSCompatibleCFunctionPointer(Sema &S, const FunctionType *LFT,
+                                           const FunctionType *RFT,
+                                           bool &OnlyIntLongReturnDiff) {
+  OnlyIntLongReturnDiff = false;
+  const auto *LFPT = dyn_cast<FunctionProtoType>(LFT);
+  const auto *RFPT = dyn_cast<FunctionProtoType>(RFT);
+
+  // Verify calling convention and ExtInfo compatibility.
+  QualType NormL = QualType(LFT, 0);
+  QualType NormR;
+  if (LFPT && RFPT) {
+    if (LFPT->isVariadic() != RFPT->isVariadic() ||
+        LFPT->getNumParams() != RFPT->getNumParams())
+      return false;
+    NormR = S.Context.getFunctionType(
+        LFPT->getReturnType(), LFPT->getParamTypes(), RFPT->getExtProtoInfo());
+  } else if (LFPT) {
+    FunctionProtoType::ExtProtoInfo EPI;
+    EPI.ExtInfo = RFT->getExtInfo();
+    NormR = S.Context.getFunctionType(LFPT->getReturnType(),
+                                      LFPT->getParamTypes(), EPI);
+  } else if (RFPT) {
+    FunctionProtoType::ExtProtoInfo EPI;
+    EPI.ExtInfo = LFT->getExtInfo();
+    NormL = S.Context.getFunctionType(RFPT->getReturnType(),
+                                      RFPT->getParamTypes(), EPI);
+    NormR = QualType(RFT, 0);
+  } else {
+    NormR = S.Context.getFunctionNoProtoType(LFT->getReturnType(),
+                                             RFT->getExtInfo());
+  }
+  if (!S.Context.hasSameUnqualifiedType(NormR, NormL) &&
+      !S.Context.isFunctionConversion(NormR, NormL))
+    return false;
+
+  // Check return type compatibility:
+  // MSVC C mode allows non-void -> void return conversion silently, and
+  // same-width int/long return conversion as C4057 (-Wpointer-sign).
+  QualType LRet = LFT->getReturnType();
+  QualType RRet = RFT->getReturnType();
+  bool IntLongRet = false;
+  bool VoidRetConv = false;
+  if (!S.Context.typesAreCompatible(LRet, RRet)) {
+    if (LRet->isVoidType()) {
+      VoidRetConv = true;
+    } else if (isMSCompatibleIntLongType(S.Context,
+                                         LRet.getCanonicalType().getTypePtr(),
+                                         RRet.getCanonicalType().getTypePtr())) {
+      IntLongRet = true;
+    } else {
+      return false;
+    }
+  }
+
+  // Check parameter compatibility if both have prototypes:
+  // MSVC C mode allows void* <-> object-or-incomplete pointer parameters
+  // (including void* <-> void**) silently.
+  bool ParamVoidPtrConv = false;
+  if (LFPT && RFPT) {
+    for (unsigned I = 0, E = LFPT->getNumParams(); I != E; ++I) {
+      QualType LP = LFPT->getParamType(I).getUnqualifiedType();
+      QualType RP = RFPT->getParamType(I).getUnqualifiedType();
+      if (S.Context.typesAreCompatible(LP, RP))
+        continue;
+      if (const auto *LPtr = LP->getAs<PointerType>(),
+                     *RPtr = RP->getAs<PointerType>();
+          LPtr && RPtr) {
+        QualType LPtee = LPtr->getPointeeType();
+        QualType RPtee = RPtr->getPointeeType();
+        if ((LPtee->isVoidType() && RPtee->isIncompleteOrObjectType()) ||
+            (RPtee->isVoidType() && LPtee->isIncompleteOrObjectType())) {
+          ParamVoidPtrConv = true;
+          continue;
+        }
+      }
+      return false;
+    }
+  }
+
+  OnlyIntLongReturnDiff = IntLongRet && !VoidRetConv && !ParamVoidPtrConv;
+  return true;
+}
+
 // checkPointerTypesForAssignment - This is a very tricky routine (despite
 // being closely modeled after the C99 spec:-). The odd characteristic of this
 // routine is it effectively iqnores the qualifiers on the top level pointee.
@@ -9830,19 +9927,68 @@ static AssignConvertType checkPointerTypesForAssignment(Sema &S,
       return AssignConvertType::IncompatiblePointerSign;
     }
 
-    // Under MSVC compatibility in C mode, allow implicit conversion from
-    // 'T **' to 'void **' when 'T' is an object or incomplete type and inner
-    // pointee qualifiers are preserved (common in WDK out-parameter APIs).
-    if (S.getLangOpts().MSVCCompat && !S.getLangOpts().CPlusPlus &&
-        isa<PointerType>(lhptee) && isa<PointerType>(rhptee)) {
-      QualType LInner = cast<PointerType>(lhptee)->getPointeeType();
-      QualType RInner = cast<PointerType>(rhptee)->getPointeeType();
-      if (LInner->isVoidType() && RInner->isIncompleteOrObjectType() &&
-          LInner.getQualifiers().compatiblyIncludes(RInner.getQualifiers(),
-                                                    S.getASTContext()))
-        return ConvTy == AssignConvertType::Compatible
-                   ? AssignConvertType::MSCompatibleVoidPtrPtr
-                   : ConvTy;
+    // Under MSVC compatibility in C mode, match MSVC's C pointer and
+    // function-pointer compatibility rules:
+    if (S.getLangOpts().MSVCCompat && !S.getLangOpts().CPlusPlus) {
+      // 1. Same-width int/unsigned int <-> long/unsigned long pointers
+      // (including multi-level, e.g. int** <-> long**): MSVC emits only
+      // Level 4 C4057 (-Wpointer-sign), silent at /W3.
+      {
+        const Type *LB = lhptee;
+        const Type *RB = rhptee;
+        bool AddrSpaceOk = true;
+        while (isa<PointerType>(LB) && isa<PointerType>(RB)) {
+          Qualifiers LQ, RQ;
+          std::tie(LB, LQ) = cast<PointerType>(LB)->getPointeeType().split().asPair();
+          std::tie(RB, RQ) = cast<PointerType>(RB)->getPointeeType().split().asPair();
+          if (LQ.getAddressSpace() != RQ.getAddressSpace()) {
+            AddrSpaceOk = false;
+            break;
+          }
+        }
+        if (AddrSpaceOk && isMSCompatibleIntLongType(S.Context, LB, RB)) {
+          if (!S.IsAssignConvertCompatible(ConvTy))
+            return ConvTy;
+          return AssignConvertType::MSCompatibleSameWidthIntPtr;
+        }
+      }
+
+      // 2. Multi-level 'T *...*' -> 'void *...*' when 'T' is an object or
+      // incomplete type (e.g. PKPRCB volatile * -> PVOID volatile *,
+      // const T ** -> void **, T *** -> void ***): MSVC accepts silently
+      // even at /W4.
+      if (isa<PointerType>(lhptee) && isa<PointerType>(rhptee)) {
+        QualType LInner = cast<PointerType>(lhptee)->getPointeeType();
+        QualType RInner = cast<PointerType>(rhptee)->getPointeeType();
+        bool AddrSpaceOk = LInner.getAddressSpace() == RInner.getAddressSpace();
+        while (AddrSpaceOk && LInner->isPointerType() &&
+               RInner->isPointerType()) {
+          LInner = LInner->getPointeeType();
+          RInner = RInner->getPointeeType();
+          AddrSpaceOk = LInner.getAddressSpace() == RInner.getAddressSpace();
+        }
+        if (AddrSpaceOk && LInner->isVoidType() &&
+            RInner->isIncompleteOrObjectType())
+          return ConvTy == AssignConvertType::Compatible
+                     ? AssignConvertType::MSCompatibleVoidPtrPtr
+                     : ConvTy;
+      }
+
+      // 3. C function-pointer compatibility: non-void -> void return types,
+      // same-width int/long return types, and void* <-> object-pointer
+      // parameter conversions.
+      if (const auto *LFT = dyn_cast<FunctionType>(lhptee),
+                     *RFT = dyn_cast<FunctionType>(rhptee);
+          LFT && RFT) {
+        bool OnlyIntLongRet = false;
+        if (isMSCompatibleCFunctionPointer(S, LFT, RFT, OnlyIntLongRet)) {
+          if (ConvTy != AssignConvertType::Compatible)
+            return ConvTy;
+          return OnlyIntLongRet
+                     ? AssignConvertType::MSCompatibleSameWidthIntPtr
+                     : AssignConvertType::MSCompatibleFunctionPointer;
+        }
+      }
     }
 
     // If we are a multi-level pointer, it's possible that our issue is simply
@@ -18307,6 +18453,12 @@ bool Sema::DiagnoseAssignmentResult(AssignConvertType ConvTy,
     break;
   case AssignConvertType::MSCompatibleVoidPtrPtr:
     DiagKind = diag::ext_ms_typecheck_convert_pointer_to_void_pointer;
+    break;
+  case AssignConvertType::MSCompatibleSameWidthIntPtr:
+    DiagKind = diag::ext_ms_typecheck_convert_pointer_same_width_int;
+    break;
+  case AssignConvertType::MSCompatibleFunctionPointer:
+    DiagKind = diag::ext_ms_typecheck_convert_incompatible_function_pointer;
     break;
   case AssignConvertType::IncompatiblePointer:
     if (Action == AssignmentAction::Passing_CFAudited) {

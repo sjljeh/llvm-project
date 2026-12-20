@@ -19547,6 +19547,19 @@ CreateNewDecl:
         PushOnScopeChains(New, EnclosingScope, /* AddToContext = */ false);
   } else if (Name) {
     S = getNonFieldDeclScope(S);
+    // In C under MSVC compatibility, forward tag references in function
+    // prototype scope (e.g. `void f(struct S *);`) are promoted to the
+    // enclosing scope so subsequent declarations/definitions of `struct S`
+    // refer to the same tag type, matching MSVC (C4115).
+    if (!getLangOpts().CPlusPlus && getLangOpts().MSVCCompat &&
+        TUK == TagUseKind::Reference && !PrevDecl &&
+        S->isFunctionPrototypeScope()) {
+      Scope *TargetScope = S;
+      while (TargetScope && TargetScope->isFunctionPrototypeScope())
+        TargetScope = getNonFieldDeclScope(TargetScope->getParent());
+      if (TargetScope)
+        S = TargetScope;
+    }
     PushOnScopeChains(New, S, true);
   } else {
     CurContext->addDecl(New);

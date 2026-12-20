@@ -1020,6 +1020,7 @@ def ReturnStdMove : DiagGroup<"return-std-move">;
 
 def GNUPointerArith : DiagGroup<"gnu-pointer-arith">;
 def PointerArith : DiagGroup<"pointer-arith", [GNUPointerArith]>;
+def PointerSign : DiagGroup<"pointer-sign">;
 
 def PoundWarning : DiagGroup<"#warnings">;
 def PoundPragmaMessage : DiagGroup<"#pragma-messages">,

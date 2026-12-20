@@ -2638,6 +2638,8 @@ static bool IsStandardConversion(Sema &S, Expr* From, QualType ToType,
   case AssignConvertType::CompatiblePointerDiscardsQualifiers:
   case AssignConvertType::IncompatiblePointer:
   case AssignConvertType::MSCompatibleVoidPtrPtr:
+  case AssignConvertType::MSCompatibleSameWidthIntPtr:
+  case AssignConvertType::MSCompatibleFunctionPointer:
   case AssignConvertType::IncompatiblePointerSign:
     SecondConv = ICK_Incompatible_Pointer_Conversion;
     break;
