@@ -710,9 +710,29 @@ public:
 };
 } // namespace
 
+static std::optional<std::pair<unsigned, int>>
+lookupWinArm32TrapPseudo(StringRef Mnemonic) {
+  // Returns {ThumbUDFImm, ArmUDFImm} (-1 if Thumb-only), matching armasm.exe.
+  if (Mnemonic.equals_insensitive("__debugbreak"))
+    return std::make_pair(0xfeu, 1);
+  if (Mnemonic.equals_insensitive("__debugservice"))
+    return std::make_pair(0xfdu, 2);
+  if (Mnemonic.equals_insensitive("__assertfail"))
+    return std::make_pair(0xfcu, 3);
+  if (Mnemonic.equals_insensitive("__fastfail"))
+    return std::make_pair(0xfbu, -1);
+  if (Mnemonic.equals_insensitive("__rdpmccntr64"))
+    return std::make_pair(0xfau, -1);
+  if (Mnemonic.equals_insensitive("__brkdiv0"))
+    return std::make_pair(0xf9u, -1);
+  return std::nullopt;
+}
+
 int64_t ArmAsmParserImpl::measureInstructionSize(StringRef Mnemonic,
                                                  StringRef Operands,
                                                  StringRef LabelForPass1) {
+  if (!Opts.Is64Bit && lookupWinArm32TrapPseudo(Mnemonic))
+    return CurThumbMode ? 2 : 4;
   if (Mnemonic.equals_insensitive("ADRL") ||
       (!Opts.Is64Bit && Mnemonic.equals_insensitive("MOV32")))
     return 8;
@@ -871,12 +891,28 @@ bool ArmAsmParserImpl::parseTargetInstruction(StringRef Label,
             : 4;
   }
 
-  std::string InstText = Mnemonic.lower();
-  if (!RewrittenOps.empty()) {
-    InstText.push_back(' ');
-    InstText.append(RewrittenOps);
+  std::string InstText;
+  if (!Opts.Is64Bit) {
+    if (auto Trap = lookupWinArm32TrapPseudo(Mnemonic)) {
+      if (!RewrittenOps.empty())
+        return emitArmError(2075, "unexpected operand for " + Mnemonic);
+      if (CurThumbMode) {
+        InstText = "udf #" + std::to_string(Trap->first) + "\n";
+      } else {
+        if (Trap->second < 0)
+          return emitArmError(2502, Mnemonic + " is only supported in Thumb mode");
+        InstText = "udf #" + std::to_string(Trap->second) + "\n";
+      }
+    }
   }
-  InstText.push_back('\n');
+  if (InstText.empty()) {
+    InstText = Mnemonic.lower();
+    if (!RewrittenOps.empty()) {
+      InstText.push_back(' ');
+      InstText.append(RewrittenOps);
+    }
+    InstText.push_back('\n');
+  }
 
   // Register the expanded instruction line in SourceMgr so every SMLoc passed
   // into MCTargetAsmParser, MCInst, ConstantPools, and MCFixup remains valid
