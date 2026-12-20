@@ -588,6 +588,9 @@ bool Compiler<Emitter>::VisitCastExpr(const CastExpr *E) {
 
     // FIXME: We can express a series of non-virtual casts as a single
     // GetPtrBasePop op.
+    bool NullOK = E->getType()->isPointerType() &&
+                  !(Ctx.getLangOpts().MSVCCompat &&
+                    E->getCastKind() == CK_UncheckedDerivedToBase);
     QualType CurType = SubExpr->getType();
     for (const CXXBaseSpecifier *B : E->path()) {
       if (B->isVirtual()) {
@@ -596,8 +599,7 @@ bool Compiler<Emitter>::VisitCastExpr(const CastExpr *E) {
         CurType = B->getType();
       } else {
         unsigned DerivedOffset = collectBaseOffset(B->getType(), CurType);
-        if (!this->emitGetPtrBasePop(
-                DerivedOffset, /*NullOK=*/E->getType()->isPointerType(), E))
+        if (!this->emitGetPtrBasePop(DerivedOffset, NullOK, E))
           return false;
         CurType = B->getType();
       }
@@ -796,14 +798,17 @@ bool Compiler<Emitter>::VisitCastExpr(const CastExpr *E) {
     assert(isPtrType(*ToT));
     bool SrcIsVoidPtr = SubExprTy->isVoidPointerType();
     if (FromT == ToT) {
+      bool IsMSVCReinterpret =
+          Ctx.getLangOpts().MSVCCompat && isa<CXXReinterpretCastExpr>(E);
       if (E->getType()->isVoidPointerType() &&
-          !SubExprTy->isFunctionPointerType()) {
+          !SubExprTy->isFunctionPointerType() && !IsMSVCReinterpret) {
         return this->delegate(SubExpr);
       }
 
       if (!this->visit(SubExpr))
         return false;
-      if (!this->emitCheckBitCast(ETy->getPointeeType().getTypePtr(),
+      if (!(IsMSVCReinterpret && FromT == PT_Ptr) &&
+          !this->emitCheckBitCast(ETy->getPointeeType().getTypePtr(),
                                   SrcIsVoidPtr, E))
         return false;
 
@@ -1106,6 +1111,16 @@ bool Compiler<Emitter>::VisitCastExpr(const CastExpr *E) {
     llvm_unreachable("CXXDynamicCastExpr has its own function");
 
   case CK_LValueBitCast:
+    if (Ctx.getLangOpts().MSVCCompat && classify(SubExpr) == PT_Ptr &&
+        classify(E) == PT_Ptr) {
+      if (!this->visit(SubExpr))
+        return false;
+      if (!this->emitCheckLValueBitCast(CastKind::ReinterpretLike, E))
+        return false;
+      if (DiscardResult)
+        return this->emitPopPtr(E);
+      return true;
+    }
     if (!this->emitInvalidCast(CastKind::ReinterpretLike, /*Fatal=*/false, E))
       return false;
     return this->delegate(SubExpr);
@@ -3851,6 +3866,22 @@ bool Compiler<Emitter>::VisitCXXReinterpretCastExpr(
     return this->emitInvalidCast(CastKind::Reinterpret, /*Fatal=*/true, E);
 
   if (FromT == PT_Ptr || ToT == PT_Ptr) {
+    if (Ctx.getLangOpts().MSVCCompat && FromT == PT_Ptr && ToT == PT_Ptr) {
+      if (E->getCastKind() == CK_LValueBitCast && E->isGLValue()) {
+        if (!this->visit(SubExpr))
+          return false;
+        if (!this->emitCheckLValueBitCast(CastKind::Reinterpret, E))
+          return false;
+        if (DiscardResult)
+          return this->emitPopPtr(E);
+        return true;
+      }
+      if (E->getCastKind() == CK_BitCast && E->getType()->isPointerType() &&
+          SubExpr->getType()->isPointerType() &&
+          !E->getType()->isFunctionPointerType() &&
+          !SubExpr->getType()->isFunctionPointerType())
+        return this->VisitCastExpr(E);
+    }
     auto CastKind = isIntegerType(*ToT) ? CastKind::ReinterpretPtrToInt
                                         : CastKind::Reinterpret;
     if (!this->emitInvalidCast(CastKind, /*Fatal=*/false, E))

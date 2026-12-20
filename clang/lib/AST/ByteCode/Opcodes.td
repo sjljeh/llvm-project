@@ -947,6 +947,9 @@ def SideEffect : Opcode {
 def InvalidCast : Opcode {
   let Args = [ArgCastKind, ArgBool];
 }
+def CheckLValueBitCast : Opcode {
+  let Args = [ArgCastKind];
+}
 def DynamicCast : Opcode {
   let Args = [ArgTypePtr, ArgBool];
 }

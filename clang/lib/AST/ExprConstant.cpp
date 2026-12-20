@@ -3263,7 +3263,7 @@ static bool HandleLValueDirectBase(EvalInfo &Info, const Expr *E, LValue &Obj,
   }
 
   Obj.addDecl(Info, E, Base, /*Virtual=*/false);
-  Obj.getLValueOffset() += RL->getBaseClassOffset(Base);
+  Obj.adjustOffset(RL->getBaseClassOffset(Base));
   return true;
 }
 
@@ -8903,7 +8903,15 @@ public:
   }
 
   bool VisitCXXReinterpretCastExpr(const CXXReinterpretCastExpr *E) {
-    if (E->getCastKind() != CK_PointerToIntegral)
+    bool DeferToVisitCast =
+        E->getCastKind() == CK_PointerToIntegral ||
+        (Info.getLangOpts().MSVCCompat &&
+         ((E->getCastKind() == CK_BitCast && E->getType()->isPointerType() &&
+           E->getSubExpr()->getType()->isPointerType() &&
+           !E->getType()->isFunctionPointerType() &&
+           !E->getSubExpr()->getType()->isFunctionPointerType()) ||
+          (E->getCastKind() == CK_LValueBitCast && E->isGLValue())));
+    if (!DeferToVisitCast)
       CCEDiag(E, diag::note_constexpr_invalid_cast)
           << diag::ConstexprInvalidCastKind::Reinterpret;
     return static_cast<Derived*>(this)->VisitCastExpr(E);
@@ -9667,11 +9675,29 @@ public:
       return LValueExprEvaluatorBaseTy::VisitCastExpr(E);
 
     case CK_LValueBitCast:
-      this->CCEDiag(E, diag::note_constexpr_invalid_cast)
-          << diag::ConstexprInvalidCastKind::ThisConversionOrReinterpret
-          << Info.Ctx.getLangOpts().CPlusPlus << E->getSourceRange();
+      if (!Info.getLangOpts().MSVCCompat) {
+        this->CCEDiag(E, diag::note_constexpr_invalid_cast)
+            << diag::ConstexprInvalidCastKind::ThisConversionOrReinterpret
+            << Info.Ctx.getLangOpts().CPlusPlus << E->getSourceRange();
+        if (!Visit(E->getSubExpr()))
+          return false;
+        Result.Designator.setInvalid();
+        return true;
+      }
       if (!Visit(E->getSubExpr()))
         return false;
+      if (Result.Base ||
+          !Info.emitRelaxedDiag(E->getExprLoc(),
+                                diag::note_constexpr_invalid_cast_ptrtoint)) {
+        if (isa<CXXReinterpretCastExpr>(E))
+          this->CCEDiag(E, diag::note_constexpr_invalid_cast)
+              << diag::ConstexprInvalidCastKind::Reinterpret
+              << E->getSourceRange();
+        else
+          this->CCEDiag(E, diag::note_constexpr_invalid_cast)
+              << diag::ConstexprInvalidCastKind::ThisConversionOrReinterpret
+              << Info.Ctx.getLangOpts().CPlusPlus << E->getSourceRange();
+      }
       Result.Designator.setInvalid();
       return true;
 
@@ -10474,7 +10500,16 @@ bool PointerExprEvaluator::VisitCastExpr(const CastExpr *E) {
           << diag::ConstexprInvalidCastKind::ThisConversionOrReinterpret
           << Info.Ctx.getLangOpts().CPlusPlus;
       Result.Designator.setInvalid();
-    } else if (!E->getType()->isVoidPointerType()) {
+    } else if (E->getType()->isVoidPointerType()) {
+      if (isa<CXXReinterpretCastExpr>(E) &&
+          (Result.Base ||
+           !Info.emitRelaxedDiag(E->getExprLoc(),
+                                 diag::note_constexpr_invalid_cast_ptrtoint))) {
+        CCEDiag(E, diag::note_constexpr_invalid_cast)
+            << diag::ConstexprInvalidCastKind::Reinterpret;
+        Result.Designator.setInvalid();
+      }
+    } else {
       // Bitcasts to cv void* are static_casts, not reinterpret_casts, so are
       // permitted in constant expressions in C++11. Bitcasts from cv void* are
       // also static_casts, but we disallow them as a resolution to DR1312.
@@ -10499,10 +10534,27 @@ bool PointerExprEvaluator::VisitCastExpr(const CastExpr *E) {
           (Info.getStdAllocatorCaller("allocate") ||
            IsDeclSourceLocationCurrent(Info.CurrentCall->Callee) ||
            Info.getLangOpts().CPlusPlus26)) {
-        // Permitted.
+        // Permitted, unless this is a reinterpret_cast (not allowed even in
+        // C++26 unless relaxed for null-based pointers in MSVC mode).
+        if (isa<CXXReinterpretCastExpr>(E) &&
+            (Result.Base ||
+             !Info.emitRelaxedDiag(
+                 E->getExprLoc(),
+                 diag::note_constexpr_invalid_cast_ptrtoint))) {
+          CCEDiag(E, diag::note_constexpr_invalid_cast)
+              << diag::ConstexprInvalidCastKind::Reinterpret;
+          Result.Designator.setInvalid();
+        }
       } else {
-        if (SubExpr->getType()->isVoidPointerType() &&
-            Info.getLangOpts().CPlusPlus) {
+        if (!Result.Base &&
+            Info.emitRelaxedDiag(E->getExprLoc(),
+                                 diag::note_constexpr_invalid_cast_ptrtoint)) {
+          // Relaxed in MS compatibility mode for null-based pointers.
+        } else if (isa<CXXReinterpretCastExpr>(E)) {
+          CCEDiag(E, diag::note_constexpr_invalid_cast)
+              << diag::ConstexprInvalidCastKind::Reinterpret;
+        } else if (SubExpr->getType()->isVoidPointerType() &&
+                   Info.getLangOpts().CPlusPlus) {
           if (HasValidResult)
             CCEDiag(E, diag::note_constexpr_invalid_void_star_cast)
                 << SubExpr->getType() << Info.getLangOpts().CPlusPlus26
@@ -10527,8 +10579,17 @@ bool PointerExprEvaluator::VisitCastExpr(const CastExpr *E) {
   case CK_UncheckedDerivedToBase:
     if (!evaluatePointer(E->getSubExpr(), Result))
       return false;
-    if (!Result.Base && Result.Offset.isZero())
-      return true;
+    if (!Result.Base && Result.Offset.isZero()) {
+      if (!Info.getLangOpts().MSVCCompat ||
+          E->getCastKind() != CK_UncheckedDerivedToBase)
+        return true;
+      if (llvm::any_of(E->path(), [](const CXXBaseSpecifier *B) {
+            return B->isVirtual();
+          })) {
+        Info.FFDiag(E, diag::note_constexpr_null_subobject) << CSK_Base;
+        return false;
+      }
+    }
 
     // Now figure out the necessary offset to add to the base LV to get from
     // the derived class to the base class.
@@ -22932,13 +22993,15 @@ APSInt Expr::EvaluateKnownConstInt(const ASTContext &Ctx) const {
 }
 
 APSInt Expr::EvaluateKnownConstIntCheckOverflow(
-    const ASTContext &Ctx, SmallVectorImpl<PartialDiagnosticAt> *Diag) const {
+    const ASTContext &Ctx, SmallVectorImpl<PartialDiagnosticAt> *Diag,
+    SmallVectorImpl<PartialDiagnosticAt> *ExtendedDiag) const {
   assert(!isValueDependent() &&
          "Expression evaluator can't be called on a dependent expression.");
 
   ExprTimeTraceScope TimeScope(this, Ctx, "EvaluateKnownConstIntCheckOverflow");
   EvalResult EVResult;
   EVResult.Diag = Diag;
+  EVResult.ExtendedDiag = ExtendedDiag;
 
   bool IsConst;
   if (FastEvaluateAsRValue(this, EVResult.Val, Ctx, IsConst)) {
@@ -23065,6 +23128,53 @@ static ICEDiag CheckEvalInICE(const Expr* E, const ASTContext &Ctx) {
     return ICEDiag(IK_NotICE, E->getBeginLoc());
 
   return NoDiag();
+}
+
+static bool evalMSRelaxedInICE(const Expr *E, const ASTContext &Ctx,
+                               APValue &Val) {
+  Expr::EvalResult EVResult;
+  SmallVector<PartialDiagnosticAt, 4> MSRelaxedDiag;
+  EVResult.ExtendedDiag = &MSRelaxedDiag;
+
+  if (Ctx.getLangOpts().EnableNewConstInterp) {
+    interp::EvalSettings Settings(EvaluationMode::ConstantExpression, EVResult,
+                                  /*SProxy=*/nullptr);
+    Settings.InConstantContext = true;
+    if (!Ctx.getInterpContext().evaluateAsRValue(Settings, E, EVResult.Val) ||
+        EVResult.HasSideEffects || EVResult.HasUndefinedBehavior ||
+        EVResult.DiagEmitted)
+      return false;
+    Val = std::move(EVResult.Val);
+    return true;
+  }
+
+  EvalInfo Info(Ctx, /*SProxy=*/nullptr, EVResult,
+                EvaluationMode::ConstantExpression);
+  Info.InConstantContext = true;
+  if (!::EvaluateAsRValue(E, EVResult, Ctx, Info) || !Info.discardCleanups() ||
+      EVResult.HasSideEffects || EVResult.HasUndefinedBehavior ||
+      EVResult.DiagEmitted)
+    return false;
+  Val = std::move(EVResult.Val);
+  return true;
+}
+
+static ICEDiag CheckMSRelaxedEvalInICE(const Expr *E, const ASTContext &Ctx) {
+  APValue Val;
+  if (!evalMSRelaxedInICE(E, Ctx, Val) || !Val.isInt())
+    return ICEDiag(IK_NotICE, E->getBeginLoc());
+  return NoDiag();
+}
+
+static ICEDiag CheckMSRelaxedPointerBinaryOpInICE(const BinaryOperator *BO,
+                                                  const ASTContext &Ctx) {
+  APValue LHSVal, RHSVal;
+  if (!evalMSRelaxedInICE(BO->getLHS(), Ctx, LHSVal) || !LHSVal.isLValue() ||
+      LHSVal.getLValueBase() ||
+      !evalMSRelaxedInICE(BO->getRHS(), Ctx, RHSVal) || !RHSVal.isLValue() ||
+      RHSVal.getLValueBase())
+    return ICEDiag(IK_NotICE, BO->getBeginLoc());
+  return CheckMSRelaxedEvalInICE(BO, Ctx);
 }
 
 static ICEDiag CheckICE(const Expr* E, const ASTContext &Ctx) {
@@ -23347,19 +23457,24 @@ static ICEDiag CheckICE(const Expr* E, const ASTContext &Ctx) {
       // contain an lvalue operand.
       return ICEDiag(IK_NotICE, E->getBeginLoc());
 
-    case BO_Mul:
-    case BO_Div:
-    case BO_Rem:
-    case BO_Add:
     case BO_Sub:
-    case BO_Shl:
-    case BO_Shr:
     case BO_LT:
     case BO_GT:
     case BO_LE:
     case BO_GE:
     case BO_EQ:
     case BO_NE:
+      if (Ctx.getLangOpts().MSVCCompat &&
+          Exp->getLHS()->getType()->isPointerType() &&
+          Exp->getRHS()->getType()->isPointerType())
+        return CheckMSRelaxedPointerBinaryOpInICE(Exp, Ctx);
+      [[fallthrough]];
+    case BO_Mul:
+    case BO_Div:
+    case BO_Rem:
+    case BO_Add:
+    case BO_Shl:
+    case BO_Shr:
     case BO_And:
     case BO_Xor:
     case BO_Or:
@@ -23447,6 +23562,10 @@ static ICEDiag CheckICE(const Expr* E, const ASTContext &Ctx) {
     case CK_IntegralToBoolean:
     case CK_IntegralCast:
       return CheckICE(SubExpr, Ctx);
+    case CK_PointerToIntegral:
+      if (Ctx.getLangOpts().MSVCCompat)
+        return CheckMSRelaxedEvalInICE(E, Ctx);
+      return ICEDiag(IK_NotICE, E->getBeginLoc());
     default:
       return ICEDiag(IK_NotICE, E->getBeginLoc());
     }

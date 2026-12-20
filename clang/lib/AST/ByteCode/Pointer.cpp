@@ -1366,7 +1366,8 @@ std::optional<IntPointer> IntPointer::atOffset(const interp::Context &Ctx,
 }
 
 IntPointer IntPointer::baseCast(const interp::Context &Ctx,
-                                unsigned BaseOffset) const {
+                                unsigned BaseOffset,
+                                bool AllowNullOffset) const {
   if (!getType())
     return *this;
 
@@ -1375,7 +1376,7 @@ IntPointer IntPointer::baseCast(const interp::Context &Ctx,
     return *this;
 
   // null pointers stay null during a cast, per conv.ptr
-  if (Value == 0)
+  if (Value == 0 && !AllowNullOffset)
     return *this;
 
   const Record *R = Ctx.getRecord(CurType->getAsRecordDecl());

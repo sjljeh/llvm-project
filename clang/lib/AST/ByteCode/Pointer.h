@@ -373,7 +373,8 @@ struct IntPointer {
   uint64_t Value;
 
   std::optional<IntPointer> atOffset(const Context &Ctx, unsigned Offset) const;
-  IntPointer baseCast(const Context &Ctx, unsigned BaseOffset) const;
+  IntPointer baseCast(const Context &Ctx, unsigned BaseOffset,
+                      bool AllowNullOffset = false) const;
 
   const Type *getType() const { return TypeAndIsNull.getPointer(); }
   bool isNull() const { return TypeAndIsNull.getInt(); }

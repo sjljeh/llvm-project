@@ -18708,11 +18708,30 @@ Sema::VerifyIntegerConstantExpression(Expr *E, llvm::APSInt *Result,
   // in the non-ICE case.
   if (!getLangOpts().CPlusPlus11 && E->isIntegerConstantExpr(Context)) {
 
-    if (!Result)
+    if (!Result && !getLangOpts().MSVCCompat)
       return E;
 
     SmallVector<PartialDiagnosticAt, 8> Notes;
-    *Result = E->EvaluateKnownConstIntCheckOverflow(Context, &Notes);
+    SmallVector<PartialDiagnosticAt> MSWarning;
+    llvm::APSInt Val =
+        E->EvaluateKnownConstIntCheckOverflow(Context, &Notes, &MSWarning);
+    if (!MSWarning.empty()) {
+      if (isSFINAEContext()) {
+        if (!Diagnoser.Suppress) {
+          Diagnoser.diagnoseNotICE(*this, DiagLoc) << E->getSourceRange();
+          for (const PartialDiagnosticAt &Note : Notes)
+            Diag(Note.first, Note.second);
+        }
+        return ExprError();
+      }
+      for (auto &Info : MSWarning)
+        Diag(Info.first, Info.second);
+    }
+
+    if (!Result)
+      return E;
+
+    *Result = std::move(Val);
     if (!isa<ConstantExpr>(E))
       E = ConstantExpr::Create(Context, E, APValue(*Result));
 

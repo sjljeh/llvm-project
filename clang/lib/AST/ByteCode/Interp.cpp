@@ -1704,8 +1704,8 @@ static bool allowNullSubObj(InterpState &S, CodePtr OpPC, const Pointer &Ptr) {
 
 static bool getField(InterpState &S, CodePtr OpPC, const Pointer &Ptr,
                      uint32_t Off) {
-  if (S.getLangOpts().CPlusPlus && S.inConstantContext() &&
-      !allowNullSubObj(S, OpPC, Ptr) && !CheckNull(S, OpPC, Ptr, CSK_Field))
+  if (S.inConstantContext() && !allowNullSubObj(S, OpPC, Ptr) &&
+      S.getLangOpts().CPlusPlus && !CheckNull(S, OpPC, Ptr, CSK_Field))
     return false;
 
   if (!CheckRange(S, OpPC, Ptr, CSK_Field))
@@ -1776,7 +1776,8 @@ bool GetPtrFieldPop(InterpState &S, CodePtr OpPC, uint32_t Off) {
 
 static bool getBase(InterpState &S, CodePtr OpPC, const Pointer &Ptr,
                     uint32_t Off, bool NullOK) {
-  if (!NullOK && !CheckNull(S, OpPC, Ptr, CSK_Base))
+  if (!NullOK && !allowNullSubObj(S, OpPC, Ptr) &&
+      !CheckNull(S, OpPC, Ptr, CSK_Base))
     return false;
 
   if (Ptr.isOpaquePointer()) {
@@ -1805,7 +1806,8 @@ static bool getBase(InterpState &S, CodePtr OpPC, const Pointer &Ptr,
   if (!Ptr.isBlockPointer()) {
     if (!Ptr.isIntegralPointer())
       return false;
-    S.Stk.push<Pointer>(Ptr.asIntPointer().baseCast(S.Ctx, Off));
+    S.Stk.push<Pointer>(
+        Ptr.asIntPointer().baseCast(S.Ctx, Off, /*AllowNullOffset=*/!NullOK));
     return true;
   }
 
@@ -2024,8 +2026,18 @@ bool CheckBitCast(InterpState &S, CodePtr OpPC, const Type *TargetType,
 bool PtrPtrCast(InterpState &S, CodePtr OpPC, bool SrcIsVoidPtr,
                 const Type *TargetType) {
   const auto &Ptr = S.Stk.peek<Pointer>();
+  bool IsReinterpret =
+      isa_and_nonnull<CXXReinterpretCastExpr>(S.Current->getExpr(OpPC));
 
-  if (SrcIsVoidPtr && S.getLangOpts().CPlusPlus) {
+  if (Ptr.isIntegralPointer() &&
+      S.emitRelaxedDiag(S.Current->getLocation(OpPC),
+                        diag::note_constexpr_invalid_cast_ptrtoint)) {
+    // Relaxed in MS compatibility mode for null-based pointers.
+  } else if (IsReinterpret) {
+    S.CCEDiag(S.Current->getSource(OpPC), diag::note_constexpr_invalid_cast)
+        << diag::ConstexprInvalidCastKind::Reinterpret
+        << S.Current->getRange(OpPC);
+  } else if (SrcIsVoidPtr && S.getLangOpts().CPlusPlus) {
     bool HasValidResult = !Ptr.isZero();
 
     if (HasValidResult) {
@@ -2054,7 +2066,7 @@ bool PtrPtrCast(InterpState &S, CodePtr OpPC, bool SrcIsVoidPtr,
         << S.getLangOpts().CPlusPlus << S.Current->getRange(OpPC);
   }
 
-  // Retain the casted type for opaque pointers.
+  // Retain the casted type for opaque and integral pointers.
   if (Ptr.isOpaquePointer()) {
     Pointer P = S.Stk.pop<Pointer>();
     const OpaquePointer &OP = P.asOpaquePointer();
@@ -2063,6 +2075,10 @@ bool PtrPtrCast(InterpState &S, CodePtr OpPC, bool SrcIsVoidPtr,
       return Invalid(S, OpPC);
 
     S.Stk.push<Pointer>(OP.withFieldType(TargetType), P.getByteOffset());
+  } else if (Ptr.isIntegralPointer()) {
+    Pointer P = S.Stk.pop<Pointer>();
+    const IntPointer &IP = P.asIntPointer();
+    S.Stk.push<Pointer>(IntPointer{{TargetType, IP.isNull()}, IP.Value});
   }
 
   return true;
@@ -3413,6 +3429,15 @@ bool InvalidCast(InterpState &S, CodePtr OpPC, CastKind Kind, bool Fatal) {
   }
   llvm_unreachable("Unhandled CastKind");
   return false;
+}
+
+bool CheckLValueBitCast(InterpState &S, CodePtr OpPC, CastKind Kind) {
+  const Pointer &Ptr = S.Stk.peek<Pointer>();
+  if (Ptr.isIntegralPointer() &&
+      S.emitRelaxedDiag(S.Current->getLocation(OpPC),
+                        diag::note_constexpr_invalid_cast_ptrtoint))
+    return true;
+  return InvalidCast(S, OpPC, Kind, /*Fatal=*/false);
 }
 
 // Destroy one scope: deallocate all local variables of the scope and diagnose

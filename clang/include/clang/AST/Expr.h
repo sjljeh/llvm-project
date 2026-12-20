@@ -752,7 +752,8 @@ public:
 
   llvm::APSInt EvaluateKnownConstIntCheckOverflow(
       const ASTContext &Ctx,
-      SmallVectorImpl<PartialDiagnosticAt> *Diag = nullptr) const;
+      SmallVectorImpl<PartialDiagnosticAt> *Diag = nullptr,
+      SmallVectorImpl<PartialDiagnosticAt> *ExtendedDiag = nullptr) const;
 
   void EvaluateForOverflow(const ASTContext &Ctx) const;
 
