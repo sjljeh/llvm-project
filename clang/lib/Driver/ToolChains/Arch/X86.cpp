@@ -49,8 +49,9 @@ std::string x86::getX86TargetCPU(const Driver &D, const ArgList &Args,
     });
     if (Triple.getArch() == llvm::Triple::x86) {
       // 32-bit-only /arch: flags.
+      // MSVC /arch:IA32 targets Pentium (i586: cmpxchg8b/rdtsc, no cmov/SSE).
       ArchMap.insert({
-          {"IA32", "i386"},
+          {"IA32", "pentium"},
           {"SSE", "pentium3"},
           {"SSE2", "pentium4"},
       });
