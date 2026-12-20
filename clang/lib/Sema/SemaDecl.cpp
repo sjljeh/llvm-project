@@ -13641,6 +13641,21 @@ namespace {
         return;
       }
 
+      if (S.getLangOpts().MSVCCompat && E->getNumArgs() == 2) {
+        if (const FunctionDecl *FD = E->getDirectCallee()) {
+          if (const IdentifierInfo *II = FD->getIdentifier()) {
+            StringRef Name = II->getName();
+            if (Name == "_mm_cvtss_sd" || Name == "_mm_cvtsd_ss" ||
+                Name == "_mm_cvtsi32_sd" || Name == "_mm_cvtsi32_ss" ||
+                Name == "_mm_move_ss") {
+              Visit(E->getCallee());
+              Visit(E->getArg(1));
+              return;
+            }
+          }
+        }
+      }
+
       Inherited::VisitCallExpr(E);
     }
 
@@ -13673,12 +13688,6 @@ namespace {
       } else if (isa<TranslationUnitDecl>(OrigDecl->getDeclContext()) ||
                  isa<NamespaceDecl>(OrigDecl->getDeclContext()) ||
                  DRE->getDecl()->getType()->isRecordType()) {
-        if (S.getLangOpts().MSVCCompat) {
-          if (const RecordDecl *RD =
-                  DRE->getDecl()->getType()->getAsRecordDecl();
-              RD && RD->hasAttr<MSIntrinsicTypeAttr>())
-            return;
-        }
         diag = diag::warn_uninit_self_reference_in_init;
       } else {
         // Local variables will be handled by the CFG analysis.

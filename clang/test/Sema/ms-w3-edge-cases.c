@@ -20,6 +20,8 @@
 // RUN: not %clang_cl -m64 /TP /W3 /WX /DNEG_CPP_CHAR255 /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-CONV %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SIMD_UNINIT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_MS_SIMD_UNINIT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_MS_SIMD_USERFN /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_MS_SIMD_ARG1 /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_PLAIN_STRUCT_SELFINIT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SCALAR_SELFINIT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_REAL_UNINIT_CAST /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
@@ -122,38 +124,41 @@ int test_seh_both_return(volatile int *p) {
   }
 }
 
-// SIMD vector self-initialization and self-assignment lane merge idioms
-// (both GNU vector types and MSVC __declspec(intrin_type) structs/unions).
-typedef double v2df __attribute__((__vector_size__(16)));
-v2df merge_lane(v2df dst, double x);
-
-v2df test_simd_self_init(double x) {
-  v2df d = merge_lane(d, x);
-  return d;
-}
-
-v2df test_simd_self_assign(double x) {
-  v2df d;
-  d = merge_lane(d, x);
-  return d;
-}
-
+// SSE scalar lane-merge intrinsics (_mm_cvtss_sd, _mm_cvtsd_ss,
+// _mm_cvtsi32_sd, _mm_cvtsi32_ss, _mm_move_ss) do not warn C4700 on arg 0
+// for either GNU vector types or MSVC __declspec(intrin_type) structs/unions.
 typedef union __declspec(intrin_type) __declspec(align(16)) ms_m128 {
   float f[4];
 } ms_m128;
 typedef struct __declspec(intrin_type) __declspec(align(16)) ms_m128d {
   double d[2];
 } ms_m128d;
-extern ms_m128d ms_cvtss_sd(ms_m128d, ms_m128);
+#ifdef __cplusplus
+extern "C" {
+#endif
+ms_m128d _mm_cvtss_sd(ms_m128d, ms_m128);
+ms_m128d _mm_cvtsi32_sd(ms_m128d, int);
+ms_m128 _mm_cvtsd_ss(ms_m128, ms_m128d);
+ms_m128 _mm_cvtsi32_ss(ms_m128, int);
+ms_m128 _mm_move_ss(ms_m128, ms_m128);
+ms_m128d _mm_add_pd(ms_m128d, ms_m128d);
+ms_m128d user_simd_fn(ms_m128d, ms_m128);
+#ifdef __cplusplus
+}
+#endif
 
-double test_ms_simd_self_init(ms_m128 x) {
-  ms_m128d d = ms_cvtss_sd(d, x);
-  return d.d[0];
+double test_ms_simd_self_init(ms_m128 x, int i) {
+  ms_m128d d = _mm_cvtss_sd(d, x);
+  ms_m128d d2 = _mm_cvtsi32_sd(d2, i);
+  ms_m128 f = _mm_cvtsd_ss(f, d);
+  ms_m128 f2 = _mm_cvtsi32_ss(f2, i);
+  ms_m128 f3 = _mm_move_ss(f3, x);
+  return d.d[0] + d2.d[0] + f.f[0] + f2.f[0] + f3.f[0];
 }
 
 double test_ms_simd_self_assign(ms_m128 x) {
   ms_m128d d;
-  d = ms_cvtss_sd(d, x);
+  d = _mm_cvtss_sd(d, x);
   return d.d[0];
 }
 
@@ -216,6 +221,7 @@ void neg_cpp_char255(void) {
 #endif
 
 #ifdef NEG_SIMD_UNINIT
+typedef double v2df __attribute__((__vector_size__(16)));
 v2df neg_simd_uninit(void) {
   v2df d;
   return d;
@@ -226,6 +232,21 @@ v2df neg_simd_uninit(void) {
 ms_m128d neg_ms_simd_uninit(void) {
   ms_m128d d;
   return d;
+}
+#endif
+
+#ifdef NEG_MS_SIMD_USERFN
+double neg_ms_simd_userfn(ms_m128 x) {
+  ms_m128d d = user_simd_fn(d, x);
+  return d.d[0];
+}
+#endif
+
+#ifdef NEG_MS_SIMD_ARG1
+double neg_ms_simd_arg1(void) {
+  ms_m128 u;
+  ms_m128d d = _mm_cvtss_sd(d, u);
+  return d.d[0];
 }
 #endif
 

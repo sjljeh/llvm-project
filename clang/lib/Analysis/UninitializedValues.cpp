@@ -290,7 +290,6 @@ private:
 
   void classify(const Expr *E, Class C);
   void ignoreRefs(const Stmt *S);
-  void ignoreRefsToVar(const Stmt *S, const VarDecl *VD);
 
 public:
   ClassifyRefs(AnalysisDeclContext &AC) : DC(cast<DeclContext>(AC.getDecl())) {}
@@ -399,23 +398,8 @@ void ClassifyRefs::VisitBinaryOperator(const BinaryOperator *BO) {
   // use.
   if (BO->isCompoundAssignmentOp())
     classify(BO->getLHS(), Use);
-  else if (BO->getOpcode() == BO_Assign || BO->getOpcode() == BO_Comma) {
+  else if (BO->getOpcode() == BO_Assign || BO->getOpcode() == BO_Comma)
     classify(BO->getLHS(), Ignore);
-    if (BO->getOpcode() == BO_Assign &&
-        DC->getParentASTContext().getLangOpts().MSVCCompat) {
-      FindVarResult LHSVar = findVar(BO->getLHS(), DC);
-      auto IsMSVCVectorType = [](QualType QT) {
-        if (QT->isVectorType())
-          return true;
-        if (const RecordDecl *RD = QT->getAsRecordDecl())
-          return RD->hasAttr<MSIntrinsicTypeAttr>();
-        return false;
-      };
-      if (const VarDecl *VD = LHSVar.getDecl();
-          VD && IsMSVCVectorType(VD->getType()))
-        ignoreRefsToVar(BO->getRHS(), VD);
-    }
-  }
 }
 
 void ClassifyRefs::VisitUnaryOperator(const UnaryOperator *UO) {
@@ -460,19 +444,19 @@ void ClassifyRefs::ignoreRefs(const Stmt *S) {
   }
 }
 
-void ClassifyRefs::ignoreRefsToVar(const Stmt *S, const VarDecl *VD) {
-  SmallVector<const Stmt *, 4> Worklist = {S};
-  while (!Worklist.empty()) {
-    const Stmt *Cur = Worklist.pop_back_val();
-    if (!Cur)
-      continue;
-    if (const auto *DRE = dyn_cast<DeclRefExpr>(Cur)) {
-      if (DRE->getDecl() == VD)
-        Classification[DRE] = Ignore;
-      continue;
-    }
-    llvm::append_range(Worklist, Cur->children());
-  }
+static bool isMSVCScalarLaneMergeIntrinsic(const CallExpr *CE) {
+  if (CE->getNumArgs() != 2)
+    return false;
+  const FunctionDecl *FD = CE->getDirectCallee();
+  if (!FD)
+    return false;
+  const IdentifierInfo *II = FD->getIdentifier();
+  if (!II)
+    return false;
+  StringRef Name = II->getName();
+  return Name == "_mm_cvtss_sd" || Name == "_mm_cvtsd_ss" ||
+         Name == "_mm_cvtsi32_sd" || Name == "_mm_cvtsi32_ss" ||
+         Name == "_mm_move_ss";
 }
 
 void ClassifyRefs::ignoreDiscardedVarExprStmts(const Stmt *Body) {
@@ -580,6 +564,13 @@ void ClassifyRefs::VisitCallExpr(const CallExpr *CE) {
       ignoreRefs(Argument);
     return;
   }
+
+  // In MSVC, two-operand SSE scalar lane-merge intrinsics overwrite the low
+  // lane of arg 0 and do not emit C4700 when arg 0 is uninitialized (arg 1 is
+  // still checked normally).
+  if (DC->getParentASTContext().getLangOpts().MSVCCompat &&
+      isMSVCScalarLaneMergeIntrinsic(CE))
+    ignoreRefs(CE->getArg(0));
 
   // Classify arguments to std::move as used.
   if (CE->isCallToStdMove()) {
