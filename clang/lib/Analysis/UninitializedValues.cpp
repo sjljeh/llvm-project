@@ -30,6 +30,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/PackedVector.h"
 #include "llvm/ADT/SmallBitVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include <algorithm>
 #include <cassert>
@@ -1000,11 +1001,15 @@ void TransferFunctions::VisitObjCMessageExpr(const ObjCMessageExpr *ME) {
 // High-level "driver" logic for uninitialized values analysis.
 //====------------------------------------------------------------------------//
 
+using SEHTryPredMap =
+    llvm::DenseMap<const CFGBlock *, llvm::SmallVector<const CFGBlock *, 4>>;
+
 static bool runOnBlock(const CFGBlock *block, const CFG &cfg,
                        AnalysisDeclContext &ac, CFGBlockValues &vals,
                        const ClassifyRefs &classification,
                        llvm::BitVector &wasAnalyzed,
-                       UninitVariablesHandler &handler) {
+                       UninitVariablesHandler &handler,
+                       const SEHTryPredMap &sehTryVirtualPreds) {
   wasAnalyzed[block->getBlockID()] = true;
   vals.resetScratch();
   // Merge in values of predecessor blocks.
@@ -1017,6 +1022,15 @@ static bool runOnBlock(const CFGBlock *block, const CFG &cfg,
     if (wasAnalyzed[pred->getBlockID()]) {
       vals.mergeIntoScratch(vals.getValueVector(pred), isFirst);
       isFirst = false;
+    }
+  }
+  if (auto It = sehTryVirtualPreds.find(block);
+      It != sehTryVirtualPreds.end()) {
+    for (const CFGBlock *pred : It->second) {
+      if (wasAnalyzed[pred->getBlockID()]) {
+        vals.mergeIntoScratch(vals.getValueVector(pred), isFirst);
+        isFirst = false;
+      }
     }
   }
   // Apply the transfer function.
@@ -1096,10 +1110,84 @@ void clang::runUninitializedVariablesAnalysis(
     vec[j] = Uninitialized;
   }
 
+  // When AddEHEdges is false, SEH __try dispatch blocks in cfg.try_blocks()
+  // have no incoming CFG edges even though any faulting operation inside the
+  // __try body can transfer control to the __except filter and handler. Model
+  // those implicit edges for uninitialized-variable dataflow without altering
+  // the underlying CFG topology.
+  SEHTryPredMap sehTryVirtualPreds;
+  llvm::DenseMap<const CFGBlock *, llvm::SmallVector<const CFGBlock *, 2>>
+      sehTryDispatchTargets;
+  for (const CFGBlock *TB : cfg.try_blocks()) {
+    if (!TB->pred_empty())
+      continue;
+    const auto *TS = dyn_cast_or_null<SEHTryStmt>(TB->getTerminatorStmt());
+    if (!TS || !TS->getTryBlock())
+      continue;
+
+    llvm::SmallPtrSet<const Stmt *, 32> TryStmts;
+    SmallVector<const Stmt *, 16> StmtWL = {TS->getTryBlock()};
+    while (!StmtWL.empty()) {
+      const Stmt *S = StmtWL.pop_back_val();
+      if (!S)
+        continue;
+      TryStmts.insert(S);
+      llvm::append_range(StmtWL, S->children());
+    }
+
+    llvm::SmallPtrSet<const CFGBlock *, 8> TryBodyBlocks;
+    for (const CFGBlock *B : cfg) {
+      if (B == TB)
+        continue;
+      if (const Stmt *Term = B->getTerminatorStmt();
+          Term && isa<SEHTryStmt>(Term))
+        continue;
+      bool InTry = false;
+      if (const Stmt *Term = B->getTerminatorStmt();
+          Term && TryStmts.contains(Term))
+        InTry = true;
+      if (!InTry) {
+        for (const auto &Elem : *B) {
+          if (std::optional<CFGStmt> CS = Elem.getAs<CFGStmt>()) {
+            if (TryStmts.contains(CS->getStmt())) {
+              InTry = true;
+              break;
+            }
+          }
+        }
+      }
+      if (InTry)
+        TryBodyBlocks.insert(B);
+    }
+
+    auto &VPreds = sehTryVirtualPreds[TB];
+    llvm::SmallPtrSet<const CFGBlock *, 8> SeenPreds;
+    auto addVPred = [&](const CFGBlock *P) {
+      if (P && SeenPreds.insert(P).second) {
+        VPreds.push_back(P);
+        sehTryDispatchTargets[P].push_back(TB);
+      }
+    };
+    for (const CFGBlock *B : TryBodyBlocks) {
+      addVPred(B);
+      for (CFGBlock::const_pred_iterator I = B->pred_begin(),
+                                         E = B->pred_end();
+           I != E; ++I) {
+        if (const CFGBlock *P = *I; P && !TryBodyBlocks.contains(P))
+          addVPred(P);
+      }
+    }
+  }
+
   // Proceed with the workist.
   ForwardDataflowWorklist worklist(cfg, ac);
   llvm::BitVector previouslyVisited(cfg.getNumBlockIDs());
   worklist.enqueueSuccessors(&cfg.getEntry());
+  if (auto It = sehTryDispatchTargets.find(&cfg.getEntry());
+      It != sehTryDispatchTargets.end()) {
+    for (const CFGBlock *TB : It->second)
+      worklist.enqueueBlock(TB);
+  }
   llvm::BitVector wasAnalyzed(cfg.getNumBlockIDs(), false);
   wasAnalyzed[cfg.getEntry().getBlockID()] = true;
   PruneBlocksHandler PBH(cfg.getNumBlockIDs());
@@ -1108,11 +1196,17 @@ void clang::runUninitializedVariablesAnalysis(
     PBH.currentBlock = block->getBlockID();
 
     // Did the block change?
-    bool changed = runOnBlock(block, cfg, ac, vals,
-                              classification, wasAnalyzed, PBH);
+    bool changed = runOnBlock(block, cfg, ac, vals, classification, wasAnalyzed,
+                              PBH, sehTryVirtualPreds);
     ++stats.NumBlockVisits;
-    if (changed || !previouslyVisited[block->getBlockID()])
+    if (changed || !previouslyVisited[block->getBlockID()]) {
       worklist.enqueueSuccessors(block);
+      if (auto It = sehTryDispatchTargets.find(block);
+          It != sehTryDispatchTargets.end()) {
+        for (const CFGBlock *TB : It->second)
+          worklist.enqueueBlock(TB);
+      }
+    }
     previouslyVisited[block->getBlockID()] = true;
   }
 
@@ -1122,7 +1216,8 @@ void clang::runUninitializedVariablesAnalysis(
   // Run through the blocks one more time, and report uninitialized variables.
   for (const auto *block : cfg)
     if (PBH.hadUse[block->getBlockID()]) {
-      runOnBlock(block, cfg, ac, vals, classification, wasAnalyzed, handler);
+      runOnBlock(block, cfg, ac, vals, classification, wasAnalyzed, handler,
+                 sehTryVirtualPreds);
       ++stats.NumBlockVisits;
     }
 }

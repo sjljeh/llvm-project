@@ -24,12 +24,16 @@
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SCALAR_SELFINIT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_REAL_UNINIT_CAST /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_REAL_UNINIT_CALL /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SEH_UNINIT_IN_EXCEPT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SEH_UNINIT_AFTER /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /we4701 /DNEG_SEH_MAYBE_4701 /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-MAYBE %s
 
 // ERR-REC: all paths through this function will call itself
 // ERR-SPECTRE: __declspec attribute 'spectre' is not supported
 // ERR-GUARD: 'guard' attribute argument not supported: 'bogus'
 // ERR-CONV: implicit conversion from 'int' to
 // ERR-UNINIT: is uninitialized when used
+// ERR-MAYBE: may be uninitialized when used
 
 // Uncalled inline infinite recursion (e.g. header wrappers) must not warn.
 static __inline int uncalled_inline_rec(int x) { return uncalled_inline_rec(x); }
@@ -66,8 +70,12 @@ void test_c_same_width_const(void) {
 }
 #endif
 
-// SEH __except filter initializes variable used in handler block.
+// SEH __except filter initializes variable used in handler block, and
+// post-__try/__except use (seh0029 pattern) is only conditionally uninit
+// (C4701, silent at /W3). Also verify __try-init used in __except and
+// both-branches-return without false -Wreturn-type.
 unsigned long _exception_code(void);
+void seh_fault(volatile int *p) { *p = 1; }
 unsigned long test_seh_filter_init(volatile int *p) {
   unsigned long code;
   __try {
@@ -75,6 +83,42 @@ unsigned long test_seh_filter_init(volatile int *p) {
     return 0;
   } __except (code = _exception_code(), 1) {
     return code;
+  }
+}
+
+int test_seh0029_after_try(volatile int *p) {
+  int counter = 0;
+  unsigned long code;
+  __try {
+    counter += 1;
+    seh_fault(p);
+  } __except ((code = _exception_code()), 1) {
+    counter += 1;
+  }
+  if (counter != 2)
+    return -1;
+  if (code != 0xC0000005UL)
+    return -1;
+  return 0;
+}
+
+int test_seh_init_in_try_use_in_except(volatile int *p) {
+  int x;
+  __try {
+    x = 42;
+    *p = 1;
+    return 0;
+  } __except (1) {
+    return x;
+  }
+}
+
+int test_seh_both_return(volatile int *p) {
+  __try {
+    *p = 1;
+    return 1;
+  } __except (1) {
+    return 2;
   }
 }
 
@@ -215,5 +259,47 @@ void sink_int(int x);
 void neg_real_uninit_call(void) {
   int a;
   sink_int(a);
+}
+#endif
+
+// Anti-vacuous SEH negative tests: ExceptBlock must actually be analyzed!
+#ifdef NEG_SEH_UNINIT_IN_EXCEPT
+unsigned long neg_seh_uninit_in_except(volatile int *p) {
+  unsigned long code;
+  __try {
+    *p = 1;
+    return 0;
+  } __except (1) {
+    return code;
+  }
+}
+#endif
+
+#ifdef NEG_SEH_UNINIT_AFTER
+unsigned long neg_seh_uninit_after(volatile int *p) {
+  unsigned long code;
+  __try {
+    *p = 1;
+  } __except (1) {
+  }
+  return code;
+}
+#endif
+
+#ifdef NEG_SEH_MAYBE_4701
+int neg_seh_maybe_4701(volatile int *p) {
+  int counter = 0;
+  unsigned long code;
+  __try {
+    counter += 1;
+    seh_fault(p);
+  } __except ((code = _exception_code()), 1) {
+    counter += 1;
+  }
+  if (counter != 2)
+    return -1;
+  if (code != 0xC0000005UL)
+    return -1;
+  return 0;
 }
 #endif

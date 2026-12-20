@@ -584,8 +584,9 @@ static ControlFlowKind CheckFallThrough(AnalysisDeclContext &AC) {
       if (!live[B->getBlockID()]) {
         if (B->preds().empty()) {
           const Stmt *Term = B->getTerminatorStmt();
-          if (isa_and_nonnull<CXXTryStmt>(Term))
-            // When not adding EH edges from calls, catch clauses
+          if (isa_and_nonnull<CXXTryStmt>(Term) ||
+              isa_and_nonnull<SEHTryStmt>(Term))
+            // When not adding EH edges from calls, catch/except clauses
             // can otherwise seem dead.  Avoid noting them as dead.
             count += reachable_code::ScanReachableFromBlock(B, live);
           continue;
@@ -633,7 +634,8 @@ static ControlFlowKind CheckFallThrough(AnalysisDeclContext &AC) {
     // No more CFGElements in the block?
     if (ri == re) {
       const Stmt *Term = B.getTerminatorStmt();
-      if (Term && (isa<CXXTryStmt>(Term) || isa<ObjCAtTryStmt>(Term))) {
+      if (Term && (isa<CXXTryStmt>(Term) || isa<ObjCAtTryStmt>(Term) ||
+                   isa<SEHTryStmt>(Term))) {
         HasAbnormalEdge = true;
         continue;
       }
@@ -662,7 +664,7 @@ static ControlFlowKind CheckFallThrough(AnalysisDeclContext &AC) {
       HasLiveReturn = true;
       continue;
     }
-    if (isa<CXXTryStmt>(S)) {
+    if (isa<CXXTryStmt>(S) || isa<SEHTryStmt>(S)) {
       HasAbnormalEdge = true;
       continue;
     }
