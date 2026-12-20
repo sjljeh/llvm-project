@@ -1,4 +1,13 @@
 // RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -fms-extensions \
+// RUN:   -fcxx-exceptions -fexceptions -emit-llvm -o - %s \
+// RUN:   | FileCheck %s --check-prefix=FH4
+// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -fms-extensions \
+// RUN:   -fms-compatibility-version=19.23 -fcxx-exceptions -fexceptions \
+// RUN:   -emit-llvm -o - %s | FileCheck %s --check-prefix=FH4
+// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -fms-extensions \
+// RUN:   -fms-compatibility-version=19.16 -fcxx-exceptions -fexceptions \
+// RUN:   -emit-llvm -o - %s | FileCheck %s --check-prefix=FH3
+// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -fms-extensions \
 // RUN:   -fcxx-exceptions -fexceptions -fms-cxx-eh4 -emit-llvm -o - %s \
 // RUN:   | FileCheck %s --check-prefix=FH4
 // RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -fms-extensions \

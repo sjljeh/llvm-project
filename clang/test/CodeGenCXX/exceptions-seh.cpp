@@ -37,10 +37,10 @@ extern "C" void use_cxx() {
   might_throw();
 }
 
-// Make sure we use __CxxFrameHandler3 for C++ EH.
+// Make sure we use __CxxFrameHandler4 by default for x64 C++ EH.
 
 // CXXEH-LABEL: define dso_local void @use_cxx()
-// CXXEH-SAME:  personality ptr @__CxxFrameHandler3
+// CXXEH-SAME:  personality ptr @__CxxFrameHandler4
 // CXXEH: call noundef ptr @"??0HasCleanup@@QEAA@XZ"(ptr {{[^,]*}} %{{.*}})
 // CXXEH: invoke void @might_throw()
 // CXXEH:       to label %[[cont:[^ ]*]] unwind label %[[lpad:[^ ]*]]
@@ -131,7 +131,7 @@ void use_seh_in_lambda() {
 }
 
 // CXXEH-LABEL: define dso_local void @"?use_seh_in_lambda@@YAXXZ"()
-// CXXEH-SAME:  personality ptr @__CxxFrameHandler3
+// CXXEH-SAME:  personality ptr @__CxxFrameHandler4
 // CXXEH: cleanuppad
 
 // NOCXX-LABEL: define dso_local void @"?use_seh_in_lambda@@YAXXZ"()

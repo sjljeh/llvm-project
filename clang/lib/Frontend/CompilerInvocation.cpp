@@ -1598,6 +1598,13 @@ static void parsePointerAuthOptions(PointerAuthOptions &Opts,
   CompilerInvocation::setDefaultPointerAuthOptions(Opts, LangOpts, Triple);
 }
 
+static bool getDefaultMSVCCXXEH4(const llvm::Triple &T,
+                                 const LangOptions &LangOpts) {
+  return T.getArch() == llvm::Triple::x86_64 && T.isWindowsMSVCEnvironment() &&
+         (!LangOpts.isCompatibleWithMSVC() ||
+          LangOpts.isCompatibleWithMSVC(LangOptions::MSVC2019_3));
+}
+
 void CompilerInvocationBase::GenerateCodeGenArgs(const CodeGenOptions &Opts,
                                                  ArgumentConsumer Consumer,
                                                  const llvm::Triple &T,
@@ -1615,8 +1622,11 @@ void CompilerInvocationBase::GenerateCodeGenArgs(const CodeGenOptions &Opts,
 #include "clang/Options/Options.inc"
 #undef CODEGEN_OPTION_WITH_MARSHALLING
 
-  if (Opts.MSVCCXXEH4)
+  bool DefaultMSVCCXXEH4 = getDefaultMSVCCXXEH4(T, *LangOpts);
+  if (Opts.MSVCCXXEH4 && !DefaultMSVCCXXEH4)
     GenerateArg(Consumer, OPT_fms_cxx_eh4);
+  else if (!Opts.MSVCCXXEH4 && DefaultMSVCCXXEH4)
+    GenerateArg(Consumer, OPT_fno_ms_cxx_eh4);
 
   if (Opts.OptimizationLevel > 0) {
     if (Opts.Inlining == CodeGenOptions::NormalInlining)
@@ -1913,8 +1923,8 @@ bool CompilerInvocation::ParseCodeGenArgs(CodeGenOptions &Opts, ArgList &Args,
 #include "clang/Options/Options.inc"
 #undef CODEGEN_OPTION_WITH_MARSHALLING
 
-  Opts.MSVCCXXEH4 =
-      Args.hasFlag(OPT_fms_cxx_eh4, OPT_fno_ms_cxx_eh4, /*Default=*/false);
+  Opts.MSVCCXXEH4 = Args.hasFlag(OPT_fms_cxx_eh4, OPT_fno_ms_cxx_eh4,
+                                 getDefaultMSVCCXXEH4(T, *LangOpts));
 
   // At O0 we want to fully disable inlining outside of cases marked with
   // 'alwaysinline' that are required for correctness.

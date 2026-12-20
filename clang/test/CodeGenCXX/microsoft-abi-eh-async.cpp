@@ -1,6 +1,6 @@
 // REQUIRES: x86-registered-target
 
-// RUN: %clang_cl -c --target=x86_64-windows-msvc /EHa -O2 /GS- \
+// RUN: %clang_cl -c --target=x86_64-windows-msvc /EHa /d2FH4- -O2 /GS- \
 // RUN:   -Xclang=-import-call-optimization \
 // RUN:   /clang:-S /clang:-o- -- %s 2>&1 \
 // RUN:   | FileCheck %s

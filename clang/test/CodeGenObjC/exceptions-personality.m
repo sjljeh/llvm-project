@@ -23,7 +23,7 @@ void throwing(void) {
     // CHECK-MINGW-GCC: personality ptr @__gnu_objc_personality_v0
     // CHECK-MINGW-GCC: invoke void @objc_exception_throw
 
-    // CHECK-MSVC-OBJC2: personality ptr @__CxxFrameHandler3
+    // CHECK-MSVC-OBJC2: personality ptr @__CxxFrameHandler4
     // CHECK-MSVC-OBJC2: invoke void @objc_exception_throw
 
     // CHECK-LINUX-OBJC2: personality ptr @__gnustep_objc_personality_v0
