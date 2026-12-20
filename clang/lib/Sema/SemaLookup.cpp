@@ -3416,20 +3416,23 @@ void Sema::LookupOverloadedOperatorName(OverloadedOperatorKind Op, Scope *S,
 static Sema::SpecialMemberCacheKey
 makeSpecialMemberCacheKey(const CXXRecordDecl *RD, CXXSpecialMemberKind SM,
                           bool ConstArg, bool VolatileArg, bool RValueThis,
-                          bool ConstThis, bool VolatileThis) {
-  unsigned Flags = llvm::to_underlying(SM) << 5;
-  Flags |= ConstArg << 4;
-  Flags |= VolatileArg << 3;
-  Flags |= RValueThis << 2;
-  Flags |= ConstThis << 1;
-  Flags |= VolatileThis;
+                          bool ConstThis, bool VolatileThis,
+                          bool AllowExplicit) {
+  unsigned Flags = llvm::to_underlying(SM) << 6;
+  Flags |= ConstArg << 5;
+  Flags |= VolatileArg << 4;
+  Flags |= RValueThis << 3;
+  Flags |= ConstThis << 2;
+  Flags |= VolatileThis << 1;
+  Flags |= AllowExplicit;
   return {RD, Flags};
 }
 
 Sema::SpecialMemberOverloadResult
 Sema::LookupSpecialMember(CXXRecordDecl *RD, CXXSpecialMemberKind SM,
                           bool ConstArg, bool VolatileArg, bool RValueThis,
-                          bool ConstThis, bool VolatileThis) {
+                          bool ConstThis, bool VolatileThis,
+                          bool AllowExplicit) {
   assert(CanDeclareSpecialMemberFunction(RD) &&
          "doing special member lookup into record that isn't fully complete");
   RD = RD->getDefinition();
@@ -3446,7 +3449,8 @@ Sema::LookupSpecialMember(CXXRecordDecl *RD, CXXSpecialMemberKind SM,
   SourceLocation LookupLoc = RD->getLocation();
 
   SpecialMemberCacheKey Key = makeSpecialMemberCacheKey(
-      RD, SM, ConstArg, VolatileArg, RValueThis, ConstThis, VolatileThis);
+      RD, SM, ConstArg, VolatileArg, RValueThis, ConstThis, VolatileThis,
+      AllowExplicit);
 
   auto [It, Inserted] = SpecialMemberCache.try_emplace(Key);
   if (!Inserted)
@@ -3585,10 +3589,12 @@ Sema::LookupSpecialMember(CXXRecordDecl *RD, CXXSpecialMemberKind SM,
       else if (CtorInfo)
         AddOverloadCandidate(CtorInfo.Constructor, CtorInfo.FoundDecl,
                              llvm::ArrayRef(&Arg, NumArgs), OCS,
-                             /*SuppressUserConversions*/ true);
+                             /*SuppressUserConversions*/ true,
+                             /*PartialOverloading*/ false, AllowExplicit);
       else
         AddOverloadCandidate(M, Cand, llvm::ArrayRef(&Arg, NumArgs), OCS,
-                             /*SuppressUserConversions*/ true);
+                             /*SuppressUserConversions*/ true,
+                             /*PartialOverloading*/ false, AllowExplicit);
     } else if (FunctionTemplateDecl *Tmpl =
                  dyn_cast<FunctionTemplateDecl>(Cand->getUnderlyingDecl())) {
       if (SM == CXXSpecialMemberKind::CopyAssignment ||
@@ -3599,10 +3605,14 @@ Sema::LookupSpecialMember(CXXRecordDecl *RD, CXXSpecialMemberKind SM,
       else if (CtorInfo)
         AddTemplateOverloadCandidate(CtorInfo.ConstructorTmpl,
                                      CtorInfo.FoundDecl, nullptr,
-                                     llvm::ArrayRef(&Arg, NumArgs), OCS, true);
+                                     llvm::ArrayRef(&Arg, NumArgs), OCS, true,
+                                     /*PartialOverloading*/ false,
+                                     AllowExplicit);
       else
         AddTemplateOverloadCandidate(Tmpl, Cand, nullptr,
-                                     llvm::ArrayRef(&Arg, NumArgs), OCS, true);
+                                     llvm::ArrayRef(&Arg, NumArgs), OCS, true,
+                                     /*PartialOverloading*/ false,
+                                     AllowExplicit);
     } else {
       assert(isa<UsingDecl>(Cand.getDecl()) &&
              "illegal Kind of operator = Decl");

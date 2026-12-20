@@ -1050,11 +1050,27 @@ bool Sema::CheckCXXThrowOperand(SourceLocation ThrowLoc,
     getUnambiguousPublicSubobjects(RD, UnambiguousPublicSubobjects);
 
     for (CXXRecordDecl *Subobject : UnambiguousPublicSubobjects) {
-      // Attempt to lookup the copy constructor.  Various pieces of machinery
-      // will spring into action, like template instantiation, which means this
-      // cannot be a simple walk of the class's decls.  Instead, we must perform
-      // lookup and overload resolution.
-      CXXConstructorDecl *CD = LookupCopyingConstructor(Subobject, 0);
+      // Attempt to lookup the copy constructor for catch-by-value /
+      // std::current_exception() cloning. Exception parameter initialization is
+      // copy-initialization, which ignores explicit constructors (such as
+      // MSVC STL std::_With_nested_v2's explicit forwarding-reference template
+      // constructor). If no non-explicit constructor is viable (and none was
+      // selected as deleted or ambiguous), fall back to an explicit copy
+      // constructor (matching MSVC for types with only `explicit T(const T&)`).
+      SpecialMemberOverloadResult CopyResult = LookupSpecialMember(
+          Subobject, CXXSpecialMemberKind::CopyConstructor, /*ConstArg=*/false,
+          /*VolatileArg=*/false, /*RValueThis=*/false, /*ConstThis=*/false,
+          /*VolatileThis=*/false, /*AllowExplicit=*/false);
+      CXXConstructorDecl *CD =
+          cast_or_null<CXXConstructorDecl>(CopyResult.getMethod());
+      if (!CD && CopyResult.getKind() ==
+                     SpecialMemberOverloadResult::NoMemberOrDeleted) {
+        if (CXXConstructorDecl *ExplicitCD =
+                LookupCopyingConstructor(Subobject, 0);
+            ExplicitCD && !ExplicitCD->isDeleted() &&
+            ExplicitCD->isCopyConstructor())
+          CD = ExplicitCD;
+      }
       if (!CD || CD->isDeleted())
         continue;
 

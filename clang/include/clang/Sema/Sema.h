@@ -9740,7 +9740,7 @@ public:
   SpecialMemberOverloadResult
   LookupSpecialMember(CXXRecordDecl *D, CXXSpecialMemberKind SM, bool ConstArg,
                       bool VolatileArg, bool RValueThis, bool ConstThis,
-                      bool VolatileThis);
+                      bool VolatileThis, bool AllowExplicit = true);
 
   RedeclarationKind forRedeclarationInCurContext() const;
 
