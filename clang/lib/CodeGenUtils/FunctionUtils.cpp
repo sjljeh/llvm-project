@@ -84,9 +84,26 @@ void checkTargetFeatures(ASTContext &Ctx, DiagnosticsEngine &Diags,
   bool IsHipStdPar = LangOpts.HIPStdPar && LangOpts.CUDAIsDevice;
   if (BuiltinID) {
     StringRef FeatureList(Ctx.BuiltinInfo.getRequiredFeatures(BuiltinID));
+    bool AllowMSVCScalarSSEThunk = false;
+    if (Ctx.getTargetInfo().getTriple().isWindowsMSVCEnvironment() &&
+        Ctx.getTargetInfo().getTriple().isX86()) {
+      switch (BuiltinID) {
+      case X86::BI_mm_getcsr:
+      case X86::BI_mm_setcsr:
+      case X86::BI_mm_sfence:
+      case X86::BI_mm_lfence:
+      case X86::BI_mm_mfence:
+      case X86::BI_mm_clflush:
+      case X86::BI_mm_prefetch:
+        AllowMSVCScalarSSEThunk = true;
+        break;
+      default:
+        break;
+      }
+    }
     if (!Builtin::evaluateRequiredTargetFeatures(FeatureList,
                                                  CallerFeatureMap) &&
-        !IsHipStdPar)
+        !AllowMSVCScalarSSEThunk && !IsHipStdPar)
       Diags.Report(Loc, diag::err_builtin_needs_feature)
           << TargetDecl->getDeclName() << FeatureList;
   } else if (!TargetDecl->isMultiVersion() &&

@@ -1828,11 +1828,24 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
   case X86::BI_mm_prefetch: {
     Value *Address = Ops[0];
     ConstantInt *C = cast<ConstantInt>(Ops[1]);
-    Value *RW = ConstantInt::get(Int32Ty, (C->getZExtValue() >> 2) & 0x1);
-    Value *Locality = ConstantInt::get(Int32Ty, C->getZExtValue() & 0x3);
+    uint64_t Hint = C->getZExtValue();
+    Value *RW = ConstantInt::get(Int32Ty, (Hint >> 2) & 0x1);
+    Value *Locality = ConstantInt::get(Int32Ty, Hint & 0x3);
     Value *Data = ConstantInt::get(Int32Ty, 1);
-    Function *F = CGM.getIntrinsic(Intrinsic::prefetch, Address->getType());
-    return Builder.CreateCall(F, {Address, RW, Locality, Data});
+    if (HasCurFnFeature("sse")) {
+      Function *F = CGM.getIntrinsic(Intrinsic::prefetch, Address->getType());
+      return Builder.CreateCall(F, {Address, RW, Locality, Data});
+    }
+    auto *FTy = llvm::FunctionType::get(VoidTy, {Address->getType()}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_prefetch_" + std::to_string(Hint), "sse", 0, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Function *PF =
+              CGM.getIntrinsic(Intrinsic::prefetch, Address->getType());
+          TB.CreateCall(PF, {F->getArg(0), RW, Locality, Data});
+          TB.CreateRetVoid();
+        });
+    return CallMSVCThunk(Thunk, {Address});
   }
   case X86::BI_m_prefetch:
   case X86::BI_m_prefetchw: {
@@ -1846,17 +1859,54 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     return Builder.CreateCall(F, {Address, RW, Locality, Data});
   }
   case X86::BI_mm_clflush: {
-    return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse2_clflush),
-                              Ops[0]);
+    if (HasCurFnFeature("sse2"))
+      return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse2_clflush),
+                                Ops[0]);
+    auto *FTy = llvm::FunctionType::get(VoidTy, {Ops[0]->getType()}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_clflush", "sse2", 0, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          TB.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse2_clflush),
+                        F->getArg(0));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCThunk(Thunk, {Ops[0]});
   }
   case X86::BI_mm_lfence: {
-    return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse2_lfence));
+    if (HasCurFnFeature("sse2"))
+      return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse2_lfence));
+    auto *FTy = llvm::FunctionType::get(VoidTy, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_lfence", "sse2", 0, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *) {
+          TB.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse2_lfence));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCThunk(Thunk, {});
   }
   case X86::BI_mm_mfence: {
-    return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse2_mfence));
+    if (HasCurFnFeature("sse2"))
+      return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse2_mfence));
+    auto *FTy = llvm::FunctionType::get(VoidTy, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_mfence", "sse2", 0, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *) {
+          TB.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse2_mfence));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCThunk(Thunk, {});
   }
   case X86::BI_mm_sfence: {
-    return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse_sfence));
+    if (HasCurFnFeature("sse"))
+      return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse_sfence));
+    auto *FTy = llvm::FunctionType::get(VoidTy, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_sfence", "sse", 0, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *) {
+          TB.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse_sfence));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCThunk(Thunk, {});
   }
   case X86::BI_mm_pause: {
     return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse2_pause));
@@ -1998,6 +2048,19 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
   }
   case X86::BI_mm_setcsr:
   case X86::BI__builtin_ia32_ldmxcsr: {
+    if (BuiltinID == X86::BI_mm_setcsr && !HasCurFnFeature("sse")) {
+      auto *FTy = llvm::FunctionType::get(VoidTy, {Int32Ty}, false);
+      llvm::Function *Thunk = GetOrCreateMSVCThunk(
+          "mm_setcsr", "sse", 0, FTy, /*IsFP=*/false,
+          [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+            llvm::AllocaInst *Slot = TB.CreateAlloca(Int32Ty);
+            Slot->setAlignment(llvm::Align(4));
+            TB.CreateStore(F->getArg(0), Slot);
+            TB.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse_ldmxcsr), Slot);
+            TB.CreateRetVoid();
+          });
+      return CallMSVCThunk(Thunk, {Ops[0]});
+    }
     RawAddress Tmp = CreateMemTempWithoutCast(E->getArg(0)->getType());
     Builder.CreateStore(Ops[0], Tmp);
     return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse_ldmxcsr),
@@ -2005,6 +2068,18 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
   }
   case X86::BI_mm_getcsr:
   case X86::BI__builtin_ia32_stmxcsr: {
+    if (BuiltinID == X86::BI_mm_getcsr && !HasCurFnFeature("sse")) {
+      auto *FTy = llvm::FunctionType::get(Int32Ty, false);
+      llvm::Function *Thunk = GetOrCreateMSVCThunk(
+          "mm_getcsr", "sse", 0, FTy, /*IsFP=*/false,
+          [&](llvm::IRBuilder<> &TB, llvm::Function *) {
+            llvm::AllocaInst *Slot = TB.CreateAlloca(Int32Ty);
+            Slot->setAlignment(llvm::Align(4));
+            TB.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse_stmxcsr), Slot);
+            TB.CreateRet(TB.CreateLoad(Int32Ty, Slot, "stmxcsr"));
+          });
+      return CallMSVCThunk(Thunk, {});
+    }
     RawAddress Tmp = CreateMemTempWithoutCast(E->getType());
     Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse_stmxcsr),
                        Tmp.getPointer());
