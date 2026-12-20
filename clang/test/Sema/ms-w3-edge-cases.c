@@ -29,6 +29,7 @@
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SEH_UNINIT_IN_EXCEPT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SEH_UNINIT_AFTER /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /we4701 /DNEG_SEH_MAYBE_4701 /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-MAYBE %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_EXPLICIT_LIB_CONFLICT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-CONFLICT %s
 
 // ERR-REC: all paths through this function will call itself
 // ERR-SPECTRE: __declspec attribute 'spectre' is not supported
@@ -36,6 +37,7 @@
 // ERR-CONV: implicit conversion from 'int' to
 // ERR-UNINIT: is uninitialized when used
 // ERR-MAYBE: may be uninitialized when used
+// ERR-CONFLICT: conflicting types for 'acosh'
 
 // Uncalled inline infinite recursion (e.g. header wrappers) must not warn.
 static __inline int uncalled_inline_rec(int x) { return uncalled_inline_rec(x); }
@@ -173,6 +175,16 @@ int test_discarded_expr_stmts(int cond) {
     (int)branch_var;
   return cond;
 }
+
+#ifndef __cplusplus
+// Headerless redefinitions of C99/C11 math/CRT names must not warn against
+// Clang's implicit library builtins under MSVC compatibility mode.
+#ifndef NEG_EXPLICIT_LIB_CONFLICT
+int acosh(double a0) { (void)a0; return 0; }
+int cabs(double a0) { (void)a0; return 0; }
+int carg(double a0) { (void)a0; return 0; }
+#endif
+#endif
 
 // Negative (must-warn) test cases:
 #ifdef NEG_CALLED_INLINE_REC
@@ -323,4 +335,9 @@ int neg_seh_maybe_4701(volatile int *p) {
     return -1;
   return 0;
 }
+#endif
+
+#ifdef NEG_EXPLICIT_LIB_CONFLICT
+double acosh(double);
+int acosh(double a0) { (void)a0; return 0; }
 #endif

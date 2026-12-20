@@ -4649,11 +4649,16 @@ bool Sema::MergeFunctionDecl(FunctionDecl *New, NamedDecl *&OldD, Scope *S,
       return MergeCompatibleFunctionDecls(New, Old, S, MergeTypeWithOld);
 
     // If it's actually a library-defined builtin function like 'malloc'
-    // or 'printf', just warn about the incompatible redeclaration.
+    // or 'printf', just warn about the incompatible redeclaration. MSVC does
+    // not inject implicit C99/C11 library prototypes without headers, so stay
+    // silent in MSVC compatibility mode (explicit prior declarations still
+    // diagnose conflicting types).
     if (Context.BuiltinInfo.isPredefinedLibFunction(BuiltinID)) {
-      Diag(New->getLocation(), diag::warn_redecl_library_builtin) << New;
-      Diag(OldLocation, diag::note_previous_builtin_declaration)
-        << Old << Old->getType();
+      if (!getLangOpts().MSVCCompat) {
+        Diag(New->getLocation(), diag::warn_redecl_library_builtin) << New;
+        Diag(OldLocation, diag::note_previous_builtin_declaration)
+          << Old << Old->getType();
+      }
       return false;
     }
 
