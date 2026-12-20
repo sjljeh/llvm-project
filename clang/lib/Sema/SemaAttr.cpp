@@ -1038,8 +1038,8 @@ void Sema::ActOnPragmaMSInitSeg(SourceLocation PragmaLocation,
                                 StringLiteral *SegmentName,
                                 IdentifierLoc *Func) {
   // There's no stack to maintain, so we just have a current section.  When we
-  // see the default section, reset our current section back to null so we stop
-  // tacking on unnecessary attributes.
+  // see the default section with no custom exit function, reset our current
+  // section back to null so we stop tacking on unnecessary attributes.
   CurInitSeg.Segment =
       SegmentName->getString() == ".CRT$XCU" ? nullptr : SegmentName;
   CurInitSeg.PragmaLocation = PragmaLocation;
@@ -1057,18 +1057,29 @@ void Sema::ActOnPragmaMSInitSeg(SourceLocation PragmaLocation,
       return;
     }
 
-    // the required type is: int __cdecl myexit (void (__cdecl *pf)(void))
-    QualType FnTy = FD->getType();
-    const auto *Proto = FnTy->getAs<FunctionProtoType>();
-    bool Valid = Proto && Proto->getReturnType()->isIntegerType() &&
-                 Proto->getNumParams() == 1 &&
-                 Proto->getParamType(0)->isFunctionPointerType();
+    // The required type is: int __cdecl myexit(void (__cdecl *pf)(void))
+    const auto *Proto = FD->getType()->getAs<FunctionProtoType>();
+    bool Valid = false;
+    if (Proto && !Proto->isVariadic() && Proto->getCallConv() == CC_C &&
+        Context.hasSameUnqualifiedType(Proto->getReturnType(), Context.IntTy) &&
+        Proto->getNumParams() == 1) {
+      if (const auto *PT = Proto->getParamType(0)->getAs<PointerType>()) {
+        if (const auto *CBProto =
+                PT->getPointeeType()->getAs<FunctionProtoType>()) {
+          Valid = !CBProto->isVariadic() && CBProto->getCallConv() == CC_C &&
+                  Context.hasSameUnqualifiedType(CBProto->getReturnType(),
+                                                 Context.VoidTy) &&
+                  CBProto->getNumParams() == 0;
+        }
+      }
+    }
     if (!Valid) {
       Diag(Func->getLoc(), diag::err_pragma_init_seg_bad_func_type)
           << FD->getDeclName();
       return;
     }
 
+    CurInitSeg.Segment = SegmentName;
     CurInitSeg.Func = FD;
   }
 }
