@@ -72,6 +72,7 @@ private:
 
 public:
   unsigned getCharacteristics() const { return Characteristics; }
+  void addCharacteristics(unsigned Flags) const { Characteristics |= Flags; }
   bool shouldOmitAlignment() const { return OmitAlignment; }
   void setOmitAlignment() { OmitAlignment = true; }
   MCSymbol *getCOMDATSymbol() const { return COMDATSymbol; }

@@ -22,7 +22,7 @@ END
 
 ; CHECK: <TestEqu>:
 ; CHECK: mov eax, dword ptr fs:[0x18]
-; CHECK: 3e 8b 15 00 00 df ff
+; CHECK: 8b 15 00 00 df ff
 ; CHECK: mov ecx, dword ptr [ebp + 0x8]
 ; CHECK: mov ebx, 0x30
 ; CHECK: ret

@@ -447,6 +447,9 @@ bool COFFMasmParser::parseDirectiveSegment(StringRef Directive, SMLoc Loc) {
   if (Readonly) {
     Flags &= ~COFF::IMAGE_SCN_MEM_WRITE;
   }
+  if (CodeMode == 16) {
+    Flags |= COFF::IMAGE_SCN_MEM_16BIT;
+  }
 
   unsigned PreviousCodeMode = getParser().getTargetParser().getCodeMode();
   if (CodeMode && getParser().getTargetParser().setCodeMode(CodeMode))
@@ -454,6 +457,10 @@ bool COFFMasmParser::parseDirectiveSegment(StringRef Directive, SMLoc Loc) {
 
   MCSection *Section = getContext().getCOFFSection(SectionName, Flags, "",
                                                    (COFF::COMDATType)(0));
+  if (CodeMode == 16) {
+    static_cast<MCSectionCOFF *>(Section)->addCharacteristics(
+        COFF::IMAGE_SCN_MEM_16BIT);
+  }
   if (Alignment != 0) {
     Section->setAlignment(Align(Alignment));
   }

@@ -129,6 +129,10 @@ static void applyRelX86(COFFLinkerContext &ctx, const SectionChunk &sec, uint8_t
                                uint64_t imageBase) {
   switch (type) {
   case IMAGE_REL_I386_ABSOLUTE: break;
+  case IMAGE_REL_I386_DIR16:
+    add16(off, s + imageBase);
+    break;
+  case IMAGE_REL_I386_REL16:    add16(off, s - p - 2); break;
   case IMAGE_REL_I386_DIR32:
     add32(off, s + imageBase);
     break;

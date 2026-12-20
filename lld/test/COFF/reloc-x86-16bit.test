@@ -1,0 +1,10 @@
+# REQUIRES: x86
+# RUN: llvm-ml -m32 /c /Fo %t1.obj %S/Inputs/reloc-x86-16bit-a.asm
+# RUN: llvm-ml -m32 /c /Fo %t2.obj %S/Inputs/reloc-x86-16bit-b.asm
+# RUN: lld-link /machine:x86 /safeseh:no /entry:start16 /subsystem:native /nodefaultlib /base:0x10000 /out:%t.exe %t1.obj %t2.obj
+# RUN: llvm-objdump -s -j .text %t.exe | FileCheck %s
+
+# Verify IMAGE_REL_I386_REL16 (call _target16 at +0x10 from end of call at +0x3 -> disp16 0x000d)
+# and IMAGE_REL_I386_DIR16 (mov ax, OFFSET _target16 -> low 16 bits of 0x10000 + 0x1000 + 0x10 = 0x1010).
+# CHECK: Contents of section .text:
+# CHECK: 11000 e80d00b8 1010c3

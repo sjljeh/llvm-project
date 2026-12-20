@@ -3338,6 +3338,17 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
       MaybeDirectBranchDest = false;
   }
 
+  // MASM (ml.exe) elides redundant default segment override prefixes:
+  // SS: is the architectural default when BP/SP/EBP/ESP is the base register
+  // (or BP in 16-bit [si+bp]/[di+bp]), and DS: is the default otherwise.
+  if (getParser().isParsingMasm() && !is64BitMode() && RegNo) {
+    bool UsesSS = BaseReg == X86::BP || BaseReg == X86::SP ||
+                  BaseReg == X86::EBP || BaseReg == X86::ESP ||
+                  IndexReg == X86::BP;
+    if ((UsesSS && RegNo == X86::SS) || (!UsesSS && RegNo == X86::DS))
+      RegNo = MCRegister();
+  }
+
   if (CheckDispOverflow(BaseReg, IndexReg, Disp, Start))
     return true;
 
@@ -5296,6 +5307,30 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
                                          false /*isParsingIntelSyntax()*/));
         Op.setTokenValue(Base);
       }
+    }
+  }
+
+  // In 16-bit Intel/MASM mode (unless .code16gcc or data32 switched mode to
+  // 32-bit above), direct 'call', 'ret'/'retn', and 'retf' must select 16-bit
+  // encodings (0xE8 rel16, 0xC3/0xC2, 0xCB/0xCA) instead of the 32-bit
+  // Not64BitMode definitions that emit a spurious 0x66 prefix.
+  if (Match.empty() && is16BitMode() && !Code16GCC) {
+    StringRef Att16Mnemonic;
+    if (Mnemonic == "ret" || Mnemonic == "retn")
+      Att16Mnemonic = "retw";
+    else if (Mnemonic == "retf")
+      Att16Mnemonic = "lretw";
+    else if (Mnemonic == "call" && Operands.size() == 2 &&
+             static_cast<X86Operand *>(Operands[1].get())->isAbsMem())
+      Att16Mnemonic = "callw";
+    if (!Att16Mnemonic.empty()) {
+      Op.setTokenValue(Att16Mnemonic);
+      unsigned M = MatchInstruction(Operands, Inst, ErrorInfo, MissingFeatures,
+                                    MatchingInlineAsm,
+                                    false /*isParsingIntelSyntax()*/);
+      Op.setTokenValue(Base);
+      if (M == Match_Success)
+        Match.push_back(M);
     }
   }
 
