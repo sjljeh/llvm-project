@@ -19856,8 +19856,11 @@ void Sema::MarkFunctionReferenced(SourceLocation Loc, FunctionDecl *Func,
   Func->setReferenced();
 
   // Recursive functions aren't really used until they're used from some other
-  // context.
-  bool IsRecursiveCall = CurContext == Func;
+  // context. Compare canonical declarations so calls through a using-decl or
+  // prior redeclaration still recognize self-recursion.
+  const auto *CurFD = dyn_cast_or_null<FunctionDecl>(CurContext);
+  bool IsRecursiveCall =
+      CurFD && CurFD->getCanonicalDecl() == Func->getCanonicalDecl();
 
   // C++11 [basic.def.odr]p3:
   //   A function whose name appears as a potentially-evaluated expression is

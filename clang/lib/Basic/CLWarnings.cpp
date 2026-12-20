@@ -48,10 +48,10 @@ clang::diagGroupsFromCLWarningID(unsigned CLWarningID) {
   case 4290: return {diag::Group::DynamicExceptionSpec};
   case 4305: return {diag::Group::LiteralConversion,
                      diag::Group::ConstantConversion,
-                     diag::Group::PointerToSmallIntCast};
-  case 4309: return {diag::Group::ConstantConversion};
-  case 4311: return {diag::Group::PointerToInt32Cast,
+                     diag::Group::PointerToSmallIntCast,
                      diag::Group::PointerToEnumCast};
+  case 4309: return {diag::Group::ConstantConversion};
+  case 4311: return {diag::Group::PointerToInt32Cast};
   case 4312: return {diag::Group::IntToPointerCast};
   case 4313: return {diag::Group::FormatInsufficientArgs};
   case 4324: return {diag::Group::Padded};
@@ -60,7 +60,8 @@ clang::diagGroupsFromCLWarningID(unsigned CLWarningID) {
   case 4477: return {diag::Group::FormatTypeMismatch};
   case 4505: return {diag::Group::UnusedFunction};
   case 4532: return {diag::Group::JumpSEHFinally};
-  case 4701: return {diag::Group::UninitializedSometimes};
+  case 4701: return {diag::Group::UninitializedSometimes,
+                     diag::Group::UninitializedMaybe};
   case 4715: return {diag::Group::ReturnType};
   case 4716: return {diag::Group::ReturnType};
   case 4717: return {diag::Group::InfiniteRecursion};

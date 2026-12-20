@@ -13673,6 +13673,12 @@ namespace {
       } else if (isa<TranslationUnitDecl>(OrigDecl->getDeclContext()) ||
                  isa<NamespaceDecl>(OrigDecl->getDeclContext()) ||
                  DRE->getDecl()->getType()->isRecordType()) {
+        if (S.getLangOpts().MSVCCompat) {
+          if (const RecordDecl *RD =
+                  DRE->getDecl()->getType()->getAsRecordDecl();
+              RD && RD->hasAttr<MSIntrinsicTypeAttr>())
+            return;
+        }
         diag = diag::warn_uninit_self_reference_in_init;
       } else {
         // Local variables will be handled by the CFG analysis.

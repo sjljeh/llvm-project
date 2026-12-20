@@ -403,8 +403,15 @@ void ClassifyRefs::VisitBinaryOperator(const BinaryOperator *BO) {
     if (BO->getOpcode() == BO_Assign &&
         DC->getParentASTContext().getLangOpts().MSVCCompat) {
       FindVarResult LHSVar = findVar(BO->getLHS(), DC);
+      auto IsMSVCVectorType = [](QualType QT) {
+        if (QT->isVectorType())
+          return true;
+        if (const RecordDecl *RD = QT->getAsRecordDecl())
+          return RD->hasAttr<MSIntrinsicTypeAttr>();
+        return false;
+      };
       if (const VarDecl *VD = LHSVar.getDecl();
-          VD && VD->getType()->isVectorType())
+          VD && IsMSVCVectorType(VD->getType()))
         ignoreRefsToVar(BO->getRHS(), VD);
     }
   }

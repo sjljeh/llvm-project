@@ -14,6 +14,7 @@
 // RUN: not %clang_cl -m64 /TP /W3 /we4189 -fms-compatibility-version=19.33 /DCHECK_CONSTEXPR_VS2019 /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-4189 %s
 // RUN: not %clang_cl -m64 /TC /W3 /we4311 /DNEG_4311 /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-4311 %s
 // RUN: not %clang_cl -m64 /TC /W3 /we4305 /DNEG_4305 /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-4305 %s
+// RUN: not %clang_cl -m64 /TC /W3 /we4305 /DNEG_4305_ENUM /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-4305-ENUM %s
 // RUN: %clang_cl -m64 /TC /W3 /we4305 /DNEG_4305_SUPPRESS /Zs -- %s
 // RUN: not %clang_cl -m64 /TC /W3 /we4477 /DNEG_4477 /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-4477 %s
 // RUN: not %clang_cl -m64 /TC /W3 /we4313 /DNEG_4313 /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-4313 %s
@@ -26,6 +27,7 @@
 // ERR-4189: unused variable
 // ERR-4311: cast to smaller integer type 'unsigned long' from 'void *'
 // ERR-4305: cast to smaller integer type 'unsigned char' from 'void *'
+// ERR-4305-ENUM: cast to smaller integer type 'enum InterfaceType' from 'void *'
 // ERR-4477: format specifies type 'int' but the argument has type 'long long'
 // ERR-4313: more '%' conversions than data arguments
 // ERR-4090: discards qualifiers
@@ -58,11 +60,17 @@ void test_constexpr_local(void) {
 }
 #endif
 
-#if !defined(NEG_4305) && !defined(NEG_4305_SUPPRESS)
-// (unsigned char)PVOID and (unsigned short)PVOID are C4305 (not C4311) and
-// silent under /W3 /we4311.
+enum InterfaceType { IF_Internal = 0, IF_Isa = 1 };
+
+#if !defined(NEG_4305) && !defined(NEG_4305_ENUM) && !defined(NEG_4305_SUPPRESS)
+// (unsigned char)PVOID, (unsigned short)PVOID, and (enum E)PVOID/PINT are
+// C4305 (not C4311) and silent under /W3 /we4311.
 unsigned char test_pvoid_to_uchar(void *p) { return (unsigned char)p; }
 unsigned short test_pvoid_to_ushort(void *p) { return (unsigned short)p; }
+#ifndef __cplusplus
+enum InterfaceType test_pvoid_to_enum(void *p) { return (enum InterfaceType)p; }
+enum InterfaceType test_pint_to_enum(int *p) { return (enum InterfaceType)p; }
+#endif
 #endif
 
 // Non-literal format string (format-security) is not C4477, and %.*S is valid
@@ -104,10 +112,18 @@ unsigned long neg_4311(void *p) { return (unsigned long)p; }
 unsigned char neg_4305(void *p) { return (unsigned char)p; }
 #endif
 
+#ifdef NEG_4305_ENUM
+enum InterfaceType neg_4305_enum(void *p) { return (enum InterfaceType)p; }
+#endif
+
 #ifdef NEG_4305_SUPPRESS
 unsigned char neg_4305_suppressed(void *p) {
 #pragma warning(suppress: 4305)
   return (unsigned char)p;
+}
+enum InterfaceType neg_4305_enum_suppressed(void *p) {
+#pragma warning(suppress: 4305)
+  return (enum InterfaceType)p;
 }
 #endif
 

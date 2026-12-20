@@ -11,6 +11,7 @@
 
 // 2. Genuine violations (zero false negatives) must still diagnose under /W3 /WX.
 // RUN: not %clang_cl -m64 /TP /W3 /WX /DNEG_CALLED_INLINE_REC /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-REC %s
+// RUN: not %clang_cl -m64 /TP /W3 /WX /DNEG_CALLED_USING_REC /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-REC %s
 // RUN: not %clang_cl -m64 /TP /W3 /WX /DNEG_DLLEXPORT_INLINE_REC /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-REC %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_NONINLINE_REC /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-REC %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SPECTRE_BAD /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-SPECTRE %s
@@ -18,6 +19,8 @@
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_C_OVERFLOW /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-CONV %s
 // RUN: not %clang_cl -m64 /TP /W3 /WX /DNEG_CPP_CHAR255 /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-CONV %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SIMD_UNINIT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_MS_SIMD_UNINIT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_PLAIN_STRUCT_SELFINIT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SCALAR_SELFINIT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_REAL_UNINIT_CAST /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_REAL_UNINIT_CALL /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
@@ -32,6 +35,15 @@
 static __inline int uncalled_inline_rec(int x) { return uncalled_inline_rec(x); }
 #ifdef __cplusplus
 inline int uncalled_cpp_inline_rec(int x) { return uncalled_cpp_inline_rec(x); }
+// Redeclaration + UsingShadowDecl (stlport _cstdio.h pattern): must still be
+// recognized as self-recursive and deferred when uncalled.
+extern "C" int __cdecl stlport_vsnprintf(char *, unsigned int, const char *);
+namespace std_repro {
+using ::stlport_vsnprintf;
+}
+inline int stlport_vsnprintf(char *s1, unsigned int n, const char *s2) {
+  return std_repro::stlport_vsnprintf(s1, n, s2);
+}
 #endif
 
 // Supported MSVC declspecs and variadic __fastcall.
@@ -66,7 +78,8 @@ unsigned long test_seh_filter_init(volatile int *p) {
   }
 }
 
-// SIMD vector self-initialization and self-assignment lane merge idioms.
+// SIMD vector self-initialization and self-assignment lane merge idioms
+// (both GNU vector types and MSVC __declspec(intrin_type) structs/unions).
 typedef double v2df __attribute__((__vector_size__(16)));
 v2df merge_lane(v2df dst, double x);
 
@@ -79,6 +92,25 @@ v2df test_simd_self_assign(double x) {
   v2df d;
   d = merge_lane(d, x);
   return d;
+}
+
+typedef union __declspec(intrin_type) __declspec(align(16)) ms_m128 {
+  float f[4];
+} ms_m128;
+typedef struct __declspec(intrin_type) __declspec(align(16)) ms_m128d {
+  double d[2];
+} ms_m128d;
+extern ms_m128d ms_cvtss_sd(ms_m128d, ms_m128);
+
+double test_ms_simd_self_init(ms_m128 x) {
+  ms_m128d d = ms_cvtss_sd(d, x);
+  return d.d[0];
+}
+
+double test_ms_simd_self_assign(ms_m128 x) {
+  ms_m128d d;
+  d = ms_cvtss_sd(d, x);
+  return d.d[0];
 }
 
 // Discarded variable expression statements (like UNREFERENCED_PARAMETER).
@@ -97,6 +129,12 @@ int test_discarded_expr_stmts(int cond) {
 #ifdef NEG_CALLED_INLINE_REC
 inline int called_inline_rec(int x) { return called_inline_rec(x); }
 int call_it(int x) { return called_inline_rec(x); }
+#endif
+
+#ifdef NEG_CALLED_USING_REC
+int call_stlport_vsnprintf(char *s, unsigned int n, const char *f) {
+  return std_repro::stlport_vsnprintf(s, n, f);
+}
 #endif
 
 #ifdef NEG_DLLEXPORT_INLINE_REC
@@ -137,6 +175,24 @@ void neg_cpp_char255(void) {
 v2df neg_simd_uninit(void) {
   v2df d;
   return d;
+}
+#endif
+
+#ifdef NEG_MS_SIMD_UNINIT
+ms_m128d neg_ms_simd_uninit(void) {
+  ms_m128d d;
+  return d;
+}
+#endif
+
+#ifdef NEG_PLAIN_STRUCT_SELFINIT
+struct PlainStruct {
+  double d[2];
+};
+struct PlainStruct merge_plain(struct PlainStruct a, double x);
+struct PlainStruct neg_plain_struct_selfinit(double x) {
+  struct PlainStruct p = merge_plain(p, x);
+  return p;
 }
 #endif
 

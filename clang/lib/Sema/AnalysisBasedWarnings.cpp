@@ -1193,7 +1193,14 @@ static bool DiagnoseUninitializedUse(Sema &S, const VarDecl *VD,
       ContainsReference CR(S.Context, DRE);
       CR.Visit(Initializer);
       if (CR.doesContainReference()) {
-        if (S.getLangOpts().MSVCCompat && VD->getType()->isVectorType())
+        auto IsMSVCVectorType = [](QualType QT) {
+          if (QT->isVectorType())
+            return true;
+          if (const RecordDecl *RD = QT->getAsRecordDecl())
+            return RD->hasAttr<MSIntrinsicTypeAttr>();
+          return false;
+        };
+        if (S.getLangOpts().MSVCCompat && IsMSVCVectorType(VD->getType()))
           return false;
         S.Diag(DRE->getBeginLoc(), diag::warn_uninit_self_reference_in_init)
             << VD->getDeclName() << VD->getLocation() << DRE->getSourceRange();
