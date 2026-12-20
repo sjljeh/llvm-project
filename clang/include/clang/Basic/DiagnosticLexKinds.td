@@ -247,7 +247,7 @@ def warn_ucn_not_valid_in_c89_literal : ExtWarn<
 def ext_nonstandard_escape : Extension<
   "use of non-standard escape character '\\%0'">;
 def ext_unknown_escape : ExtWarn<"unknown escape sequence '\\%0'">,
-  InGroup<DiagGroup<"unknown-escape-sequence">>;
+  InGroup<UnknownEscapeSequence>;
 def err_invalid_digit : Error<
   "invalid digit '%0' in %select{decimal|octal|binary}1 constant">;
 def err_invalid_suffix_constant : Error<

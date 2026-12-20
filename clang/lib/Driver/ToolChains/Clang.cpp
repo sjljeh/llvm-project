@@ -6921,10 +6921,46 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
 
   Args.AddAllArgs(CmdArgs, options::OPT_R_Group);
 
+  unsigned CLWarningLevel = 1; // MSVC defaults to /W1.
+  for (const Arg *A : Args.filtered(options::OPT_W_Group, options::OPT_w)) {
+    const Arg *Orig = A->getAlias() ? A->getAlias() : &A->getBaseArg();
+    switch (Orig->getOption().getID()) {
+    case options::OPT__SLASH_W0:
+    case options::OPT__SLASH_w_flag:
+    case options::OPT_w:
+      CLWarningLevel = 0;
+      break;
+    case options::OPT__SLASH_W1:
+      CLWarningLevel = 1;
+      break;
+    case options::OPT__SLASH_W2:
+      CLWarningLevel = 2;
+      break;
+    case options::OPT__SLASH_W3:
+      CLWarningLevel = 3;
+      break;
+    case options::OPT__SLASH_W4:
+    case options::OPT_WCL4:
+      CLWarningLevel = 4;
+      break;
+    case options::OPT__SLASH_Wall:
+      CLWarningLevel = 5;
+      break;
+    default:
+      break;
+    }
+  }
+
   for (const Arg *A :
-       Args.filtered(options::OPT_W_Group, options::OPT__SLASH_wd)) {
+       Args.filtered(options::OPT_W_Group, options::OPT__SLASH_wd,
+                     options::OPT__SLASH_we, options::OPT__SLASH_w1,
+                     options::OPT__SLASH_w2, options::OPT__SLASH_w3,
+                     options::OPT__SLASH_w4)) {
     A->claim();
-    if (A->getOption().getID() == options::OPT__SLASH_wd) {
+    unsigned OptID = A->getOption().getID();
+    if (OptID == options::OPT__SLASH_wd || OptID == options::OPT__SLASH_we ||
+        OptID == options::OPT__SLASH_w1 || OptID == options::OPT__SLASH_w2 ||
+        OptID == options::OPT__SLASH_w3 || OptID == options::OPT__SLASH_w4) {
       unsigned WarningNumber;
       if (StringRef(A->getValue()).getAsInteger(10, WarningNumber)) {
         D.Diag(diag::err_drv_invalid_int_value)
@@ -6932,9 +6968,26 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
         continue;
       }
 
-      if (auto Group = diagGroupFromCLWarningID(WarningNumber)) {
+      StringRef Prefix;
+      if (OptID == options::OPT__SLASH_wd) {
+        Prefix = "-Wno-";
+      } else if (OptID == options::OPT__SLASH_we) {
+        Prefix = "-Werror=";
+      } else {
+        unsigned ReqLevel =
+            OptID == options::OPT__SLASH_w1
+                ? 1
+                : (OptID == options::OPT__SLASH_w2
+                       ? 2
+                       : (OptID == options::OPT__SLASH_w3 ? 3 : 4));
+        if (CLWarningLevel < ReqLevel)
+          continue;
+        Prefix = "-W";
+      }
+
+      for (diag::Group Group : diagGroupsFromCLWarningID(WarningNumber)) {
         CmdArgs.push_back(Args.MakeArgString(
-            "-Wno-" + DiagnosticIDs::getWarningOptionForGroup(*Group)));
+            Prefix + DiagnosticIDs::getWarningOptionForGroup(Group)));
       }
       continue;
     }

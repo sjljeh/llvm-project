@@ -16,14 +16,61 @@
 
 using namespace clang;
 
-std::optional<diag::Group>
-clang::diagGroupFromCLWarningID(unsigned CLWarningID) {
+llvm::SmallVector<diag::Group, 3>
+clang::diagGroupsFromCLWarningID(unsigned CLWarningID) {
   switch (CLWarningID) {
-  case 4005: return diag::Group::MacroRedefined;
-  case 4018: return diag::Group::SignCompare;
-  case 4100: return diag::Group::UnusedParameter;
-  case 4910: return diag::Group::DllexportExplicitInstantiationDecl;
-  case 4996: return diag::Group::DeprecatedDeclarations;
+  case 4005: return {diag::Group::MacroRedefined};
+  case 4013: return {diag::Group::ImplicitFunctionDeclare};
+  case 4018: return {diag::Group::SignCompare};
+  case 4047: return {diag::Group::IntConversion,
+                     diag::Group::IncompatiblePointerTypes};
+  case 4057: return {diag::Group::PointerSign};
+  case 4068: return {diag::Group::UnknownPragmas};
+  case 4090: return {diag::Group::IncompatiblePointerTypesDiscardsQualifiers};
+  case 4098: return {diag::Group::ReturnMismatch};
+  case 4100: return {diag::Group::UnusedParameter};
+  case 4101: return {diag::Group::UnusedVariable};
+  case 4113: return {diag::Group::IncompatibleFunctionPointerTypes};
+  case 4115: return {diag::Group::Visibility};
+  case 4129: return {diag::Group::UnknownEscapeSequence};
+  case 4133: return {diag::Group::IncompatiblePointerTypes};
+  case 4189: return {diag::Group::UnusedVariable};
+  case 4200: return {diag::Group::MicrosoftFlexibleArray};
+  case 4239: return {diag::Group::MicrosoftRefBindToTemp};
+  case 4244: return {diag::Group::ImplicitIntConversion,
+                     diag::Group::ImplicitFloatConversion,
+                     diag::Group::FloatConversion};
+  case 4245: return {diag::Group::SignConversion};
+  case 4263: return {diag::Group::OverloadedVirtual};
+  case 4267: return {diag::Group::Shorten64To32};
+  case 4273: return {diag::Group::MicrosoftInconsistentDllImport};
+  case 4290: return {diag::Group::DynamicExceptionSpec};
+  case 4305: return {diag::Group::LiteralConversion};
+  case 4309: return {diag::Group::ConstantConversion};
+  case 4311: return {diag::Group::PointerToIntCast};
+  case 4312: return {diag::Group::IntToPointerCast};
+  case 4313: return {diag::Group::Format};
+  case 4324: return {diag::Group::Padded};
+  case 4389: return {diag::Group::SignCompare};
+  case 4473: return {diag::Group::Format};
+  case 4477: return {diag::Group::Format};
+  case 4505: return {diag::Group::UnusedFunction};
+  case 4532: return {diag::Group::JumpSEHFinally};
+  case 4701: return {diag::Group::UninitializedSometimes};
+  case 4715: return {diag::Group::ReturnType};
+  case 4716: return {diag::Group::ReturnType};
+  case 4723: return {diag::Group::DivZero};
+  case 4838: return {diag::Group::CXX11Narrowing};
+  case 4910: return {diag::Group::DllexportExplicitInstantiationDecl};
+  case 4996: return {diag::Group::DeprecatedDeclarations};
   }
   return {};
+}
+
+std::optional<diag::Group>
+clang::diagGroupFromCLWarningID(unsigned CLWarningID) {
+  auto Groups = diagGroupsFromCLWarningID(CLWarningID);
+  if (Groups.empty())
+    return {};
+  return Groups.front();
 }

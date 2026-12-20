@@ -1550,15 +1550,16 @@ struct PragmaWarningHandler : public PragmaHandler {
           Ids.push_back(int(Value));
         }
 
-        // Only act on disable for now.
         diag::Severity SV = diag::Severity();
         if (Specifier == PPCallbacks::PWS_Disable)
           SV = diag::Severity::Ignored;
+        else if (Specifier == PPCallbacks::PWS_Error)
+          SV = diag::Severity::Error;
         if (SV != diag::Severity())
           for (int Id : Ids) {
-            if (auto Group = diagGroupFromCLWarningID(Id)) {
+            for (diag::Group Group : diagGroupsFromCLWarningID(Id)) {
               bool unknownDiag = PP.getDiagnostics().setSeverityForGroup(
-                  diag::Flavor::WarningOrError, *Group, SV, DiagLoc);
+                  diag::Flavor::WarningOrError, Group, SV, DiagLoc);
               assert(!unknownDiag &&
                      "wd table should only contain known diags");
               (void)unknownDiag;
