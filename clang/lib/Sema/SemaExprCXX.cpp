@@ -5557,6 +5557,12 @@ Sema::PerformImplicitConversion(Expr *From, QualType ToType,
     From = Res.get();
   }
 
+  if (SCS.MSNonConstLValueRefToRValue) {
+    Diag(From->getBeginLoc(), diag::ext_ms_lvalue_reference_bind_to_temporary)
+        << ToType.getNonReferenceType() << InitialFromType
+        << From->getSourceRange();
+  }
+
   // If this conversion sequence succeeded and involved implicitly converting a
   // _Nullable type to a _Nonnull one, complain.
   if (!isCast(CCK))

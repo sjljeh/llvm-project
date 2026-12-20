@@ -285,6 +285,7 @@ void StandardConversionSequence::setAsIdentityConversion() {
   BindsImplicitObjectArgumentWithoutRefQualifier = false;
   ObjCLifetimeConversionBinding = false;
   FromBracedInitList = false;
+  MSNonConstLValueRefToRValue = false;
   CopyConstructor = nullptr;
 }
 
@@ -4286,6 +4287,14 @@ static bool hasDeprecatedStringLiteralToCharPtrConversion(
           ICS.UserDefined.Before.DeprecatedStringLiteralToCharPtr);
 }
 
+static bool
+hasMSNonConstLValueRefToRValue(const ImplicitConversionSequence &ICS) {
+  return (ICS.isStandard() && ICS.Standard.MSNonConstLValueRefToRValue) ||
+         (ICS.isUserDefined() &&
+          (ICS.UserDefined.Before.MSNonConstLValueRefToRValue ||
+           ICS.UserDefined.After.MSNonConstLValueRefToRValue));
+}
+
 /// CompareImplicitConversionSequences - Compare two implicit
 /// conversion sequences to determine whether one is better than the
 /// other or if they are indistinguishable (C++ 13.3.3.2).
@@ -4333,6 +4342,17 @@ CompareImplicitConversionSequences(Sema &S, SourceLocation Loc,
       // Ill-formedness must not differ
       ICS1.isBad() == ICS2.isBad())
     return hasDeprecatedStringLiteralToCharPtrConversion(ICS1)
+               ? ImplicitConversionSequence::Worse
+               : ImplicitConversionSequence::Better;
+
+  // In MSVC compatibility mode, binding a non-const lvalue reference to a
+  // class rvalue is a fallback extension ranked worse than standard,
+  // user-defined, and ellipsis conversions.
+  if (S.getLangOpts().MSVCCompat &&
+      hasMSNonConstLValueRefToRValue(ICS1) !=
+          hasMSNonConstLValueRefToRValue(ICS2) &&
+      ICS1.isBad() == ICS2.isBad())
+    return hasMSNonConstLValueRefToRValue(ICS1)
                ? ImplicitConversionSequence::Worse
                : ImplicitConversionSequence::Better;
 
@@ -4835,9 +4855,12 @@ CompareQualificationConversions(Sema &S,
     return ImplicitConversionSequence::Indistinguishable;
 
   // Don't ever prefer a standard conversion sequence that uses the deprecated
-  // string literal array to pointer conversion.
-  bool CanPick1 = !SCS1.DeprecatedStringLiteralToCharPtr;
-  bool CanPick2 = !SCS2.DeprecatedStringLiteralToCharPtr;
+  // string literal array to pointer conversion or the MS non-const lvalue ref
+  // to class rvalue extension.
+  bool CanPick1 = !SCS1.DeprecatedStringLiteralToCharPtr &&
+                  !SCS1.MSNonConstLValueRefToRValue;
+  bool CanPick2 = !SCS2.DeprecatedStringLiteralToCharPtr &&
+                  !SCS2.MSNonConstLValueRefToRValue;
 
   // Objective-C++ ARC:
   //   Prefer qualification conversions not involving a change in lifetime
@@ -5356,6 +5379,7 @@ TryReferenceInit(Sema &S, Expr *Init, QualType DeclType,
     ICS.Standard.ObjCLifetimeConversionBinding =
         (RefConv & Sema::ReferenceConversions::ObjCLifetime) != 0;
     ICS.Standard.FromBracedInitList = false;
+    ICS.Standard.MSNonConstLValueRefToRValue = false;
     ICS.Standard.CopyConstructor = nullptr;
     ICS.Standard.DeprecatedStringLiteralToCharPtr = false;
   };
@@ -5408,6 +5432,18 @@ TryReferenceInit(Sema &S, Expr *Init, QualType DeclType,
   //        non-volatile const type (i.e., cv1 shall be const), or the reference
   //        shall be an rvalue reference.
   if (!isRValRef && (!T1.isConstQualified() || T1.isVolatileQualified())) {
+    if (S.getLangOpts().MSVCCompat && !S.isSFINAEContext() &&
+        !T1.isVolatileQualified() && !T1->isFunctionType() &&
+        InitCategory.isRValue() && T2->isRecordType() &&
+        RefRelationship == Sema::Ref_Compatible) {
+      // MSVC (without /permissive-) allows binding a non-const, non-volatile
+      // lvalue reference to a reference-compatible non-const class rvalue
+      // (C4239 at /W4), ranked worse than all standard, user-defined, and
+      // ellipsis conversions.
+      SetAsReferenceBinding(/*BindsDirectly=*/true);
+      ICS.Standard.MSNonConstLValueRefToRValue = true;
+      return ICS;
+    }
     if (InitCategory.isRValue() && RefRelationship != Sema::Ref_Incompatible)
       ICS.setBad(BadConversionSequence::lvalue_ref_to_rvalue, Init, DeclType);
     return ICS;
@@ -10936,10 +10972,12 @@ bool clang::isBetterOverloadCandidate(
       return ICS.isStandard() &&
              ICS.Standard.Second == ICK_Incompatible_Pointer_Conversion;
 
-    // The only ill-formed conversion we allow in C++ is the string literal to
-    // char* conversion, which is only considered ill-formed after C++11.
-    return S.getLangOpts().CPlusPlus11 && !S.getLangOpts().WritableStrings &&
-           hasDeprecatedStringLiteralToCharPtrConversion(ICS);
+    // The only ill-formed conversions we allow in C++ are the string literal to
+    // char* conversion (after C++11) and the MSVC non-const lvalue reference to
+    // class rvalue extension.
+    return (S.getLangOpts().CPlusPlus11 && !S.getLangOpts().WritableStrings &&
+            hasDeprecatedStringLiteralToCharPtrConversion(ICS)) ||
+           (S.getLangOpts().MSVCCompat && hasMSNonConstLValueRefToRValue(ICS));
   };
 
   // Define functions that don't require ill-formed conversions for a given

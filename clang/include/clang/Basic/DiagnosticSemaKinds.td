@@ -2543,6 +2543,10 @@ def err_lvalue_reference_bind_to_initlist : Error<
 def err_lvalue_reference_bind_to_temporary : Error<
   "%select{non-const|volatile}0 lvalue reference %diff{to type $ cannot bind "
   "to a temporary of type $|cannot bind to incompatible temporary}1,2">;
+def ext_ms_lvalue_reference_bind_to_temporary : Extension<
+  "binding non-const lvalue reference to type %0 to a temporary of type %1 "
+  "is a Microsoft extension">,
+  InGroup<MicrosoftRefBindToTemp>, SFINAEFailure;
 def err_lvalue_reference_bind_to_unrelated : Error<
   "%select{non-const|volatile}0 lvalue reference "
   "%diff{to type $ cannot bind to a value of unrelated type $|"

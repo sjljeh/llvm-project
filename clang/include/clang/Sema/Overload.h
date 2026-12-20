@@ -376,6 +376,11 @@ class Sema;
     LLVM_PREFERRED_TYPE(bool)
     unsigned FromBracedInitList : 1;
 
+    /// Whether this binds a non-const lvalue reference to a class rvalue as a
+    /// Microsoft compatibility extension (MSVC C4239).
+    LLVM_PREFERRED_TYPE(bool)
+    unsigned MSNonConstLValueRefToRValue : 1;
+
     /// FromType - The type that this conversion is converting
     /// from. This is an opaque pointer that can be translated into a
     /// QualType.

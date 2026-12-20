@@ -5635,7 +5635,13 @@ static void TryReferenceInitializationCore(Sema &S,
   //       shall be an rvalue reference.
   //       For address spaces, we interpret this to mean that an addr space
   //       of a reference "cv1 T1" is a superset of addr space of "cv2 T2".
-  if (isLValueRef &&
+  bool MSNonConstRefToClassRValue =
+      S.getLangOpts().MSVCCompat && !S.isSFINAEContext() && isLValueRef &&
+      !T1Quals.hasConst() && !T1Quals.hasVolatile() &&
+      T1Quals.isAddressSpaceSupersetOf(T2Quals, S.getASTContext()) &&
+      !T1Function && !InitCategory.isLValue() && T2->isRecordType() &&
+      RefRelationship == Sema::Ref_Compatible;
+  if (isLValueRef && !MSNonConstRefToClassRValue &&
       !(T1Quals.hasConst() && !T1Quals.hasVolatile() &&
         T1Quals.isAddressSpaceSupersetOf(T2Quals, S.getASTContext()))) {
     if (S.Context.getCanonicalType(T2) == S.Context.OverloadTy)
@@ -8221,6 +8227,15 @@ ExprResult InitializationSequence::Perform(Sema &S,
 
     case SK_BindReference:
       // Reference binding does not have any corresponding ASTs.
+      if (S.getLangOpts().MSVCCompat &&
+          Entity.getType()->isLValueReferenceType() &&
+          !DestType.isConstQualified() && !DestType.isVolatileQualified() &&
+          !CurInit.get()->isLValue()) {
+        S.Diag(Kind.getLocation(),
+               diag::ext_ms_lvalue_reference_bind_to_temporary)
+            << DestType << CurInit.get()->getType()
+            << CurInit.get()->getSourceRange();
+      }
 
       // Check exception specifications
       if (S.CheckExceptionSpecCompatibility(CurInit.get(), DestType))
@@ -8245,6 +8260,15 @@ ExprResult InitializationSequence::Perform(Sema &S,
     case SK_BindReferenceToTemporary: {
       // Make sure the "temporary" is actually an rvalue.
       assert(CurInit.get()->isPRValue() && "not a temporary");
+
+      if (S.getLangOpts().MSVCCompat &&
+          Entity.getType()->isLValueReferenceType() &&
+          !DestType.isConstQualified() && !DestType.isVolatileQualified()) {
+        S.Diag(Kind.getLocation(),
+               diag::ext_ms_lvalue_reference_bind_to_temporary)
+            << DestType << CurInit.get()->getType()
+            << CurInit.get()->getSourceRange();
+      }
 
       // Check exception specifications
       if (S.CheckExceptionSpecCompatibility(CurInit.get(), DestType))

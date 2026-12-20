@@ -1744,6 +1744,8 @@ def MicrosoftStringLiteralFromPredefined : DiagGroup<
     "microsoft-string-literal-from-predefined">;
 def MicrosoftInlineOnNonFunction : DiagGroup<
     "microsoft-inline-on-non-function">;
+def MicrosoftRefBindToTemp : DiagGroup<
+    "microsoft-ref-bind-to-temp">;
 def MicrosoftRelaxedConstantFold :
   DiagGroup<"relaxed-constant-fold">;
 
@@ -1766,7 +1768,7 @@ def Microsoft : DiagGroup<"microsoft",
      MicrosoftCommentPaste, MicrosoftEndOfFile,
      MicrosoftInitFromPredefined, MicrosoftStringLiteralFromPredefined,
      MicrosoftInconsistentDllImport, MicrosoftInlineOnNonFunction,
-     MicrosoftEmptyEnum]>;
+     MicrosoftRefBindToTemp, MicrosoftEmptyEnum]>;
 
 def ClangClPch : DiagGroup<"clang-cl-pch">;
 
