@@ -601,6 +601,20 @@ static StorageClass getStorageClass(const Decl *D) {
   return SC_None;
 }
 
+static bool hasStaticStorageClass(const NamedDecl *D,
+                                  const ASTContext &Context) {
+  if (getStorageClass(D->getCanonicalDecl()) == SC_Static)
+    return true;
+  // In Microsoft mode, redeclaring a previously non-static file-scope entity
+  // as static gives it internal linkage, matching MSVC.
+  if (Context.getLangOpts().MicrosoftExt) {
+    for (const Decl *Prev = D; Prev; Prev = Prev->getPreviousDecl())
+      if (getStorageClass(Prev) == SC_Static)
+        return true;
+  }
+  return false;
+}
+
 LinkageInfo
 LinkageComputer::getLVForNamespaceScopeDecl(const NamedDecl *D,
                                             LVComputationKind computation,
@@ -614,7 +628,7 @@ LinkageComputer::getLVForNamespaceScopeDecl(const NamedDecl *D,
   //   A name having namespace scope (3.3.6) has internal linkage if it
   //   is the name of
 
-  if ((getStorageClass(D->getCanonicalDecl()) == SC_Static) ||
+  if (hasStaticStorageClass(D, Context) ||
       (Context.getLangOpts().C23 && Var && Var->isConstexpr())) {
     // - a variable, variable template, function, or function template
     //   that is explicitly declared static; or
@@ -1374,7 +1388,7 @@ LinkageInfo LinkageComputer::getLVForLocalDecl(const NamedDecl *D,
       return LinkageInfo::internal();
 
     // This is a "void f();" which got merged with a file static.
-    if (Function->getCanonicalDecl()->getStorageClass() == SC_Static)
+    if (hasStaticStorageClass(Function, Function->getASTContext()))
       return LinkageInfo::internal();
 
     LinkageInfo LV;
@@ -3747,6 +3761,12 @@ bool FunctionDecl::isGlobal() const {
 
   if (getCanonicalDecl()->getStorageClass() == SC_Static)
     return false;
+
+  if (getASTContext().getLangOpts().MicrosoftExt) {
+    for (const FunctionDecl *Prev = this; Prev; Prev = Prev->getPreviousDecl())
+      if (Prev->getStorageClass() == SC_Static)
+        return false;
+  }
 
   for (const DeclContext *DC = getDeclContext();
        DC->isNamespace();
