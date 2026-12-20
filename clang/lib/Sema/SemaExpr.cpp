@@ -8993,8 +8993,12 @@ checkConditionalObjectPointersCompatibility(Sema &S, ExprResult &LHS,
   QualType lhptee = LHSTy->castAs<PointerType>()->getPointeeType();
   QualType rhptee = RHSTy->castAs<PointerType>()->getPointeeType();
 
-  // ignore qualifiers on void (C99 6.5.15p3, clause 6)
-  if (lhptee->isVoidType() && rhptee->isIncompleteOrObjectType()) {
+  // ignore qualifiers on void (C99 6.5.15p3, clause 6). Under Microsoft
+  // extensions, void* also implicitly combines with function pointers.
+  bool AllowFnPtr = S.getLangOpts().MicrosoftExt;
+  if (lhptee->isVoidType() &&
+      (rhptee->isIncompleteOrObjectType() ||
+       (AllowFnPtr && rhptee->isFunctionType()))) {
     // Figure out necessary qualifiers (C99 6.5.15p6)
     QualType destPointee
       = S.Context.getQualifiedType(lhptee, rhptee.getQualifiers());
@@ -9005,7 +9009,9 @@ checkConditionalObjectPointersCompatibility(Sema &S, ExprResult &LHS,
     RHS = S.ImpCastExprToType(RHS.get(), destType, CK_BitCast);
     return destType;
   }
-  if (rhptee->isVoidType() && lhptee->isIncompleteOrObjectType()) {
+  if (rhptee->isVoidType() &&
+      (lhptee->isIncompleteOrObjectType() ||
+       (AllowFnPtr && lhptee->isFunctionType()))) {
     QualType destPointee
       = S.Context.getQualifiedType(rhptee, lhptee.getQualifiers());
     QualType destType = S.Context.getPointerType(destPointee);

@@ -94,3 +94,14 @@ void test_proto_def(void) {
   // ms-note@-1 {{forward declaration of 'struct ProtoOnly'}} ms-w3-note@-1 {{forward declaration of 'struct ProtoOnly'}} std-note@-1 {{forward declaration of 'struct ProtoOnly'}}
   (void)po;
 }
+
+// 5. Conditional operator (?:) combining void* with function pointer under -fms-extensions.
+typedef void (*pfn_t)(void *);
+void *test_cond_void_fnptr(void *a, pfn_t b, const void *ca, int *ip, double *dp) {
+  void *r1 = a ? a : b;         // std-warning {{pointer type mismatch}}
+  void *r2 = a ? b : a;         // std-warning {{pointer type mismatch}}
+  const void *r3 = ca ? ca : b; // std-warning {{pointer type mismatch}}
+  // Incompatible object pointers must still diagnose in all modes.
+  void *r4 = a ? ip : dp; // ms-warning {{pointer type mismatch}} ms-w3-warning {{pointer type mismatch}} std-warning {{pointer type mismatch}}
+  return r1 ? r2 : (r3 ? r4 : a);
+}
