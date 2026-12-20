@@ -15,6 +15,8 @@
 
 #include "X86.h"
 #include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/CFG.h"
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/WinEHFuncInfo.h"
@@ -974,36 +976,255 @@ void WinEHStateFnPassImpl::insertStateNumberStore(Instruction *IP, int State) {
   Builder.CreateStore(Builder.getInt32(State), StateField, IsVolatile);
 }
 
+/// Return an existing `llvm.stacksave` in the same block preceding \p Before
+/// with no intervening SP-modifying instruction (non-static alloca or
+/// stackrestore), or nullptr if none is available.
+static Value *findPrecedingStackSave(Instruction *Before) {
+  for (auto It = Before->getIterator(), Begin = Before->getParent()->begin();
+       It != Begin;) {
+    --It;
+    if (auto *AI = dyn_cast<AllocaInst>(&*It)) {
+      if (!AI->isStaticAlloca())
+        return nullptr;
+    } else if (auto *II = dyn_cast<IntrinsicInst>(&*It)) {
+      if (II->getIntrinsicID() == Intrinsic::stacksave)
+        return II;
+      if (II->getIntrinsicID() == Intrinsic::stackrestore)
+        return nullptr;
+    }
+  }
+  return nullptr;
+}
+
+/// Find all blocks in \p ColorCatchRetDests (excluding \p AI's block) that lie
+/// inside \p AI's live stack lifetime:
+/// - If \p InAllocaCalls is non-empty (active un-inlined inalloca argument),
+///   the lifetime ends at the consuming inalloca CallBase(s).
+/// - Otherwise (inlined inalloca / dynamic alloca in a catch funclet), the
+///   lifetime ends at any non-lifetime use of \p AI in \p ColorBB or any
+///   `llvm.stackrestore` in \p ColorBB paired with \p PrecedingStackSave.
+static void findLiveCatchRetDests(
+    const AllocaInst *AI, const BasicBlock *ColorBB,
+    const DenseMap<BasicBlock *, ColorVector> &BlockColors,
+    const SmallVectorImpl<const CallBase *> &InAllocaCalls,
+    const Value *PrecedingStackSave,
+    const SmallSetVector<BasicBlock *, 4> &ColorCatchRetDests,
+    SmallPtrSetImpl<BasicBlock *> &LiveDests) {
+  if (ColorCatchRetDests.empty())
+    return;
+
+  SmallPtrSet<const BasicBlock *, 8> EndBlocks;
+  if (!InAllocaCalls.empty()) {
+    for (const CallBase *CB : InAllocaCalls)
+      EndBlocks.insert(CB->getParent());
+  } else {
+    auto IsInColor = [&](const BasicBlock *BB) {
+      auto It = BlockColors.find(const_cast<BasicBlock *>(BB));
+      return It != BlockColors.end() && !It->second.empty() &&
+             It->second.front() == ColorBB;
+    };
+
+    SmallVector<const Value *, 8> Worklist = {AI};
+    SmallPtrSet<const Value *, 16> Visited = {AI};
+    while (!Worklist.empty()) {
+      const Value *V = Worklist.pop_back_val();
+      for (const User *U : V->users()) {
+        const auto *UI = dyn_cast<Instruction>(U);
+        if (!UI)
+          continue;
+        if (const auto *II = dyn_cast<IntrinsicInst>(UI))
+          if (II->isLifetimeStartOrEnd())
+            continue;
+        if (IsInColor(UI->getParent()))
+          EndBlocks.insert(UI->getParent());
+        if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst, PHINode,
+                SelectInst>(UI) &&
+            Visited.insert(UI).second)
+          Worklist.push_back(UI);
+      }
+    }
+
+    if (PrecedingStackSave) {
+      for (const User *U : PrecedingStackSave->users()) {
+        if (const auto *II = dyn_cast<IntrinsicInst>(U))
+          if (II->getIntrinsicID() == Intrinsic::stackrestore &&
+              IsInColor(II->getParent()))
+            EndBlocks.insert(II->getParent());
+      }
+    }
+  }
+
+  // Walk all CFG predecessors (including through nested catch pads) from
+  // EndBlocks, stopping at AI's block so loop backedges do not wrap around.
+  const BasicBlock *AllocaBB = AI->getParent();
+  SmallVector<const BasicBlock *, 16> Worklist;
+  SmallPtrSet<const BasicBlock *, 16> Visited;
+  for (const BasicBlock *EB : EndBlocks)
+    if (EB != AllocaBB && Visited.insert(EB).second)
+      Worklist.push_back(EB);
+
+  while (!Worklist.empty()) {
+    const BasicBlock *Cur = Worklist.pop_back_val();
+    if (ColorCatchRetDests.contains(const_cast<BasicBlock *>(Cur)))
+      LiveDests.insert(const_cast<BasicBlock *>(Cur));
+    for (const BasicBlock *Pred : predecessors(Cur))
+      if (Pred != AllocaBB && Visited.insert(Pred).second)
+        Worklist.push_back(Pred);
+  }
+}
+
 void WinEHStateFnPassImpl::updateEspForInAllocas(
     Function &F, const DenseMap<BasicBlock *, ColorVector> &BlockColors) {
+  DenseMap<BasicBlock *, SmallSetVector<BasicBlock *, 4>> CatchRetDestsByColor;
   for (BasicBlock &BB : F) {
+    if (auto *CRI = dyn_cast<CatchReturnInst>(BB.getTerminator())) {
+      BasicBlock *Dest = CRI->getSuccessor();
+      auto It = BlockColors.find(Dest);
+      if (It != BlockColors.end() && !It->second.empty())
+        CatchRetDestsByColor[It->second.front()].insert(Dest);
+    }
+  }
+
+  SmallSetVector<BasicBlock *, 4> ColorsToRestoreAtDeadDests;
+  DenseMap<BasicBlock *, SmallPtrSet<BasicBlock *, 4>> LiveDestsByColor;
+  SmallPtrSet<BasicBlock *, 8> BlocksWithDynamicAlloca;
+  SmallPtrSet<BasicBlock *, 4> ColorsWithOtherDynamicAlloca;
+
+  for (BasicBlock &BB : F) {
+    auto It = BlockColors.find(&BB);
+    if (It == BlockColors.end() || It->second.empty())
+      continue;
     // Do not overwrite the parent frame's EHRegistrationNode.SavedESP from
     // inside a cleanup funclet (?dtor$ / __finally): the x86-32 runtime only
     // saves and restores SavedESP around catch funclets, never around cleanup
     // funclets.
-    auto It = BlockColors.find(&BB);
-    if (It != BlockColors.end() &&
-        llvm::any_of(It->second, [](BasicBlock *ColorBB) {
+    if (llvm::any_of(It->second, [](BasicBlock *ColorBB) {
           return isa<CleanupPadInst>(ColorBB->getFirstNonPHIIt());
         }))
       continue;
-    for (Instruction &I : BB) {
+
+    BasicBlock *ColorBB = It->second.front();
+    bool IsCatchFunclet =
+        Personality == EHPersonality::MSVC_CXX &&
+        isa<CatchPadInst>(ColorBB->getFirstNonPHIIt());
+    const auto &ColorCatchRetDests = CatchRetDestsByColor[ColorBB];
+
+    for (Instruction &I : llvm::make_early_inc_range(BB)) {
       if (auto *Alloca = dyn_cast<AllocaInst>(&I)) {
         if (Alloca->isStaticAlloca())
           continue;
+        BlocksWithDynamicAlloca.insert(&BB);
+
+        SmallVector<const CallBase *, 2> InAllocaCalls;
+        if (Alloca->isUsedWithInAlloca()) {
+          for (const Use &U : Alloca->uses()) {
+            if (const auto *CB = dyn_cast<CallBase>(U.getUser()))
+              if (CB->isArgOperand(&U) &&
+                  CB->paramHasAttr(CB->getArgOperandNo(&U),
+                                   Attribute::InAlloca))
+                InAllocaCalls.push_back(CB);
+          }
+        }
+
+        Value *PreSP = findPrecedingStackSave(Alloca);
+        SmallPtrSet<BasicBlock *, 4> LiveDests;
+        bool NeedsSavedESP = true;
+        if (!InAllocaCalls.empty() || IsCatchFunclet) {
+          findLiveCatchRetDests(Alloca, ColorBB, BlockColors, InAllocaCalls,
+                                PreSP, ColorCatchRetDests, LiveDests);
+          NeedsSavedESP = !LiveDests.empty();
+        } else {
+          ColorsWithOtherDynamicAlloca.insert(ColorBB);
+        }
+
+        if (!NeedsSavedESP)
+          continue;
+
+        if (!InAllocaCalls.empty()) {
+          if (!PreSP)
+            PreSP = IRBuilder<>(Alloca).CreateStackSave();
+          // Restore SavedESP to PreSP right before the consuming inalloca call
+          // so unwinding out of the call itself does not retain the dead frame.
+          for (const CallBase *CB : InAllocaCalls) {
+            IRBuilder<> CallBuilder(const_cast<CallBase *>(CB));
+            CallBuilder.CreateStore(
+                PreSP, CallBuilder.CreateStructGEP(RegNodeTy, RegNode, 0));
+          }
+        }
+
         IRBuilder<> Builder(Alloca->getNextNode());
-        // SavedESP = llvm.stacksave()
         Value *SP = Builder.CreateStackSave();
         Builder.CreateStore(SP, Builder.CreateStructGEP(RegNodeTy, RegNode, 0));
+
+        if (IsCatchFunclet || !InAllocaCalls.empty()) {
+          ColorsToRestoreAtDeadDests.insert(ColorBB);
+          LiveDestsByColor[ColorBB].insert(LiveDests.begin(), LiveDests.end());
+        }
+        continue;
       }
 
       if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
         if (II->getIntrinsicID() != Intrinsic::stackrestore)
           continue;
         IRBuilder<> Builder(II->getNextNode());
-        // SavedESP = llvm.stacksave()
         Value *SP = Builder.CreateStackSave();
         Builder.CreateStore(SP, Builder.CreateStructGEP(RegNodeTy, RegNode, 0));
+      }
+    }
+  }
+
+  // For any color (C++ catch funclet, or parent/SEH color without other
+  // non-active-inalloca dynamic allocas) where a dynamic/inalloca alloca
+  // updated SavedESP for an inner catchret, reuse or capture the color's entry
+  // ESP to:
+  // 1) Restore ESP/SavedESP at non-live catchret destinations (closing loop
+  //    stack leaks when an exception escapes past stackrestore), and
+  // 2) For catch funclets, restore ESP before every exiting catchret whose
+  //    block was not already restored cleanly.
+  for (BasicBlock *ColorBB : ColorsToRestoreAtDeadDests) {
+    if (ColorsWithOtherDynamicAlloca.contains(ColorBB))
+      continue;
+    bool IsCatchFunclet =
+        Personality == EHPersonality::MSVC_CXX &&
+        isa<CatchPadInst>(ColorBB->getFirstNonPHIIt());
+
+    Value *EntrySP = nullptr;
+    for (Instruction &Inst : *ColorBB) {
+      if (auto *AI = dyn_cast<AllocaInst>(&Inst)) {
+        if (!AI->isStaticAlloca())
+          break;
+      } else if (auto *II = dyn_cast<IntrinsicInst>(&Inst)) {
+        if (II->getIntrinsicID() == Intrinsic::stacksave) {
+          EntrySP = II;
+          break;
+        }
+        if (II->getIntrinsicID() == Intrinsic::stackrestore)
+          break;
+      }
+    }
+    if (!EntrySP)
+      EntrySP = IRBuilder<>(&*ColorBB->getFirstInsertionPt()).CreateStackSave();
+
+    const auto &LiveDests = LiveDestsByColor[ColorBB];
+    SmallPtrSet<BasicBlock *, 4> RestoredCleanBlocks;
+    for (BasicBlock *Dest : CatchRetDestsByColor[ColorBB]) {
+      if (LiveDests.contains(Dest))
+        continue;
+      IRBuilder<> DestBuilder(&*Dest->getFirstInsertionPt());
+      DestBuilder.CreateStackRestore(EntrySP);
+      DestBuilder.CreateStore(
+          EntrySP, DestBuilder.CreateStructGEP(RegNodeTy, RegNode, 0));
+      if (!BlocksWithDynamicAlloca.contains(Dest))
+        RestoredCleanBlocks.insert(Dest);
+    }
+
+    if (IsCatchFunclet) {
+      auto *Pad = cast<CatchPadInst>(ColorBB->getFirstNonPHIIt());
+      for (User *U : Pad->users()) {
+        if (auto *CRI = dyn_cast<CatchReturnInst>(U)) {
+          if (!RestoredCleanBlocks.contains(CRI->getParent()))
+            IRBuilder<>(CRI).CreateStackRestore(EntrySP);
+        }
       }
     }
   }
