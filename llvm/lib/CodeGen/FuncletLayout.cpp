@@ -18,6 +18,7 @@
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/Passes.h"
+#include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
@@ -50,6 +51,8 @@ static bool finalizeFH4DirectCleanups(MachineFunction &MF) {
 
   const bool HasRealignment =
       MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF);
+  const TargetFrameLowering *TFI = MF.getSubtarget().getFrameLowering();
+  const bool IsRISCV64 = MF.getTarget().getTargetTriple().isRISCV64();
   SmallVector<MachineBasicBlock *, 2> DirectCleanups;
   for (CxxUnwindMapEntry &UME : EHInfo->CxxUnwindMap) {
     if (UME.Type != CxxUnwindMapEntry::ActionType::DtorWithObj &&
@@ -58,15 +61,31 @@ static bool finalizeFH4DirectCleanups(MachineFunction &MF) {
     MachineBasicBlock *Cleanup =
         dyn_cast_if_present<MachineBasicBlock *>(UME.Cleanup);
     bool ValidDirect =
-        !HasRealignment &&
+        !HasRealignment && MF.usesWindowsUnwindInfo() &&
         UME.Object.FrameIndex != std::numeric_limits<int>::max() && Cleanup &&
         Cleanup->isEHFuncletEntry() &&
         llvm::any_of(Cleanup->terminators(),
                      [](const MachineInstr &MI) { return MI.isEHScopeReturn(); });
+    if (ValidDirect) {
+      Register UnusedReg;
+      int64_t ObjectOffset =
+          TFI->getFrameIndexReferencePreferSP(MF, UME.Object.FrameIndex,
+                                              UnusedReg,
+                                              /*IgnoreSPUpdates=*/true)
+              .getFixed() +
+          UME.ObjectOffset;
+      ValidDirect =
+          IsRISCV64
+              ? (ObjectOffset < 0 &&
+                 ObjectOffset >= std::numeric_limits<int32_t>::min())
+              : (ObjectOffset >= 0 &&
+                 ObjectOffset <= std::numeric_limits<uint32_t>::max());
+    }
     if (!ValidDirect) {
       UME.Type = CxxUnwindMapEntry::ActionType::Cleanup;
       UME.Action = nullptr;
       UME.Object.FrameIndex = std::numeric_limits<int>::max();
+      UME.ObjectOffset = 0;
       continue;
     }
     if (!llvm::is_contained(DirectCleanups, Cleanup))

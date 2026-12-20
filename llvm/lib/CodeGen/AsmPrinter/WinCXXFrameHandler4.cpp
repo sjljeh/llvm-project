@@ -214,7 +214,7 @@ void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
       OS.emitValue(create32bitRef(TryBlockMapXData), 4);
     OS.emitValue(create32bitRef(IPToStateXData), 4);
     if (FI.Owner)
-      OS.emitWinEH4IntValue(TFI->getWinEHParentFrameOffset(*MF));
+      OS.emitWinEH4IntValue(TFI->getWinEHParentFrameOffset(*MF, FI.Entry));
 
     if (UnwindMapXData) {
       OS.emitLabel(UnwindMapXData);
@@ -252,8 +252,10 @@ void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
                  "realignment");
           OS.emitValue(create32bitRef(UME.Action), 4);
           EntryOffset += 4;
-          int ObjectOffset =
-              getFrameIndexOffset(UME.Object.FrameIndex, FuncInfo);
+          int64_t ObjectOffset =
+              static_cast<int64_t>(
+                  getFrameIndexOffset(UME.Object.FrameIndex, FuncInfo)) +
+              UME.ObjectOffset;
           if (isRISCV64)
             assert(ObjectOffset < 0 &&
                    "RISC-V64 FH4 destructor object offset must be below CFA");

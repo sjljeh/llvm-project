@@ -2214,7 +2214,7 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
   // NumBytes value that we would've used for the parent frame.
   unsigned ParentFrameNumBytes = NumBytes;
   if (IsFunclet)
-    NumBytes = getWinEHFuncletFrameSize(MF);
+    NumBytes = getWinEHFuncletFrameSize(MF, &MBB);
 
   // Skip the callee-saved push instructions.
   bool PushedRegs = false;
@@ -2555,7 +2555,7 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
           int Offset;
           Register IgnoredFrameReg;
           if (IsWin64Prologue && IsFunclet)
-            Offset = getWin64EHFrameIndexRef(MF, FI, IgnoredFrameReg);
+            Offset = getWin64EHFrameIndexRef(MF, FI, IgnoredFrameReg, &MBB);
           else
             Offset =
                 getFrameIndexReference(MF, FI, IgnoredFrameReg).getFixed() +
@@ -2765,8 +2765,31 @@ X86FrameLowering::getPSPSlotOffsetFromSP(const MachineFunction &MF) const {
   return static_cast<unsigned>(Offset);
 }
 
+static const X86MachineFunctionInfo::WinEHFuncletCSRInfo *
+getWinEHFuncletCSRInfo(const MachineFunction &MF,
+                       const MachineBasicBlock *MBB) {
+  if (!MBB)
+    return nullptr;
+  const X86MachineFunctionInfo *X86FI = MF.getInfo<X86MachineFunctionInfo>();
+  const auto &Map = X86FI->getWinEHFuncletCSRs();
+  if (Map.empty())
+    return nullptr;
+  if (auto It = Map.find(MBB); It != Map.end())
+    return &It->second;
+  if (const WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo()) {
+    auto ScopeIt = EHInfo->EHScopeMembership.find(MBB);
+    if (ScopeIt != EHInfo->EHScopeMembership.end()) {
+      if (const MachineBasicBlock *Entry = MF.getBlockNumbered(ScopeIt->second))
+        if (auto It = Map.find(Entry); It != Map.end())
+          return &It->second;
+    }
+  }
+  return nullptr;
+}
+
 unsigned
-X86FrameLowering::getWinEHFuncletFrameSize(const MachineFunction &MF) const {
+X86FrameLowering::getWinEHFuncletFrameSize(const MachineFunction &MF,
+                                           const MachineBasicBlock *MBB) const {
   const X86MachineFunctionInfo *X86FI = MF.getInfo<X86MachineFunctionInfo>();
   // This is the size of the pushed CSRs.
   unsigned CSSize = X86FI->getCalleeSavedFrameSize();
@@ -2774,6 +2797,10 @@ X86FrameLowering::getWinEHFuncletFrameSize(const MachineFunction &MF) const {
   const auto &WinEHXMMSlotInfo = X86FI->getWinEHXMMSlotInfo();
   unsigned XMMSize =
       WinEHXMMSlotInfo.size() * TRI->getSpillSize(X86::VR128RegClass);
+  if (const auto *FInfo = getWinEHFuncletCSRInfo(MF, MBB)) {
+    CSSize = FInfo->GPRCalleeSavedSize;
+    XMMSize = FInfo->XMMCalleeSavedSize;
+  }
   // This is the amount of stack a funclet needs to allocate.
   unsigned UsedSize;
   EHPersonality Personality =
@@ -2871,7 +2898,7 @@ void X86FrameLowering::emitEpilogue(MachineFunction &MF,
 
   if (IsFunclet) {
     assert(HasFP && "EH funclets without FP not yet implemented");
-    NumBytes = getWinEHFuncletFrameSize(MF);
+    NumBytes = getWinEHFuncletFrameSize(MF, &MBB);
   } else if (HasFP) {
     // Calculate required stack adjustment.
     uint64_t FrameSize = StackSize - SlotSize;
@@ -2999,8 +3026,11 @@ void X86FrameLowering::emitEpilogue(MachineFunction &MF,
           if (X86::FR64RegClass.contains(Reg)) {
             Register IgnoredFrameReg;
             int Offset =
-                getFrameIndexReference(MF, FI, IgnoredFrameReg).getFixed() +
-                SEHFrameOffset;
+                IsFunclet
+                    ? getWin64EHFrameIndexRef(MF, FI, IgnoredFrameReg, &MBB)
+                    : getFrameIndexReference(MF, FI, IgnoredFrameReg)
+                              .getFixed() +
+                          SEHFrameOffset;
             BuildMI(MBB, PI, DL, TII.get(X86::SEH_SaveXMM))
                 .addImm(Reg)
                 .addImm(Offset)
@@ -3225,10 +3255,19 @@ StackOffset X86FrameLowering::getFrameIndexReference(const MachineFunction &MF,
   return StackOffset::getFixed(Offset + StackSize);
 }
 
-int X86FrameLowering::getWin64EHFrameIndexRef(const MachineFunction &MF, int FI,
-                                              Register &FrameReg) const {
+int X86FrameLowering::getWin64EHFrameIndexRef(
+    const MachineFunction &MF, int FI, Register &FrameReg,
+    const MachineBasicBlock *MBB) const {
   const MachineFrameInfo &MFI = MF.getFrameInfo();
   const X86MachineFunctionInfo *X86FI = MF.getInfo<X86MachineFunctionInfo>();
+  if (const auto *FInfo = getWinEHFuncletCSRInfo(MF, MBB)) {
+    auto It = FInfo->XMMSlotOffsets.find(FI);
+    if (It == FInfo->XMMSlotOffsets.end())
+      return getFrameIndexReference(MF, FI, FrameReg).getFixed();
+    FrameReg = TRI->getStackRegister();
+    return alignDown(MFI.getMaxCallFrameSize(), getStackAlign().value()) +
+           It->second;
+  }
   const auto &WinEHXMMSlotInfo = X86FI->getWinEHXMMSlotInfo();
   const auto it = WinEHXMMSlotInfo.find(FI);
 
@@ -3485,6 +3524,79 @@ bool X86FrameLowering::assignCalleeSavedSpillSlots(
     }
   }
 
+  // Compute minimal per-funclet CSR save/restore sets for Win64 EH funclets so
+  // small catch/cleanup/__finally funclets do not save untouched parent CSRs.
+  X86FI->getWinEHFuncletCSRs().clear();
+  if (STI.isTargetWin64() && MF.hasEHFunclets() &&
+      MF.getFunction().hasPersonalityFn() &&
+      classifyEHPersonality(MF.getFunction().getPersonalityFn()) !=
+          EHPersonality::CoreCLR &&
+      !X86FI->getRestoreBasePointer() &&
+      isInt<32>(MFI.estimateStackSize(MF))) {
+    bool AllSupportedCSRs = llvm::all_of(CSI, [](const CalleeSavedInfo &I) {
+      MCRegister Reg = I.getReg();
+      return X86::GR64RegClass.contains(Reg) ||
+             X86::GR32RegClass.contains(Reg) ||
+             X86::VR128RegClass.contains(Reg);
+    });
+    if (WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo();
+        EHInfo && AllSupportedCSRs) {
+      if (EHInfo->EHScopeMembership.empty())
+        EHInfo->EHScopeMembership = getEHScopeMembership(MF);
+
+      DenseMap<const MachineBasicBlock *,
+               SmallVector<const MachineBasicBlock *, 4>>
+          ScopeBlocks;
+      for (const MachineBasicBlock &MBB : MF) {
+        auto ScopeIt = EHInfo->EHScopeMembership.find(&MBB);
+        if (ScopeIt == EHInfo->EHScopeMembership.end())
+          continue;
+        const MachineBasicBlock *Entry = MF.getBlockNumbered(ScopeIt->second);
+        if (Entry->isEHFuncletEntry())
+          ScopeBlocks[Entry].push_back(&MBB);
+      }
+
+      const bool HasBasePtr = this->TRI->hasBasePointer(MF);
+      const Register BasePtr =
+          HasBasePtr ? this->TRI->getBaseRegister() : Register();
+      for (const auto &[FuncletEntry, Blocks] : ScopeBlocks) {
+        X86MachineFunctionInfo::WinEHFuncletCSRInfo Info;
+        for (const CalleeSavedInfo &CI : CSI) {
+          MCRegister Reg = CI.getReg();
+          bool Needed = HasBasePtr && TRI->regsOverlap(Reg, BasePtr);
+          if (!Needed) {
+            for (const MachineBasicBlock *BB : Blocks) {
+              for (const MachineInstr &MI : *BB) {
+                if (MI.isDebugInstr())
+                  continue;
+                if (MI.modifiesRegister(Reg, TRI)) {
+                  Needed = true;
+                  break;
+                }
+              }
+              if (Needed)
+                break;
+            }
+          }
+          if (!Needed)
+            continue;
+          Info.CSI.push_back(CI);
+          if (X86::GR64RegClass.contains(Reg) ||
+              X86::GR32RegClass.contains(Reg))
+            Info.GPRCalleeSavedSize += SlotSize;
+        }
+        for (const CalleeSavedInfo &CI : llvm::reverse(Info.CSI)) {
+          MCRegister Reg = CI.getReg();
+          if (X86::VR128RegClass.contains(Reg)) {
+            Info.XMMSlotOffsets[CI.getFrameIdx()] = Info.XMMCalleeSavedSize;
+            Info.XMMCalleeSavedSize += TRI->getSpillSize(X86::VR128RegClass);
+          }
+        }
+        X86FI->getWinEHFuncletCSRs()[FuncletEntry] = std::move(Info);
+      }
+    }
+  }
+
   return true;
 }
 
@@ -3501,6 +3613,16 @@ bool X86FrameLowering::spillCalleeSavedRegisters(
   // Push GPRs. It increases frame size.
   const MachineFunction &MF = *MBB.getParent();
   const X86MachineFunctionInfo *X86FI = MF.getInfo<X86MachineFunctionInfo>();
+
+  bool AllowPush2 = true;
+  if (MBB.isEHFuncletEntry() && STI.isTargetWin64()) {
+    if (const auto *FInfo = getWinEHFuncletCSRInfo(MF, &MBB)) {
+      CSI = FInfo->CSI;
+      AllowPush2 = false;
+      if (CSI.empty())
+        return true;
+    }
+  }
 
   // Update LiveIn of the basic block and decide whether we can add a kill flag
   // to the use.
@@ -3529,7 +3651,7 @@ bool X86FrameLowering::spillCalleeSavedRegisters(
     if (!X86::GR64RegClass.contains(Reg) && !X86::GR32RegClass.contains(Reg))
       continue;
 
-    if (X86FI->isCandidateForPush2Pop2(Reg)) {
+    if (AllowPush2 && X86FI->isCandidateForPush2Pop2(Reg)) {
       MCRegister Reg2 = (++RI)->getReg();
       BuildMI(MBB, MI, DL, TII.get(getPUSH2Opcode(STI)))
           .addReg(Reg, UpdateLiveInGetKillRegState(Reg))
@@ -3664,11 +3786,22 @@ bool X86FrameLowering::restoreCalleeSavedRegisters(
   MachineFunction &MF = *MBB.getParent();
   const X86MachineFunctionInfo *X86FI = MF.getInfo<X86MachineFunctionInfo>();
 
+  ArrayRef<CalleeSavedInfo> EffectiveCSI = CSI;
+  bool AllowPop2 = true;
+  if (MI != MBB.end() && isFuncletReturnInstr(*MI) && STI.isTargetWin64()) {
+    if (const auto *FInfo = getWinEHFuncletCSRInfo(MF, &MBB)) {
+      EffectiveCSI = FInfo->CSI;
+      AllowPop2 = false;
+      if (EffectiveCSI.empty())
+        return true;
+    }
+  }
+
   bool NeedsWin64CFI = MF.needsWinCFI();
   bool IsWin64UnwindV3 = NeedsWin64CFI && requireWinX64UnwindV3(MF);
 
   // Reload XMMs from stack frame.
-  for (const CalleeSavedInfo &I : CSI) {
+  for (const CalleeSavedInfo &I : EffectiveCSI) {
     MCRegister Reg = I.getReg();
     if (X86::GR64RegClass.contains(Reg) || X86::GR32RegClass.contains(Reg))
       continue;
@@ -3691,12 +3824,12 @@ bool X86FrameLowering::restoreCalleeSavedRegisters(
   }
 
   // POP GPRs.
-  for (auto I = CSI.begin(), E = CSI.end(); I != E; ++I) {
+  for (auto I = EffectiveCSI.begin(), E = EffectiveCSI.end(); I != E; ++I) {
     MCRegister Reg = I->getReg();
     if (!X86::GR64RegClass.contains(Reg) && !X86::GR32RegClass.contains(Reg))
       continue;
 
-    if (X86FI->isCandidateForPush2Pop2(Reg)) {
+    if (AllowPop2 && X86FI->isCandidateForPush2Pop2(Reg)) {
       MCRegister Reg2 = (++I)->getReg();
       if (IsWin64UnwindV3) {
         // Name the pair in PUSH2 order: the epilog op must describe the PUSH2
@@ -4727,14 +4860,23 @@ void X86FrameLowering::orderFrameObjects(
 
 unsigned
 X86FrameLowering::getWinEHParentFrameOffset(const MachineFunction &MF) const {
+  return getWinEHParentFrameOffset(MF, nullptr);
+}
+
+unsigned X86FrameLowering::getWinEHParentFrameOffset(
+    const MachineFunction &MF, const MachineBasicBlock *FuncletEntry) const {
   // RDX, the parent frame pointer, is homed into 16(%rsp) in the prologue.
   unsigned Offset = 16;
   // RBP is immediately pushed.
   Offset += SlotSize;
-  // All callee-saved registers are then pushed.
-  Offset += MF.getInfo<X86MachineFunctionInfo>()->getCalleeSavedFrameSize();
+  // All callee-saved registers for this funclet are then pushed.
+  unsigned CSSize =
+      MF.getInfo<X86MachineFunctionInfo>()->getCalleeSavedFrameSize();
+  if (const auto *FInfo = getWinEHFuncletCSRInfo(MF, FuncletEntry))
+    CSSize = FInfo->GPRCalleeSavedSize;
+  Offset += CSSize;
   // Every funclet allocates enough stack space for the largest outgoing call.
-  Offset += getWinEHFuncletFrameSize(MF);
+  Offset += getWinEHFuncletFrameSize(MF, FuncletEntry);
   return Offset;
 }
 

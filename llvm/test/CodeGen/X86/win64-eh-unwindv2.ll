@@ -264,14 +264,11 @@ entry:
 ; CHECK-LABEL:  "?dtor$5@?0?has_funclet@4HA":
 ; CHECK:        .seh_unwindversion 2
 ; CHECK:        .seh_pushreg %rbp
-; CHECK:        .seh_pushreg %rsi
-; CHECK:        .seh_pushreg %rdi
+; CHECK-NOT:    .seh_pushreg
 ; CHECK:        .seh_stackalloc 32
 ; CHECK:        .seh_endprologue
 ; CHECK:        .seh_startepilogue
 ; CHECK:        .seh_unwindv2start
-; CHECK-NEXT:   popq    %rdi
-; CHECK-NEXT:   popq    %rsi
 ; CHECK-NEXT:   popq    %rbp
 ; CHECK-NEXT:   .seh_endepilogue
 ; CHECK-NEXT:   retq

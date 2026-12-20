@@ -120,24 +120,17 @@ handler1:
 ; X64: movq %rdx, 16(%rsp)
 ; X64: pushq %rbp
 ; X64: .seh_pushreg %rbp
-; X64: pushq %rsi
-; X64: .seh_pushreg %rsi
-; X64: pushq %rdi
-; X64: .seh_pushreg %rdi
-; X64: pushq %rbx
-; X64: .seh_pushreg %rbx
-; X64: subq $40, %rsp
-; X64: .seh_stackalloc 40
+; X64-NOT: pushq
+; X64: subq $32, %rsp
+; X64: .seh_stackalloc 32
 ; X64: leaq 32(%rdx), %rbp
 ; X64: .seh_endprologue
 ; X64: movl $2, %ecx
 ; X64: callq f
 ; X64: leaq [[contbb]](%rip), %rax
 ; X64: .seh_startepilogue
-; X64: addq $40, %rsp
-; X64: popq %rbx
-; X64: popq %rdi
-; X64: popq %rsi
+; X64: addq $32, %rsp
+; X64-NOT: popq
 ; X64: popq %rbp
 ; X64: .seh_endepilogue
 ; X64: retq
@@ -147,7 +140,7 @@ handler1:
 ; X64:   .long   "??_R0H@8"@IMGREL
 ; X64:   .long   0
 ; X64:   .long   "?catch$[[catch1bb]]@?0?try_catch_catch@4HA"@IMGREL
-; X64:   .long   88
+; X64:   .long   56
 
 define i32 @try_one_csr() personality ptr @__CxxFrameHandler3 {
 entry:
@@ -199,16 +192,15 @@ try.cont:
 ; X64: movq %rdx, 16(%rsp)
 ; X64: pushq %rbp
 ; X64: .seh_pushreg %rbp
-; X64: pushq %rsi
-; X64: .seh_pushreg %rsi
-; X64: subq $40, %rsp
-; X64: .seh_stackalloc 40
+; X64-NOT: pushq
+; X64: subq $32, %rsp
+; X64: .seh_stackalloc 32
 ; X64: leaq 32(%rdx), %rbp
 ; X64: .seh_endprologue
 ; X64: leaq [[contbb]](%rip), %rax
 ; X64: .seh_startepilogue
-; X64: addq $40, %rsp
-; X64: popq %rsi
+; X64: addq $32, %rsp
+; X64-NOT: popq
 ; X64: popq %rbp
 ; X64: .seh_endepilogue
 ; X64: retq
@@ -218,7 +210,7 @@ try.cont:
 ; X64:   .long   "??_R0H@8"@IMGREL
 ; X64:   .long   0
 ; X64:   .long   "?catch$[[catch1bb]]@?0?try_one_csr@4HA"@IMGREL
-; X64:   .long   72
+; X64:   .long   56
 
 define i32 @try_no_csr() personality ptr @__CxxFrameHandler3 {
 entry:

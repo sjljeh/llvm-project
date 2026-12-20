@@ -56,6 +56,9 @@ struct CxxUnwindMapEntry {
     const AllocaInst *Alloca;
     int FrameIndex;
   } Object = {};
+  /// Constant byte offset added to Object's parent-frame offset for FH4 direct
+  /// destructor actions (e.g., member or array-element subobjects).
+  int64_t ObjectOffset = 0;
 };
 
 /// Similar to CxxUnwindMapEntry, but supports SEH filters.

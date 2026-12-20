@@ -18,13 +18,16 @@
 #include "llvm/CodeGen/WinEHPrepare.h"
 #include "CodeGenOptions.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DiagnosticInfo.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
@@ -121,13 +124,23 @@ public:
   bool runOnFunction(Function &Fn);
 
 private:
-  void insertPHIStores(PHINode *OriginalPHI, AllocaInst *SpillSlot);
-  void
-  insertPHIStore(BasicBlock *PredBlock, Value *PredVal, AllocaInst *SpillSlot,
-                 SmallVectorImpl<std::pair<BasicBlock *, Value *>> &Worklist);
-  AllocaInst *insertPHILoads(PHINode *PN, Function &F);
+  void collectPHIStores(
+      PHINode *OriginalPHI,
+      SmallVectorImpl<std::pair<BasicBlock *, Value *>> &Stores);
+  void insertPHIStores(Function &F,
+                       ArrayRef<std::pair<BasicBlock *, Value *>> RawStores,
+                       AllocaInst *SpillSlot);
+  AllocaInst *insertPHILoads(PHINode *PN, Function &F, DominatorTree &DT,
+                             const SmallPtrSetImpl<BasicBlock *> &StoreBlocks,
+                             const SmallPtrSetImpl<BasicBlock *> &StoreColors);
   void replaceUseWithLoad(Value *V, Use &U, AllocaInst *&SpillSlot,
-                          DenseMap<BasicBlock *, Value *> &Loads, Function &F);
+                          DenseMap<BasicBlock *, Value *> &IncomingLoads,
+                          DenseMap<BasicBlock *, Value *> &FuncletLoads,
+                          DenseMap<BasicBlock *, Value *> &BlockLoads,
+                          const SmallPtrSetImpl<BasicBlock *> &DirectHandlers,
+                          const SmallPtrSetImpl<BasicBlock *> &StoreBlocks,
+                          const SmallPtrSetImpl<BasicBlock *> &StoreColors,
+                          DominatorTree &DT, Function &F);
   bool prepareExplicitEH(Function &F);
   void colorFunclets(Function &F);
 
@@ -136,6 +149,7 @@ private:
   bool removeMalformedCatchswitch(Value *FuncletToken);
   bool removeImplausibleInstructions(Function &F);
   bool cleanupPreparedFunclets(Function &F);
+  bool materializeFH4DirectPtrSpills(Function &F);
   void verifyPreparedFunclets(Function &F);
 
   const CodeGenOptions &Opts;
@@ -213,16 +227,17 @@ static int addUnwindMapEntry(WinEHFuncInfo &FuncInfo, int ToState,
   return FuncInfo.getLastStateNumber();
 }
 
-static void recognizeFH4DirectCleanup(const CleanupPadInst *CleanupPad,
-                                      CxxUnwindMapEntry &UME) {
+static const CallBase *
+findFH4DirectCleanupCall(const CleanupPadInst *CleanupPad,
+                         SmallVectorImpl<const LoadInst *> &Loads) {
   const BasicBlock *BB = CleanupPad->getParent();
   Triple::ArchType Arch =
       BB->getParent()->getParent()->getTargetTriple().getArch();
   if (Arch != Triple::x86_64 && Arch != Triple::riscv64)
-    return;
+    return nullptr;
   const auto *CleanupRet = dyn_cast<CleanupReturnInst>(BB->getTerminator());
   if (!CleanupRet || CleanupRet->getCleanupPad() != CleanupPad)
-    return;
+    return nullptr;
 
   auto HasABIChangingParamAttr = [](const AttributeSet &Attrs) {
     return Attrs.hasAttribute(Attribute::ByVal) ||
@@ -237,25 +252,34 @@ static void recognizeFH4DirectCleanup(const CleanupPadInst *CleanupPad,
   };
 
   const CallBase *ActionCall = nullptr;
-  SmallVector<const LoadInst *, 1> Loads;
   for (const Instruction &I : *BB) {
     if (&I == CleanupPad || &I == CleanupRet || isa<DbgInfoIntrinsic>(I))
       continue;
     if (const auto *II = dyn_cast<IntrinsicInst>(&I)) {
       if (II->getIntrinsicID() == Intrinsic::lifetime_end)
         continue;
-      return;
+      return nullptr;
+    }
+    if (isa<GetElementPtrInst>(I) || isa<BitCastInst>(I)) {
+      // Pure address computations inside the cleanup block are dead once the
+      // cleanup funclet is replaced by a direct FH4 destructor action.
+      if (llvm::any_of(I.users(), [&](const User *U) {
+            const auto *UI = dyn_cast<Instruction>(U);
+            return !UI || UI->getParent() != BB;
+          }))
+        return nullptr;
+      continue;
     }
     if (const auto *LI = dyn_cast<LoadInst>(&I)) {
       if (!LI->isSimple())
-        return;
+        return nullptr;
       Loads.push_back(LI);
       continue;
     }
     const auto *CB = dyn_cast<CallBase>(&I);
     if (!CB || ActionCall || CB->arg_size() != 1 || !CB->doesNotThrow() ||
         CB->hasOperandBundlesOtherThan(LLVMContext::OB_funclet))
-      return;
+      return nullptr;
     const Function *Callee = CB->getCalledFunction();
     if (!Callee || Callee->isVarArg() || Callee->arg_size() != 1 ||
         !Callee->getReturnType()->isVoidTy() ||
@@ -263,40 +287,83 @@ static void recognizeFH4DirectCleanup(const CleanupPadInst *CleanupPad,
         Callee->getArg(0)->getType()->getPointerAddressSpace() != 0 ||
         CB->getCallingConv() != CallingConv::C ||
         Callee->getCallingConv() != CallingConv::C)
-      return;
+      return nullptr;
     if (HasABIChangingParamAttr(CB->getAttributes().getParamAttrs(0)) ||
         HasABIChangingParamAttr(Callee->getAttributes().getParamAttrs(0)))
-      return;
+      return nullptr;
     ActionCall = CB;
   }
+  return ActionCall;
+}
+
+static bool isValidStaticAllocaSubobject(const AllocaInst *AI,
+                                         const DataLayout &DL,
+                                         const APInt &Offset,
+                                         uint64_t AccessSize) {
+  if (!AI || !AI->isStaticAlloca() || AI->getAddressSpace() != 0)
+    return false;
+  if (Offset.isNegative() || !Offset.isSignedIntN(32))
+    return false;
+  int64_t Off = Offset.getSExtValue();
+  if (Off == 0 && AccessSize == 0)
+    return true;
+  std::optional<TypeSize> AllocSize = AI->getAllocationSize(DL);
+  if (!AllocSize || AllocSize->isScalable())
+    return false;
+  uint64_t FixedSize = AllocSize->getFixedValue();
+  if (AccessSize > 0)
+    return static_cast<uint64_t>(Off) <= FixedSize &&
+           AccessSize <= FixedSize - static_cast<uint64_t>(Off);
+  return static_cast<uint64_t>(Off) < FixedSize;
+}
+
+static void recognizeFH4DirectCleanup(const CleanupPadInst *CleanupPad,
+                                      CxxUnwindMapEntry &UME) {
+  SmallVector<const LoadInst *, 1> Loads;
+  const CallBase *ActionCall = findFH4DirectCleanupCall(CleanupPad, Loads);
   if (!ActionCall)
     return;
 
+  const DataLayout &DL = CleanupPad->getModule()->getDataLayout();
   const AllocaInst *Object = nullptr;
+  int64_t ObjectOffset = 0;
   CxxUnwindMapEntry::ActionType Type;
-  Value *This = ActionCall->getArgOperand(0)->stripPointerCasts();
-  if (const auto *AI = dyn_cast<AllocaInst>(This)) {
-    if (!AI->isStaticAlloca() || !Loads.empty())
+
+  APInt ThisOffset(DL.getIndexSizeInBits(0), 0);
+  const Value *Base = ActionCall->getArgOperand(0)
+                          ->stripAndAccumulateConstantOffsets(
+                              DL, ThisOffset, /*AllowNonInbounds=*/false);
+  if (const auto *AI = dyn_cast<AllocaInst>(Base)) {
+    if (!Loads.empty() || !isValidStaticAllocaSubobject(AI, DL, ThisOffset, 0))
       return;
     Object = AI;
+    ObjectOffset = ThisOffset.getSExtValue();
     Type = CxxUnwindMapEntry::ActionType::DtorWithObj;
-  } else if (const auto *LI = dyn_cast<LoadInst>(This)) {
-    if (Loads.size() != 1 || Loads.front() != LI ||
-        !LI->getType()->isPointerTy())
+  } else if (ThisOffset.isZero()) {
+    const auto *LI = dyn_cast<LoadInst>(Base);
+    if (!LI || Loads.size() != 1 || Loads.front() != LI ||
+        !LI->getType()->isPointerTy() ||
+        LI->getPointerAddressSpace() != 0)
       return;
-    Object = dyn_cast<AllocaInst>(LI->getPointerOperand()->stripPointerCasts());
-    if (!Object || !Object->isStaticAlloca())
+    APInt SlotOffset(DL.getIndexSizeInBits(0), 0);
+    const Value *SlotBase = LI->getPointerOperand()
+                                ->stripAndAccumulateConstantOffsets(
+                                    DL, SlotOffset, /*AllowNonInbounds=*/false);
+    const auto *AI = dyn_cast<AllocaInst>(SlotBase);
+    if (!isValidStaticAllocaSubobject(AI, DL, SlotOffset,
+                                      DL.getPointerSize(0)))
       return;
+    Object = AI;
+    ObjectOffset = SlotOffset.getSExtValue();
     Type = CxxUnwindMapEntry::ActionType::DtorWithPtrToObj;
   } else {
     return;
   }
-  if (Object->getAddressSpace() != 0)
-    return;
 
   UME.Type = Type;
   UME.Action = ActionCall->getCalledFunction();
   UME.Object.Alloca = Object;
+  UME.ObjectOffset = ObjectOffset;
 }
 
 static void addTryBlockMapEntry(WinEHFuncInfo &FuncInfo, int TryLow,
@@ -1039,6 +1106,7 @@ bool WinEHPrepareImpl::demotePHIsOnFunclets(Function &F,
   bool Changed = false;
 
   // Strip PHI nodes off of EH pads.
+  std::optional<DominatorTree> DT;
   SmallVector<PHINode *, 16> PHINodes;
   for (BasicBlock &BB : make_early_inc_range(F)) {
     if (!BB.isEHPad())
@@ -1069,9 +1137,24 @@ bool WinEHPrepareImpl::demotePHIsOnFunclets(Function &F,
 
       Changed = true;
 
-      AllocaInst *SpillSlot = insertPHILoads(PN, F);
+      if (!DT)
+        DT.emplace(F);
+
+      SmallVector<std::pair<BasicBlock *, Value *>, 8> RawStores;
+      collectPHIStores(PN, RawStores);
+      SmallPtrSet<BasicBlock *, 8> StoreBlocks;
+      SmallPtrSet<BasicBlock *, 4> StoreColors;
+      for (const auto &[StoreBB, Val] : RawStores) {
+        StoreBlocks.insert(StoreBB);
+        if (auto It = BlockColors.find(StoreBB); It != BlockColors.end())
+          for (BasicBlock *Color : It->second)
+            StoreColors.insert(Color);
+      }
+
+      AllocaInst *SpillSlot =
+          insertPHILoads(PN, F, *DT, StoreBlocks, StoreColors);
       if (SpillSlot)
-        insertPHIStores(PN, SpillSlot);
+        insertPHIStores(F, RawStores, SpillSlot);
 
       PHINodes.push_back(PN);
     }
@@ -1461,6 +1544,76 @@ void WinEHPrepareImpl::verifyPreparedFunclets(Function &F) {
 }
 #endif
 
+bool WinEHPrepareImpl::materializeFH4DirectPtrSpills(Function &F) {
+  if (Personality != EHPersonality::MSVC_CXX || !F.hasPersonalityFn() ||
+      !isMSVCXXFrameHandler4(F.getPersonalityFn()))
+    return false;
+  Triple::ArchType Arch = F.getParent()->getTargetTriple().getArch();
+  if (Arch != Triple::x86_64 && Arch != Triple::riscv64)
+    return false;
+
+  bool Changed = false;
+  DenseMap<Value *, AllocaInst *> PtrSpillSlots;
+  for (BasicBlock &BB : F) {
+    auto *CleanupPad = dyn_cast<CleanupPadInst>(&*BB.getFirstNonPHIIt());
+    if (!CleanupPad)
+      continue;
+    SmallVector<const LoadInst *, 1> Loads;
+    const CallBase *ConstCall = findFH4DirectCleanupCall(CleanupPad, Loads);
+    if (!ConstCall || !Loads.empty())
+      continue;
+    auto *ActionCall = const_cast<CallBase *>(ConstCall);
+    Value *This = ActionCall->getArgOperand(0);
+    if (!This->getType()->isPointerTy() ||
+        This->getType()->getPointerAddressSpace() != 0)
+      continue;
+
+    // Leave static-alloca subobjects to DtorWithObj (which needs no spill).
+    APInt ThisOffset(DL->getIndexSizeInBits(0), 0);
+    const Value *Base = This->stripAndAccumulateConstantOffsets(
+        *DL, ThisOffset, /*AllowNonInbounds=*/false);
+    if (const auto *AI = dyn_cast<AllocaInst>(Base);
+        isValidStaticAllocaSubobject(AI, *DL, ThisOffset, 0))
+      continue;
+
+    // Only spill live-in SSA pointers defined outside the cleanup funclet.
+    // RegAlloc would already have to spill such pointers into the parent frame
+    // for the outlined funclet, so materializing a static slot lets FH4 encode
+    // DtorWithPtrToObj directly and eliminate the cleanup funclet.
+    BasicBlock::iterator StoreInsertPt;
+    if (isa<Argument>(This)) {
+      StoreInsertPt = F.getEntryBlock().getFirstNonPHIOrAlloca();
+    } else if (auto *ThisI = dyn_cast<Instruction>(This)) {
+      if (ThisI->getParent() == &BB || ThisI->isTerminator() ||
+          ThisI->isEHPad())
+        continue;
+      if (isa<PHINode>(ThisI)) {
+        if (ThisI->getParent()->isEHPad())
+          continue;
+        StoreInsertPt = ThisI->getParent()->getFirstInsertionPt();
+      } else {
+        StoreInsertPt = std::next(ThisI->getIterator());
+      }
+    } else {
+      continue;
+    }
+
+    AllocaInst *&Slot = PtrSpillSlots[This];
+    if (!Slot) {
+      Slot = new AllocaInst(This->getType(), DL->getAllocaAddrSpace(), nullptr,
+                            Twine(This->getName(), ".fh4.dtorptr"),
+                            F.getEntryBlock().begin());
+      new StoreInst(This, Slot, StoreInsertPt);
+    }
+    auto *Reload = new LoadInst(This->getType(), Slot,
+                                Twine(This->getName(), ".fh4.dtorptr.reload"),
+                                ActionCall->getIterator());
+    ActionCall->setArgOperand(0, Reload);
+    Changed = true;
+  }
+  return Changed;
+}
+
 bool WinEHPrepareImpl::prepareExplicitEH(Function &F) {
   // Remove unreachable blocks.  It is not valuable to assign them a color and
   // their existence can trick us into thinking values are alive when they are
@@ -1483,6 +1636,8 @@ bool WinEHPrepareImpl::prepareExplicitEH(Function &F) {
     Changed |= cleanupPreparedFunclets(F);
   }
 
+  Changed |= materializeFH4DirectPtrSpills(F);
+
   LLVM_DEBUG(verifyPreparedFunclets(F));
   // Recolor the CFG to verify that all is well.
   LLVM_DEBUG(colorFunclets(F));
@@ -1491,9 +1646,10 @@ bool WinEHPrepareImpl::prepareExplicitEH(Function &F) {
   return Changed;
 }
 
-// TODO: Share loads when one use dominates another, or when a catchpad exit
-// dominates uses (needs dominators).
-AllocaInst *WinEHPrepareImpl::insertPHILoads(PHINode *PN, Function &F) {
+AllocaInst *WinEHPrepareImpl::insertPHILoads(
+    PHINode *PN, Function &F, DominatorTree &DT,
+    const SmallPtrSetImpl<BasicBlock *> &StoreBlocks,
+    const SmallPtrSetImpl<BasicBlock *> &StoreColors) {
   BasicBlock *PHIBlock = PN->getParent();
   AllocaInst *SpillSlot = nullptr;
   Instruction *EHPad = &*PHIBlock->getFirstNonPHIIt();
@@ -1511,9 +1667,17 @@ AllocaInst *WinEHPrepareImpl::insertPHILoads(PHINode *PN, Function &F) {
     return SpillSlot;
   }
 
-  // Otherwise, we have a PHI on a terminator EHPad, and we give up and insert
-  // loads of the slot before every use.
-  DenseMap<BasicBlock *, Value *> Loads;
+  // For a terminator EHPad (catchswitch), share one dominating load at the
+  // entry of each catchpad handler (and per non-store block elsewhere) instead
+  // of reloading before every use.
+  SmallPtrSet<BasicBlock *, 4> DirectHandlers;
+  if (auto *CSI = dyn_cast<CatchSwitchInst>(EHPad))
+    for (BasicBlock *Handler : CSI->handlers())
+      DirectHandlers.insert(Handler);
+
+  DenseMap<BasicBlock *, Value *> IncomingLoads;
+  DenseMap<BasicBlock *, Value *> FuncletLoads;
+  DenseMap<BasicBlock *, Value *> BlockLoads;
   for (Use &U : llvm::make_early_inc_range(PN->uses())) {
     auto *UsingInst = cast<Instruction>(U.getUser());
     if (isa<PHINode>(UsingInst) && UsingInst->getParent()->isEHPad()) {
@@ -1521,27 +1685,38 @@ AllocaInst *WinEHPrepareImpl::insertPHILoads(PHINode *PN, Function &F) {
       // stores for it separately.
       continue;
     }
-    replaceUseWithLoad(PN, U, SpillSlot, Loads, F);
+    replaceUseWithLoad(PN, U, SpillSlot, IncomingLoads, FuncletLoads,
+                       BlockLoads, DirectHandlers, StoreBlocks, StoreColors, DT,
+                       F);
   }
   return SpillSlot;
 }
 
-// TODO: improve store placement.  Inserting at def is probably good, but need
-// to be careful not to introduce interfering stores (needs liveness analysis).
-// TODO: identify related phi nodes that can share spill slots, and share them
-// (also needs liveness).
-void WinEHPrepareImpl::insertPHIStores(PHINode *OriginalPHI,
-                                       AllocaInst *SpillSlot) {
+void WinEHPrepareImpl::collectPHIStores(
+    PHINode *OriginalPHI,
+    SmallVectorImpl<std::pair<BasicBlock *, Value *>> &Stores) {
   // Use a worklist of (Block, Value) pairs -- the given Value needs to be
   // stored to the spill slot by the end of the given Block.
   SmallVector<std::pair<BasicBlock *, Value *>, 4> Worklist;
+  SmallDenseSet<std::pair<BasicBlock *, Value *>, 8> Visited;
 
-  Worklist.push_back({OriginalPHI->getParent(), OriginalPHI});
+  auto Enqueue = [&](BasicBlock *BB, Value *V) {
+    if (Visited.insert({BB, V}).second)
+      Worklist.push_back({BB, V});
+  };
+  auto RecordOrEnqueue = [&](BasicBlock *PredBlock, Value *PredVal) {
+    if (PredBlock->isEHPad() && PredBlock->getFirstNonPHIIt()->isTerminator()) {
+      // Pred is unsplittable, so queue it on the worklist.
+      Enqueue(PredBlock, PredVal);
+      return;
+    }
+    Stores.push_back({PredBlock, PredVal});
+  };
+
+  Enqueue(OriginalPHI->getParent(), OriginalPHI);
 
   while (!Worklist.empty()) {
-    BasicBlock *EHBlock;
-    Value *InVal;
-    std::tie(EHBlock, InVal) = Worklist.pop_back_val();
+    auto [EHBlock, InVal] = Worklist.pop_back_val();
 
     PHINode *PN = dyn_cast<PHINode>(InVal);
     if (PN && PN->getParent() == EHBlock) {
@@ -1555,57 +1730,200 @@ void WinEHPrepareImpl::insertPHIStores(PHINode *OriginalPHI,
         if (isa<UndefValue>(PredVal))
           continue;
 
-        insertPHIStore(PN->getIncomingBlock(i), PredVal, SpillSlot, Worklist);
+        RecordOrEnqueue(PN->getIncomingBlock(i), PredVal);
       }
     } else {
       // We need to store InVal, which dominates EHBlock, but can't put a store
       // in EHBlock, so need to put stores in each predecessor.
-      for (BasicBlock *PredBlock : predecessors(EHBlock)) {
-        insertPHIStore(PredBlock, InVal, SpillSlot, Worklist);
-      }
+      for (BasicBlock *PredBlock : predecessors(EHBlock))
+        RecordOrEnqueue(PredBlock, InVal);
     }
   }
 }
 
-void WinEHPrepareImpl::insertPHIStore(
-    BasicBlock *PredBlock, Value *PredVal, AllocaInst *SpillSlot,
-    SmallVectorImpl<std::pair<BasicBlock *, Value *>> &Worklist) {
-
-  if (PredBlock->isEHPad() && PredBlock->getFirstNonPHIIt()->isTerminator()) {
-    // Pred is unsplittable, so we need to queue it on the worklist.
-    Worklist.push_back({PredBlock, PredVal});
-    return;
-  }
-
+static BasicBlock::iterator getPHIStoreInsertPt(BasicBlock *PredBlock,
+                                                Value *PredVal,
+                                                bool IsAsyncEH) {
   // Under asynchronous exceptions (/EHa), a potentially faulting instruction in
   // PredBlock may unwind to an EH handler before reaching the terminator. Place
   // the spill store as early as possible (immediately after PredVal if defined
   // in PredBlock, or at the first insertion point of PredBlock) so the handler
   // observes the updated value even if a later instruction in PredBlock faults.
-  BasicBlock::iterator InsertPt = PredBlock->getTerminator()->getIterator();
-  if (usesAsynchronousEH(*PredBlock->getParent())) {
+  if (IsAsyncEH) {
     if (auto *DefI = dyn_cast<Instruction>(PredVal);
         DefI && DefI->getParent() == PredBlock) {
       if (isa<PHINode>(DefI) || DefI->isEHPad())
-        InsertPt = PredBlock->getFirstInsertionPt();
-      else if (!DefI->isTerminator())
-        InsertPt = std::next(DefI->getIterator());
+        return PredBlock->getFirstInsertionPt();
+      if (!DefI->isTerminator())
+        return std::next(DefI->getIterator());
     } else {
-      InsertPt = PredBlock->getFirstInsertionPt();
+      return PredBlock->getFirstInsertionPt();
+    }
+  }
+  return PredBlock->getTerminator()->getIterator();
+}
+
+// TODO: identify related phi nodes that can share spill slots, and share them.
+void WinEHPrepareImpl::insertPHIStores(
+    Function &F, ArrayRef<std::pair<BasicBlock *, Value *>> RawStores,
+    AllocaInst *SpillSlot) {
+  if (RawStores.empty())
+    return;
+
+  const bool IsAsyncEH = usesAsynchronousEH(F);
+
+  struct StoreInfo {
+    Value *Val;
+    BasicBlock::iterator InsertPt;
+    bool SafeOnUnwindEdge;
+  };
+  SmallDenseMap<BasicBlock *, StoreInfo, 8> StoreMap;
+  SmallVector<BasicBlock *, 8> StoreOrder;
+  bool HasConflict = false;
+  for (const auto &[PredBlock, PredVal] : RawStores) {
+    auto [It, Inserted] = StoreMap.try_emplace(PredBlock);
+    if (Inserted) {
+      BasicBlock::iterator InsertPt =
+          getPHIStoreInsertPt(PredBlock, PredVal, IsAsyncEH);
+      bool SafeOnUnwindEdge =
+          !IsAsyncEH || InsertPt == PredBlock->getFirstInsertionPt();
+      It->second = {PredVal, InsertPt, SafeOnUnwindEdge};
+      StoreOrder.push_back(PredBlock);
+    } else if (It->second.Val != PredVal) {
+      HasConflict = true;
+      break;
     }
   }
 
-  new StoreInst(PredVal, SpillSlot, InsertPt);
+  if (HasConflict) {
+    SmallDenseSet<std::pair<BasicBlock *, Value *>, 8> Emitted;
+    for (const auto &[PredBlock, PredVal] : RawStores)
+      if (Emitted.insert({PredBlock, PredVal}).second)
+        new StoreInst(PredVal, SpillSlot,
+                      getPHIStoreInsertPt(PredBlock, PredVal, IsAsyncEH));
+    return;
+  }
+
+  // Forward available-value dataflow for SpillSlot so blocks where SpillSlot
+  // already holds PredVal on every incoming path omit the redundant store.
+  if (StoreOrder.size() > 1) {
+    struct AvailVal {
+      enum Kind : uint8_t { Top, Known, Bottom } K = Top;
+      Value *V = nullptr;
+      bool operator==(const AvailVal &O) const { return K == O.K && V == O.V; }
+      bool operator!=(const AvailVal &O) const { return !(*this == O); }
+      static AvailVal top() { return {Top, nullptr}; }
+      static AvailVal known(Value *Val) { return {Known, Val}; }
+      static AvailVal bottom() { return {Bottom, nullptr}; }
+    };
+    auto Meet = [](AvailVal A, AvailVal B) -> AvailVal {
+      if (A.K == AvailVal::Top)
+        return B;
+      if (B.K == AvailVal::Top)
+        return A;
+      if (A.K == AvailVal::Known && B.K == AvailVal::Known && A.V == B.V)
+        return A;
+      return AvailVal::bottom();
+    };
+
+    DenseMap<BasicBlock *, AvailVal> InVal;
+    SmallVector<BasicBlock *, 16> Worklist;
+    SmallPtrSet<BasicBlock *, 16> InWorklist;
+
+    BasicBlock *Entry = &F.getEntryBlock();
+    InVal[Entry] = AvailVal::bottom();
+    Worklist.push_back(Entry);
+    InWorklist.insert(Entry);
+
+    while (!Worklist.empty()) {
+      BasicBlock *BB = Worklist.pop_back_val();
+      InWorklist.erase(BB);
+
+      AvailVal Cur = InVal[BB];
+      // A value defined inside BB computes a fresh runtime value on each visit.
+      if (Cur.K == AvailVal::Known) {
+        if (auto *DefI = dyn_cast<Instruction>(Cur.V);
+            DefI && DefI->getParent() == BB)
+          Cur = AvailVal::bottom();
+      }
+
+      auto StoreIt = StoreMap.find(BB);
+      AvailVal OutNormal =
+          StoreIt != StoreMap.end() ? AvailVal::known(StoreIt->second.Val) : Cur;
+      AvailVal OutUnwind = OutNormal;
+      if (StoreIt != StoreMap.end() && !StoreIt->second.SafeOnUnwindEdge)
+        OutUnwind = AvailVal::bottom();
+
+      Instruction *TI = BB->getTerminator();
+      BasicBlock *UnwindSucc = nullptr;
+      if (auto *II = dyn_cast<InvokeInst>(TI))
+        UnwindSucc = II->getUnwindDest();
+      else if (auto *CSI = dyn_cast<CatchSwitchInst>(TI))
+        UnwindSucc = CSI->getUnwindDest();
+      else if (auto *CRI = dyn_cast<CleanupReturnInst>(TI))
+        UnwindSucc = CRI->getUnwindDest();
+
+      for (BasicBlock *Succ : successors(BB)) {
+        AvailVal EdgeVal = (Succ == UnwindSucc) ? OutUnwind : OutNormal;
+        auto [SIt, Inserted] = InVal.try_emplace(Succ, AvailVal::top());
+        AvailVal NewIn = Meet(SIt->second, EdgeVal);
+        if (Inserted || NewIn != SIt->second) {
+          SIt->second = NewIn;
+          if (InWorklist.insert(Succ).second)
+            Worklist.push_back(Succ);
+        }
+      }
+    }
+
+    for (BasicBlock *PredBlock : StoreOrder) {
+      const StoreInfo &SI = StoreMap[PredBlock];
+      AvailVal Incoming = InVal.lookup(PredBlock);
+      if (Incoming.K == AvailVal::Known && Incoming.V == SI.Val) {
+        auto *DefI = dyn_cast<Instruction>(SI.Val);
+        if (!DefI || DefI->getParent() != PredBlock)
+          continue;
+      }
+      new StoreInst(SI.Val, SpillSlot, SI.InsertPt);
+    }
+    return;
+  }
+
+  for (BasicBlock *PredBlock : StoreOrder) {
+    const StoreInfo &SI = StoreMap[PredBlock];
+    new StoreInst(SI.Val, SpillSlot, SI.InsertPt);
+  }
 }
 
 void WinEHPrepareImpl::replaceUseWithLoad(
     Value *V, Use &U, AllocaInst *&SpillSlot,
-    DenseMap<BasicBlock *, Value *> &Loads, Function &F) {
+    DenseMap<BasicBlock *, Value *> &IncomingLoads,
+    DenseMap<BasicBlock *, Value *> &FuncletLoads,
+    DenseMap<BasicBlock *, Value *> &BlockLoads,
+    const SmallPtrSetImpl<BasicBlock *> &DirectHandlers,
+    const SmallPtrSetImpl<BasicBlock *> &StoreBlocks,
+    const SmallPtrSetImpl<BasicBlock *> &StoreColors, DominatorTree &DT,
+    Function &F) {
   // Lazilly create the spill slot.
   if (!SpillSlot)
     SpillSlot = new AllocaInst(V->getType(), DL->getAllocaAddrSpace(), nullptr,
                                Twine(V->getName(), ".wineh.spillslot"),
                                F.getEntryBlock().begin());
+
+  auto GetDominatingHandlerLoad = [&](BasicBlock *BB) -> Value * {
+    auto ColorIt = BlockColors.find(BB);
+    if (ColorIt == BlockColors.end() || ColorIt->second.size() != 1)
+      return nullptr;
+    BasicBlock *ColorBB = ColorIt->second.front();
+    if (!DirectHandlers.contains(ColorBB) || StoreColors.contains(ColorBB) ||
+        !DT.dominates(ColorBB, BB))
+      return nullptr;
+    Value *&Load = FuncletLoads[ColorBB];
+    if (!Load)
+      Load = new LoadInst(V->getType(), SpillSlot,
+                          Twine(V->getName(), ".wineh.reload"),
+                          /*isVolatile=*/false, ColorBB->getFirstInsertionPt());
+    return Load;
+  };
 
   auto *UsingInst = cast<Instruction>(U.getUser());
   if (auto *UsingPHI = dyn_cast<PHINode>(UsingInst)) {
@@ -1625,7 +1943,7 @@ void WinEHPrepareImpl::replaceUseWithLoad(
       // IncomingBlock (catchret -> NewBlock) and NewBlock (br -> PHIBlock),
       // so we can insert the load in NewBlock outside the catchpad funclet.
       BasicBlock *PHIBlock = UsingInst->getParent();
-      BasicBlock *NewBlock = SplitEdge(IncomingBlock, PHIBlock);
+      BasicBlock *NewBlock = SplitEdge(IncomingBlock, PHIBlock, &DT);
       // Update the color mapping for the newly split edge.
       // Grab a reference to the ColorVector to be inserted before getting the
       // reference to the vector we are copying because inserting the new
@@ -1637,8 +1955,11 @@ void WinEHPrepareImpl::replaceUseWithLoad(
         FuncletBlocks[FuncletPad].push_back(NewBlock);
       // Treat the new block as incoming for load insertion.
       IncomingBlock = NewBlock;
+    } else if (Value *HandlerLoad = GetDominatingHandlerLoad(IncomingBlock)) {
+      U.set(HandlerLoad);
+      return;
     }
-    Value *&Load = Loads[IncomingBlock];
+    Value *&Load = IncomingLoads[IncomingBlock];
     // Insert the load into the predecessor block
     if (!Load)
       Load = new LoadInst(
@@ -1647,6 +1968,21 @@ void WinEHPrepareImpl::replaceUseWithLoad(
 
     U.set(Load);
   } else {
+    BasicBlock *UsingBB = UsingInst->getParent();
+    if (Value *HandlerLoad = GetDominatingHandlerLoad(UsingBB)) {
+      U.set(HandlerLoad);
+      return;
+    }
+    if (!StoreBlocks.contains(UsingBB)) {
+      Value *&Load = BlockLoads[UsingBB];
+      if (!Load)
+        Load =
+            new LoadInst(V->getType(), SpillSlot,
+                         Twine(V->getName(), ".wineh.reload"),
+                         /*isVolatile=*/false, UsingBB->getFirstInsertionPt());
+      U.set(Load);
+      return;
+    }
     // Reload right before the old use.
     auto *Load = new LoadInst(V->getType(), SpillSlot,
                               Twine(V->getName(), ".wineh.reload"),

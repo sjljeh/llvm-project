@@ -115,7 +115,8 @@ public:
                                      Register &FrameReg) const override;
 
   int getWin64EHFrameIndexRef(const MachineFunction &MF, int FI,
-                              Register &SPReg) const;
+                              Register &SPReg,
+                              const MachineBasicBlock *MBB = nullptr) const;
   StackOffset getFrameIndexReferenceSP(const MachineFunction &MF, int FI,
                                        Register &SPReg, int Adjustment) const;
   StackOffset
@@ -128,6 +129,9 @@ public:
                                 MachineBasicBlock::iterator MI) const override;
 
   unsigned getWinEHParentFrameOffset(const MachineFunction &MF) const override;
+  unsigned
+  getWinEHParentFrameOffset(const MachineFunction &MF,
+                            const MachineBasicBlock *FuncletEntry) const override;
 
   std::optional<WinGSHandlerInfo>
   getWinGSHandlerInfo(const MachineFunction &MF) const override;
@@ -306,7 +310,9 @@ private:
 
   unsigned getPSPSlotOffsetFromSP(const MachineFunction &MF) const;
 
-  unsigned getWinEHFuncletFrameSize(const MachineFunction &MF) const;
+  unsigned getWinEHFuncletFrameSize(
+      const MachineFunction &MF,
+      const MachineBasicBlock *MBB = nullptr) const;
 
   /// Materialize the catchret target MBB in RAX.
   void emitCatchRetReturnValue(MachineBasicBlock &MBB,

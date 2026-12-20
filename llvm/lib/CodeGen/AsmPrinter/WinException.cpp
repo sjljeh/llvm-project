@@ -1296,12 +1296,7 @@ void WinException::emitCXXFrameHandler3Table(const MachineFunction *MF) {
     const bool IsARM32EH = Asm->TM.getTargetTriple().isARM() ||
                            Asm->TM.getTargetTriple().isThumb();
     const bool IsIA64EH = usesIA64WindowsEH(*Asm);
-    // All funclets use the same parent frame offset currently.
-    unsigned ParentFrameOffset = 0;
-    if (shouldEmitPersonality && !IsARM32EH && !IsIA64EH) {
-      const TargetFrameLowering *TFI = MF->getSubtarget().getFrameLowering();
-      ParentFrameOffset = TFI->getWinEHParentFrameOffset(*MF);
-    }
+    const TargetFrameLowering *TFI = MF->getSubtarget().getFrameLowering();
 
     for (size_t I = 0, E = FuncInfo.TryBlockMap.size(); I != E; ++I) {
       const WinEHTryBlockMapEntry &TBME = FuncInfo.TryBlockMap[I];
@@ -1329,8 +1324,8 @@ void WinException::emitCXXFrameHandler3Table(const MachineFunction *MF) {
           FrameAllocOffsetRef = MCConstantExpr::create(0, Asm->OutContext);
         }
 
-        MCSymbol *HandlerSym = getMCSymbolForMBB(
-            Asm, dyn_cast_if_present<MachineBasicBlock *>(HT.Handler));
+        auto *HandlerMBB = dyn_cast_if_present<MachineBasicBlock *>(HT.Handler);
+        MCSymbol *HandlerSym = getMCSymbolForMBB(Asm, HandlerMBB);
 
         AddComment("Adjectives");
         OS.emitInt32(HT.Adjectives);
@@ -1345,6 +1340,8 @@ void WinException::emitCXXFrameHandler3Table(const MachineFunction *MF) {
         OS.emitValue(create32bitRef(HandlerSym), 4);
 
         if (shouldEmitPersonality && !IsARM32EH && !IsIA64EH) {
+          unsigned ParentFrameOffset =
+              TFI->getWinEHParentFrameOffset(*MF, HandlerMBB);
           AddComment("ParentFrameOffset");
           OS.emitInt32(ParentFrameOffset);
         }

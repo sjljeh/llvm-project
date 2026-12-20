@@ -959,7 +959,7 @@ X86RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     BasePtr = X86::RSP;
     FIOffset = 0;
   } else if (TFI->Is64Bit && (MBB.isEHFuncletEntry() || IsEHFuncletEpilogue)) {
-    FIOffset = TFI->getWin64EHFrameIndexRef(MF, FrameIndex, BasePtr);
+    FIOffset = TFI->getWin64EHFrameIndexRef(MF, FrameIndex, BasePtr, &MBB);
   } else {
     FIOffset = TFI->getFrameIndexReference(MF, FrameIndex, BasePtr).getFixed();
   }

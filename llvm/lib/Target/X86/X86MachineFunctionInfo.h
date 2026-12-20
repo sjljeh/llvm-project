@@ -17,6 +17,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/CallingConvLower.h"
 #include "llvm/CodeGen/MIRYamlMapping.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/Support/YAMLTraits.h"
 #include <set>
@@ -86,6 +87,19 @@ class X86MachineFunctionInfo : public MachineFunctionInfo {
   /// WinEHXMMSlotInfo - Slot information of XMM registers in the stack frame
   /// in bytes.
   DenseMap<int, unsigned> WinEHXMMSlotInfo;
+
+public:
+  /// Per-funclet minimal CSR save/restore info for Win64 EH funclets, keyed by
+  /// each funclet's entry MachineBasicBlock.
+  struct WinEHFuncletCSRInfo {
+    SmallVector<CalleeSavedInfo, 4> CSI;
+    unsigned GPRCalleeSavedSize = 0;
+    unsigned XMMCalleeSavedSize = 0;
+    DenseMap<int, unsigned> XMMSlotOffsets;
+  };
+
+private:
+  DenseMap<const MachineBasicBlock *, WinEHFuncletCSRInfo> WinEHFuncletCSRs;
 
   /// CalleeSavedFrameSize - Size of the callee-saved register portion of the
   /// stack frame in bytes.
@@ -236,6 +250,15 @@ public:
   DenseMap<int, unsigned>& getWinEHXMMSlotInfo() { return WinEHXMMSlotInfo; }
   const DenseMap<int, unsigned>& getWinEHXMMSlotInfo() const {
     return WinEHXMMSlotInfo; }
+
+  DenseMap<const MachineBasicBlock *, WinEHFuncletCSRInfo> &
+  getWinEHFuncletCSRs() {
+    return WinEHFuncletCSRs;
+  }
+  const DenseMap<const MachineBasicBlock *, WinEHFuncletCSRInfo> &
+  getWinEHFuncletCSRs() const {
+    return WinEHFuncletCSRs;
+  }
 
   unsigned getCalleeSavedFrameSize() const { return CalleeSavedFrameSize; }
   void setCalleeSavedFrameSize(unsigned bytes) { CalleeSavedFrameSize = bytes; }

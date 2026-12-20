@@ -80,26 +80,20 @@ try.cont:                                         ; preds = %catchret.dest, %inv
 ; CHECK: movq    %rdx, 16(%rsp)
 ; CHECK: pushq   %rbp
 ; CHECK: .seh_pushreg %rbp
-; CHECK: pushq   %rbx
-; CHECK: .seh_pushreg %rbx
-; CHECK: subq    $88, %rsp
-; CHECK: .seh_stackalloc 88
+; CHECK-NOT: pushq
+; CHECK: subq    $64, %rsp
+; CHECK: .seh_stackalloc 64
 ; CHECK: leaq    112(%rdx), %rbp
 ; CHECK: vmovaps %xmm8, 32(%rsp)
 ; CHECK: .seh_savexmm %xmm8, 32
-; CHECK: vmovaps %xmm7, 48(%rsp)
-; CHECK: .seh_savexmm %xmm7, 48
-; CHECK: vmovaps %xmm6, 64(%rsp)
-; CHECK: .seh_savexmm %xmm6, 64
+; CHECK-NOT: .seh_savexmm
 ; CHECK: .seh_endprologue
 ; CHECK: movl   -{{[0-9]+}}(%rbp), %ecx
-; CHECK: vmovaps 64(%rsp), %xmm6
-; CHECK: vmovaps 48(%rsp), %xmm7
 ; CHECK: vmovaps 32(%rsp), %xmm8
 ; CHECK: leaq    .LBB0_1(%rip), %rax
 ; CHECK: .seh_startepilogue
-; CHECK: addq    $88, %rsp
-; CHECK: popq    %rbx
+; CHECK: addq    $64, %rsp
+; CHECK-NOT: popq
 ; CHECK: popq    %rbp
 ; CHECK: .seh_endepilogue
 ; CHECK: retq # CATCHRET
@@ -111,7 +105,7 @@ try.cont:                                         ; preds = %catchret.dest, %inv
 ; CHECK-NEXT: .long   "?catch$2@?0??foo@@YAXHHHHH@Z@4HA"@IMGREL # Handler
 ; Sum of:
 ;   16 RDX store offset
-;   16 two pushes
-;   72 stack alloc
-; CHECK-NEXT: .long   120                     # ParentFrameOffset
+;    8 one push (%rbp)
+;   64 stack alloc (32 outgoing + 16 align/padding + 16 xmm8)
+; CHECK-NEXT: .long   88                      # ParentFrameOffset
 

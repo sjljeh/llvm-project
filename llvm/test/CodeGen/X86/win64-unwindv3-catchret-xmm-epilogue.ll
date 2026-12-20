@@ -27,7 +27,9 @@ cs:
 catch:
   %pad = catchpad within %cw [ptr null, i32 64, ptr null]
   %c = call double @ext_dbl(double %b) [ "funclet"(token %pad) ]
-  %r2 = fadd double %s, %c
+  %c2 = call double @ext_dbl(double %c) [ "funclet"(token %pad) ]
+  %c3 = fadd double %c, %c2
+  %r2 = fadd double %s, %c3
   catchret from %pad to label %ret_catch
 
 ret_catch:

@@ -284,10 +284,6 @@ define dso_local i32 @has_funclet(i32 %x) local_unnamed_addr personality ptr @__
 ; CHECK-NEXT:    movq %rdx, {{[0-9]+}}(%rsp)
 ; CHECK-NEXT:    .seh_pushreg %rbp
 ; CHECK-NEXT:    pushq %rbp
-; CHECK-NEXT:    .seh_pushreg %rsi
-; CHECK-NEXT:    pushq %rsi
-; CHECK-NEXT:    .seh_pushreg %rdi
-; CHECK-NEXT:    pushq %rdi
 ; CHECK-NEXT:    .seh_stackalloc 32
 ; CHECK-NEXT:    subq $32, %rsp
 ; CHECK-NEXT:    leaq 48(%rdx), %rbp
@@ -298,10 +294,6 @@ define dso_local i32 @has_funclet(i32 %x) local_unnamed_addr personality ptr @__
 ; CHECK-NEXT:    .seh_startepilogue
 ; CHECK-NEXT:    .seh_stackalloc 32
 ; CHECK-NEXT:    addq $32, %rsp
-; CHECK-NEXT:    .seh_pushreg %rdi
-; CHECK-NEXT:    popq %rdi
-; CHECK-NEXT:    .seh_pushreg %rsi
-; CHECK-NEXT:    popq %rsi
 ; CHECK-NEXT:    .seh_pushreg %rbp
 ; CHECK-NEXT:    popq %rbp
 ; CHECK-NEXT:    .seh_endepilogue
