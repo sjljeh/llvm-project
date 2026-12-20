@@ -165,8 +165,8 @@ define float @test_simplify3(float %x) {
 ;
 ; VC83-LABEL: define float @test_simplify3(
 ; VC83-SAME: float [[X:%.*]]) {
-; VC83-NEXT:    [[EXP2F:%.*]] = call float @exp2f(float [[X]])
-; VC83-NEXT:    ret float [[EXP2F]]
+; VC83-NEXT:    [[RETVAL:%.*]] = call float @powf(float 2.000000e+00, float [[X]])
+; VC83-NEXT:    ret float [[RETVAL]]
 ;
 ; NOLIB-LABEL: define float @test_simplify3(
 ; NOLIB-SAME: float [[X:%.*]]) {
@@ -200,8 +200,8 @@ define float @test_simplify3_noerrno(float %x) {
 ;
 ; VC83-LABEL: define float @test_simplify3_noerrno(
 ; VC83-SAME: float [[X:%.*]]) {
-; VC83-NEXT:    [[EXP2:%.*]] = call float @llvm.exp2.f32(float [[X]])
-; VC83-NEXT:    ret float [[EXP2]]
+; VC83-NEXT:    [[RETVAL:%.*]] = call float @powf(float 2.000000e+00, float [[X]]) #[[ATTR2:[0-9]+]]
+; VC83-NEXT:    ret float [[RETVAL]]
 ;
 ; NOLIB-LABEL: define float @test_simplify3_noerrno(
 ; NOLIB-SAME: float [[X:%.*]]) {
@@ -226,9 +226,8 @@ define double @test_simplify3n_noerrno(double %x) {
 ;
 ; VC19-LABEL: define double @test_simplify3n_noerrno(
 ; VC19-SAME: double [[X:%.*]]) {
-; VC19-NEXT:    [[MUL:%.*]] = fmul double [[X]], -2.000000e+00
-; VC19-NEXT:    [[EXP2:%.*]] = call double @llvm.exp2.f64(double [[MUL]])
-; VC19-NEXT:    ret double [[EXP2]]
+; VC19-NEXT:    [[RETVAL:%.*]] = call double @pow(double 2.500000e-01, double [[X]]) #[[ATTR2]]
+; VC19-NEXT:    ret double [[RETVAL]]
 ;
 ; VC64-LABEL: define double @test_simplify3n_noerrno(
 ; VC64-SAME: double [[X:%.*]]) {
@@ -320,8 +319,8 @@ define double @test_simplify4(double %x) {
 ;
 ; VC19-LABEL: define double @test_simplify4(
 ; VC19-SAME: double [[X:%.*]]) {
-; VC19-NEXT:    [[EXP2:%.*]] = call double @exp2(double [[X]])
-; VC19-NEXT:    ret double [[EXP2]]
+; VC19-NEXT:    [[RETVAL:%.*]] = call double @pow(double 2.000000e+00, double [[X]])
+; VC19-NEXT:    ret double [[RETVAL]]
 ;
 ; VC64-LABEL: define double @test_simplify4(
 ; VC64-SAME: double [[X:%.*]]) {
@@ -350,8 +349,8 @@ define double @test_simplify4_noerrno(double %x) {
 ;
 ; VC19-LABEL: define double @test_simplify4_noerrno(
 ; VC19-SAME: double [[X:%.*]]) {
-; VC19-NEXT:    [[EXP2:%.*]] = call double @llvm.exp2.f64(double [[X]])
-; VC19-NEXT:    ret double [[EXP2]]
+; VC19-NEXT:    [[RETVAL:%.*]] = call double @pow(double 2.000000e+00, double [[X]]) #[[ATTR2]]
+; VC19-NEXT:    ret double [[RETVAL]]
 ;
 ; VC64-LABEL: define double @test_simplify4_noerrno(
 ; VC64-SAME: double [[X:%.*]]) {
@@ -391,9 +390,8 @@ define float @test_simplify4n(float %x) {
 ;
 ; VC83-LABEL: define float @test_simplify4n(
 ; VC83-SAME: float [[X:%.*]]) {
-; VC83-NEXT:    [[MUL:%.*]] = fmul float [[X]], 3.000000e+00
-; VC83-NEXT:    [[EXP2F:%.*]] = call float @exp2f(float [[MUL]])
-; VC83-NEXT:    ret float [[EXP2F]]
+; VC83-NEXT:    [[RETVAL:%.*]] = call float @powf(float 8.000000e+00, float [[X]])
+; VC83-NEXT:    ret float [[RETVAL]]
 ;
 ; NOLIB-LABEL: define float @test_simplify4n(
 ; NOLIB-SAME: float [[X:%.*]]) {
@@ -428,9 +426,8 @@ define float @test_simplify4n_noerrno(float %x) {
 ;
 ; VC83-LABEL: define float @test_simplify4n_noerrno(
 ; VC83-SAME: float [[X:%.*]]) {
-; VC83-NEXT:    [[MUL:%.*]] = fmul float [[X]], 3.000000e+00
-; VC83-NEXT:    [[EXP2:%.*]] = call float @llvm.exp2.f32(float [[MUL]])
-; VC83-NEXT:    ret float [[EXP2]]
+; VC83-NEXT:    [[RETVAL:%.*]] = call float @powf(float 8.000000e+00, float [[X]]) #[[ATTR2]]
+; VC83-NEXT:    ret float [[RETVAL]]
 ;
 ; NOLIB-LABEL: define float @test_simplify4n_noerrno(
 ; NOLIB-SAME: float [[X:%.*]]) {

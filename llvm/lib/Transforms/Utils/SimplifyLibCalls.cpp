@@ -640,7 +640,9 @@ Value *LibCallSimplifier::optimizeStrCmp(CallInst *CI, IRBuilderBase &B) {
   if (Len2)
     annotateDereferenceableBytes(CI, 1, Len2);
 
-  if (Len1 && Len2) {
+  bool IsWindowsMSVC =
+      CI->getModule()->getTargetTriple().isWindowsMSVCEnvironment();
+  if (Len1 && Len2 && !IsWindowsMSVC) {
     return copyFlags(
         *CI, emitMemCmp(Str1P, Str2P,
                         TLI->getAsSizeT(std::min(Len1, Len2), *CI->getModule()),
@@ -648,17 +650,19 @@ Value *LibCallSimplifier::optimizeStrCmp(CallInst *CI, IRBuilderBase &B) {
   }
 
   // strcmp to memcmp
-  SimplifyQuery SQ(DL, TLI, DT, AC, CI);
-  if (!HasStr1 && HasStr2) {
-    if (canTransformToMemCmp(CI, Str1P, Len2, SQ))
-      return copyFlags(*CI, emitMemCmp(Str1P, Str2P,
-                                       TLI->getAsSizeT(Len2, *CI->getModule()),
-                                       B, DL, TLI));
-  } else if (HasStr1 && !HasStr2) {
-    if (canTransformToMemCmp(CI, Str2P, Len1, SQ))
-      return copyFlags(*CI, emitMemCmp(Str1P, Str2P,
-                                       TLI->getAsSizeT(Len1, *CI->getModule()),
-                                       B, DL, TLI));
+  if (!IsWindowsMSVC) {
+    SimplifyQuery SQ(DL, TLI, DT, AC, CI);
+    if (!HasStr1 && HasStr2) {
+      if (canTransformToMemCmp(CI, Str1P, Len2, SQ))
+        return copyFlags(*CI, emitMemCmp(Str1P, Str2P,
+                                         TLI->getAsSizeT(Len2, *CI->getModule()),
+                                         B, DL, TLI));
+    } else if (HasStr1 && !HasStr2) {
+      if (canTransformToMemCmp(CI, Str2P, Len1, SQ))
+        return copyFlags(*CI, emitMemCmp(Str1P, Str2P,
+                                         TLI->getAsSizeT(Len1, *CI->getModule()),
+                                         B, DL, TLI));
+    }
   }
 
   annotateNonNullNoUndefBasedOnAccess(CI, {0, 1});
@@ -690,7 +694,9 @@ Value *LibCallSimplifier::optimizeStrNCmp(CallInst *CI, IRBuilderBase &B) {
   if (Length == 0) // strncmp(x,y,0)   -> 0
     return ConstantInt::get(CI->getType(), 0);
 
-  if (Length == 1) // strncmp(x,y,1) -> memcmp(x,y,1)
+  bool IsWindowsMSVC =
+      CI->getModule()->getTargetTriple().isWindowsMSVCEnvironment();
+  if (Length == 1 && !IsWindowsMSVC) // strncmp(x,y,1) -> memcmp(x,y,1)
     return copyFlags(*CI, emitMemCmp(Str1P, Str2P, Size, B, DL, TLI));
 
   StringRef Str1, Str2;
@@ -722,18 +728,20 @@ Value *LibCallSimplifier::optimizeStrNCmp(CallInst *CI, IRBuilderBase &B) {
     annotateDereferenceableBytes(CI, 1, Len2);
 
   // strncmp to memcmp
-  if (!HasStr1 && HasStr2) {
-    Len2 = std::min(Len2, Length);
-    if (canTransformToMemCmp(CI, Str1P, Len2, DL))
-      return copyFlags(*CI, emitMemCmp(Str1P, Str2P,
-                                       TLI->getAsSizeT(Len2, *CI->getModule()),
-                                       B, DL, TLI));
-  } else if (HasStr1 && !HasStr2) {
-    Len1 = std::min(Len1, Length);
-    if (canTransformToMemCmp(CI, Str2P, Len1, DL))
-      return copyFlags(*CI, emitMemCmp(Str1P, Str2P,
-                                       TLI->getAsSizeT(Len1, *CI->getModule()),
-                                       B, DL, TLI));
+  if (!IsWindowsMSVC) {
+    if (!HasStr1 && HasStr2) {
+      Len2 = std::min(Len2, Length);
+      if (canTransformToMemCmp(CI, Str1P, Len2, DL))
+        return copyFlags(*CI, emitMemCmp(Str1P, Str2P,
+                                         TLI->getAsSizeT(Len2, *CI->getModule()),
+                                         B, DL, TLI));
+    } else if (HasStr1 && !HasStr2) {
+      Len1 = std::min(Len1, Length);
+      if (canTransformToMemCmp(CI, Str2P, Len1, DL))
+        return copyFlags(*CI, emitMemCmp(Str1P, Str2P,
+                                         TLI->getAsSizeT(Len1, *CI->getModule()),
+                                         B, DL, TLI));
+    }
   }
 
   return nullptr;
@@ -2385,7 +2393,10 @@ Value *LibCallSimplifier::replacePowWithExp(CallInst *Pow, IRBuilderBase &B) {
   }
 
   // pow(2.0 ** n, x) -> exp2(n * x)
-  if (hasFloatFn(M, TLI, Ty, LibFunc_exp2, LibFunc_exp2f, LibFunc_exp2l)) {
+  // MSVC does not synthesize exp2/exp2f calls from pow, and older Windows
+  // msvcrt.dll runtimes do not export exp2/exp2f.
+  if (!M->getTargetTriple().isWindowsMSVCEnvironment() &&
+      hasFloatFn(M, TLI, Ty, LibFunc_exp2, LibFunc_exp2f, LibFunc_exp2l)) {
     APFloat BaseR = APFloat(1.0);
     BaseR.convert(BaseF->getSemantics(), APFloat::rmTowardZero, &Ignored);
     BaseR = BaseR / *BaseF;
@@ -2423,7 +2434,8 @@ Value *LibCallSimplifier::replacePowWithExp(CallInst *Pow, IRBuilderBase &B) {
   }
 
   // pow(x, y) -> exp2(log2(x) * y)
-  if (Pow->hasApproxFunc() && Pow->hasNoNaNs() && BaseF->isFiniteNonZero() &&
+  if (!M->getTargetTriple().isWindowsMSVCEnvironment() &&
+      Pow->hasApproxFunc() && Pow->hasNoNaNs() && BaseF->isFiniteNonZero() &&
       !BaseF->isNegative()) {
     // pow(1, inf) is defined to be 1 but exp2(log2(1) * inf) evaluates to NaN.
     // Luckily optimizePow has already handled the x == 1 case.

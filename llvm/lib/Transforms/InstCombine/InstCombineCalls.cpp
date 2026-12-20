@@ -3593,8 +3593,21 @@ Instruction *InstCombinerImpl::visitCallInst(CallInst &CI) {
     // including NaN without requiring nnan. The m_FAbs match also ensures
     // the floor argument is non-negative, so floor == trunc.
     Value *FAbsArg;
+    auto HasTrunc = [&]() {
+      if (II->getModule()->getTargetTriple().isWindowsMSVCEnvironment())
+        return false;
+      Type *ScalarTy = II->getType()->getScalarType();
+      if (ScalarTy->isFloatTy())
+        return TLI.has(LibFunc_truncf);
+      if (ScalarTy->isDoubleTy())
+        return TLI.has(LibFunc_trunc);
+      if (ScalarTy->isFP128Ty() || ScalarTy->isX86_FP80Ty() ||
+          ScalarTy->isPPC_FP128Ty())
+        return TLI.has(LibFunc_truncl);
+      return true;
+    };
     if (match(Mag, m_Intrinsic<Intrinsic::floor>(m_FAbs(m_Value(FAbsArg)))) &&
-        FAbsArg == Sign) {
+        FAbsArg == Sign && HasTrunc()) {
       Value *Trunc = Builder.CreateUnaryIntrinsic(Intrinsic::trunc, Sign, II);
       return replaceInstUsesWith(*II, Builder.CreateCopySign(Trunc, Sign, II));
     }

@@ -6787,6 +6787,9 @@ static CGCallee EmitDirectCallee(CodeGenFunction &CGF, GlobalDecl GD) {
         CGF.CurFn->getAttributes().hasFnAttr(NoBuiltins);
     bool IsMSFunctionCall =
         IsDisabledByMSFunctionPragma(CGF, FD->getName());
+    bool HasMSLocalBody =
+        CGF.getLangOpts().MSVCCompat && IsPredefinedLibFunction &&
+        FD->hasBody();
 
     // When directing calling an inline builtin, call it through it's mangled
     // name to make it clear it's not the actual builtin.
@@ -6812,9 +6815,11 @@ static CGCallee EmitDirectCallee(CodeGenFunction &CGF, GlobalDecl GD) {
     // recursion. Honor __attribute__((no_builtin("foo"))) or
     // __attribute__((no_builtin)) for predefined library functions. Target
     // builtins normally must be generated, except when #pragma function
-    // explicitly requires an external call.
+    // explicitly requires an external call. In MSVC compatibility mode, honor
+    // local (e.g. __inline) definitions of predefined library functions rather
+    // than bypassing them with libcall-backed builtins.
     else if ((!IsPredefinedLibFunction || !HasAttributeNoBuiltin) &&
-             !IsMSFunctionCall)
+             !IsMSFunctionCall && !HasMSLocalBody)
       return CGCallee::forBuiltin(builtinID, FD);
   }
 

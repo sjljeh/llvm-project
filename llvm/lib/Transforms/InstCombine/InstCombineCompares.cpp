@@ -22,6 +22,7 @@
 #include "llvm/Analysis/InstructionSimplify.h"
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/Utils/Local.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Analysis/VectorUtils.h"
 #include "llvm/IR/ConstantRange.h"
@@ -9299,6 +9300,21 @@ static Instruction *foldFCmpFAbsFSubIntToFP(FCmpInst &I, InstCombinerImpl &IC) {
   return new ICmpInst(ResultPred, A, B);
 }
 
+static bool hasTruncLibFuncForType(const TargetLibraryInfo &TLI,
+                                   const Module *M, Type *Ty) {
+  if (M && M->getTargetTriple().isWindowsMSVCEnvironment())
+    return false;
+  Type *ScalarTy = Ty->getScalarType();
+  if (ScalarTy->isFloatTy())
+    return TLI.has(LibFunc_truncf);
+  if (ScalarTy->isDoubleTy())
+    return TLI.has(LibFunc_trunc);
+  if (ScalarTy->isFP128Ty() || ScalarTy->isX86_FP80Ty() ||
+      ScalarTy->isPPC_FP128Ty())
+    return TLI.has(LibFunc_truncl);
+  return true;
+}
+
 static Instruction *foldFCmpWithFloorAndCeil(FCmpInst &I,
                                              InstCombinerImpl &IC) {
   Value *LHS = I.getOperand(0), *RHS = I.getOperand(1);
@@ -9316,7 +9332,9 @@ static Instruction *foldFCmpWithFloorAndCeil(FCmpInst &I,
     }
   }
 
-  if ((FloorX || CeilX) && FCmpInst::isCommutative(Pred) && LHS->hasOneUse()) {
+  if ((FloorX || CeilX) && FCmpInst::isCommutative(Pred) && LHS->hasOneUse() &&
+      hasTruncLibFuncForType(IC.getTargetLibraryInfo(), I.getModule(),
+                             OpType)) {
     // fcmp pred floor(x), x => fcmp pred trunc(x), x
     // fcmp pred  ceil(x), x => fcmp pred trunc(x), x
     // where pred is oeq, one, ord, ueq, une, uno.

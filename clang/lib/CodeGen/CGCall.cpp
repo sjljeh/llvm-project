@@ -6521,6 +6521,15 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
       Attrs =
           Attrs.addFnAttribute(getLLVMContext(), llvm::Attribute::NoBuiltin);
   }
+  if (getLangOpts().MSVCCompat) {
+    if (const auto *FD = dyn_cast_or_null<FunctionDecl>(TargetDecl))
+      if (auto BuiltinID = FD->getBuiltinID();
+          BuiltinID &&
+          getContext().BuiltinInfo.isPredefinedLibFunction(BuiltinID) &&
+          FD->hasBody())
+        Attrs =
+            Attrs.addFnAttribute(getLLVMContext(), llvm::Attribute::NoBuiltin);
+  }
   // Add call-site nomerge attribute if exists.
   if (InNoMergeAttributedStmt)
     Attrs = Attrs.addFnAttribute(getLLVMContext(), llvm::Attribute::NoMerge);
