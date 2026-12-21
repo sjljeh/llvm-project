@@ -3246,6 +3246,62 @@ void CodeGenFunction::startOutlinedSEHHelper(CodeGenFunction &ParentCGF,
   llvm::Function *Fn = llvm::Function::Create(
       FnTy, llvm::GlobalValue::InternalLinkage, Name.str(), &CGM.getModule());
 
+  // Compute a human-readable display name for debug info matching MSVC's
+  // convention ("<parent>$filt$<N>" for unmangled C/extern "C"/main functions,
+  // "`<parent>'::`1'::filt$<N>" for mangled C++ functions) so CodeView/PDB
+  // consumers like dbghelp.dll can enumerate and resolve SEH funclets.
+  if (CGM.getTarget().getCXXABI().isMicrosoft() && getDebugInfo()) {
+    StringRef RawSuffix = Name.str();
+    StringRef KindAndNum;
+    if (RawSuffix.consume_front("?"))
+      KindAndNum = RawSuffix.split('@').first;
+    if (KindAndNum.starts_with("filt$") || KindAndNum.starts_with("fin$")) {
+      const CodeGenFunction *Root = &ParentCGF;
+      while (Root->ParentCGF)
+        Root = Root->ParentCGF;
+      std::string ParentName;
+      if (Root->CurFn) {
+        if (const llvm::DISubprogram *RootSP = Root->CurFn->getSubprogram()) {
+          SmallVector<StringRef, 4> Scopes;
+          for (const llvm::DIScope *S = RootSP->getScope(); S;
+               S = S->getScope()) {
+            if (isa<llvm::DIFile>(S) || isa<llvm::DICompileUnit>(S))
+              break;
+            StringRef SN = S->getName();
+            if (!SN.empty())
+              Scopes.push_back(SN);
+            else if (S->getTag() == llvm::dwarf::DW_TAG_namespace)
+              Scopes.push_back("`anonymous namespace'");
+            else if (S->getTag() == llvm::dwarf::DW_TAG_class_type ||
+                     S->getTag() == llvm::dwarf::DW_TAG_structure_type ||
+                     S->getTag() == llvm::dwarf::DW_TAG_union_type ||
+                     S->getTag() == llvm::dwarf::DW_TAG_enumeration_type)
+              Scopes.push_back("<unnamed-tag>");
+          }
+          for (StringRef Comp : llvm::reverse(Scopes)) {
+            ParentName += Comp;
+            ParentName += "::";
+          }
+          ParentName += RootSP->getName();
+        }
+      }
+      const auto *ParentND =
+          dyn_cast_or_null<NamedDecl>(ParentCGF.CurSEHParent.getDecl());
+      if (ParentName.empty() && ParentND)
+        ParentName = ParentND->getQualifiedNameAsString();
+      if (!ParentName.empty()) {
+        MangleContext &Mangler = CGM.getCXXABI().getMangleContext();
+        bool IsMangledCXX = getLangOpts().CPlusPlus && ParentND &&
+                            Mangler.shouldMangleDeclName(ParentND);
+        if (IsMangledCXX)
+          SEHHelper->DisplayName =
+              ("`" + ParentName + "'::`1'::" + KindAndNum).str();
+        else
+          SEHHelper->DisplayName = (ParentName + "$" + KindAndNum).str();
+      }
+    }
+  }
+
   IsOutlinedSEHHelper = true;
 
   StartFunction(GlobalDecl(), RetTy, Fn, FnInfo, Args,

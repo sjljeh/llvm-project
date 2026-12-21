@@ -1192,9 +1192,11 @@ void CodeGenFunction::StartFunction(GlobalDecl GD, QualType RetTy,
     // Reconstruct the type from the argument list so that implicit parameters,
     // such as 'this' and 'vtt', show up in the debug info. Preserve the calling
     // convention.
+    StringRef OverrideName =
+        SEHHelper ? StringRef(SEHHelper->DisplayName) : StringRef();
     DI->emitFunctionStart(GD, Loc, StartLoc,
                           DI->getFunctionType(FD, RetTy, Args), CurFn,
-                          CurFuncIsThunk);
+                          CurFuncIsThunk, OverrideName);
   }
 
   if (ShouldInstrumentFunction()) {

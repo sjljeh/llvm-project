@@ -347,6 +347,8 @@ public:
     Address FilterCodeSlotParent = Address::invalid();
     /// Labels defined locally inside a Filter expression (Filter only).
     llvm::DenseSet<const LabelDecl *> FilterLocalLabels;
+    /// Human-readable debug display name (e.g. "foo$filt$0" or "`foo'::`1'::filt$0").
+    std::string DisplayName;
 
     /// Bailout / return-value forwarding state (valid only when HelperKind ==
     /// Finally).

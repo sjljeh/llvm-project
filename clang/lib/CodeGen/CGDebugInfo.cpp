@@ -5190,7 +5190,8 @@ CGDebugInfo::getFunctionType(const FunctionDecl *FD, QualType RetTy,
 
 void CGDebugInfo::emitFunctionStart(GlobalDecl GD, SourceLocation Loc,
                                     SourceLocation ScopeLoc, QualType FnType,
-                                    llvm::Function *Fn, bool CurFuncIsThunk) {
+                                    llvm::Function *Fn, bool CurFuncIsThunk,
+                                    StringRef OverrideName) {
   StringRef Name;
   StringRef LinkageName;
 
@@ -5206,7 +5207,9 @@ void CGDebugInfo::emitFunctionStart(GlobalDecl GD, SourceLocation Loc,
   llvm::DINodeArray TParamsArray;
   bool KeyInstructions = CGM.getCodeGenOpts().DebugKeyInstructions;
   if (!HasDecl) {
-    // Use llvm function name.
+    // Use llvm function name as linkage name, and any caller-provided display
+    // name (such as MSVC-formatted SEH filter/finally funclet names).
+    Name = OverrideName;
     LinkageName = Fn->getName();
   } else if (const auto *FD = dyn_cast<FunctionDecl>(D)) {
     // If there is a subprogram for this function available then use it.

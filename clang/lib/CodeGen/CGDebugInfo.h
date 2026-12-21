@@ -531,7 +531,8 @@ public:
   /// \param ScopeLoc  The location of the function body.
   void emitFunctionStart(GlobalDecl GD, SourceLocation Loc,
                          SourceLocation ScopeLoc, QualType FnType,
-                         llvm::Function *Fn, bool CurFnIsThunk);
+                         llvm::Function *Fn, bool CurFnIsThunk,
+                         StringRef OverrideName = StringRef());
 
   /// Start a new scope for an inlined function.
   void EmitInlineFunctionStart(CGBuilderTy &Builder, GlobalDecl GD);
