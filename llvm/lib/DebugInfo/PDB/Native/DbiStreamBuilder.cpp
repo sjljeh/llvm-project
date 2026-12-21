@@ -375,6 +375,7 @@ void DbiStreamBuilder::createSectionMap(
 
   // The last entry is for absolute symbols.
   auto &Entry = Add();
+  Entry.Frame = 0;
   Entry.Flags = static_cast<uint16_t>(OMFSegDescFlags::AddressIs32Bit) |
                 static_cast<uint16_t>(OMFSegDescFlags::IsAbsoluteAddress);
   Entry.SecByteLength = UINT32_MAX;
