@@ -28,9 +28,9 @@ class MemoryBuffer;
 namespace rc {
 
 enum CodePage {
-  CpAcp = 0,        // The current used codepage. Since there's no such
-                    // notion in LLVM what codepage it actually means,
-                    // this only allows ASCII.
+  CpAcp = 0,        // Default ANSI codepage. Treated as CP1252 (matching
+                    // en-US Windows rc.exe, llvm-windres, and RCDATA narrow
+                    // encoding) for deterministic cross-platform builds.
   CpWin1252 = 1252, // A codepage where most 8 bit values correspond to
                     // unicode code points with the same value.
   CpUtf8 = 65001,   // UTF-8.

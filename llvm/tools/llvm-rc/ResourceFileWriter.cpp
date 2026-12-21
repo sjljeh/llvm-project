@@ -248,7 +248,7 @@ static Error decodeCodePageToUTF16(StringRef Str, int CodePage,
     }
     return Error::success();
   }
-  if (CodePage == CpWin1252) {
+  if (CodePage == CpWin1252 || CodePage == CpAcp) {
     for (char C : Str)
       Chars.push_back(cp1252ToUnicode(static_cast<unsigned char>(C)));
     return Error::success();
@@ -391,7 +391,7 @@ static Error processString(StringRef Str, NullHandlingMethod NullHandler,
       // code page (CP1252 by default, matching rc.exe).
       if (EscapeCodePage == CpUtf8 && Char > 0x7F) {
         Char = UNI_REPLACEMENT_CHAR;
-      } else if (EscapeCodePage == CpWin1252) {
+      } else if (EscapeCodePage == CpWin1252 || EscapeCodePage == CpAcp) {
         Char = cp1252ToUnicode(static_cast<unsigned char>(Char));
       } else if (EscapeCodePage != CpUtf8 && Char > 0x7F) {
 #ifdef _WIN32

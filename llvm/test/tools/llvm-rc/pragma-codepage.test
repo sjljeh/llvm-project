@@ -28,10 +28,10 @@
 ; PRAGMA_NOCLI-NEXT:   0020: 00000000 00000000                    |........|
 ; PRAGMA_NOCLI-NEXT: )
 
-; Without /C, #pragma code_page(default) restores default CpAcp (ASCII-only),
-; while narrow escapes still use default CP1252.
-; RUN: not llvm-rc -no-preprocess /FO %t/multi-default.res -- %t/multi.rc 2>&1 | FileCheck %s --check-prefix=DEFAULT_FAIL
-; DEFAULT_FAIL: can't be interpreted in the current codepage
+; Without /C, #pragma code_page(default) restores default CpAcp (CP1252,
+; matching en-US rc.exe), producing the same output as /C 1252.
+; RUN: llvm-rc -no-preprocess /FO %t/multi-default.res -- %t/multi.rc
+; RUN: llvm-readobj %t/multi-default.res | FileCheck %s --check-prefix=MULTI
 
 ; With /C 65001, escapes use CLI code page 65001 even inside #pragma code_page(1252).
 ; RUN: %python -c "import pathlib; p = pathlib.Path(r'%t/cli65001.rc'); p.write_bytes(p.read_bytes().replace(b'CP1252_EURO_ACUTE', bytes([0x80, 0xe2])))"
@@ -91,8 +91,13 @@
 ; BAD_UTF8-NEXT: Resource name (int): 1
 ; BAD_UTF8:      0000: 00000400 63006100 6600FDFF 00000000
 
-; Non-pragma directives without whitespace after #pragma are ignored, not misparsed.
-; RUN: not llvm-rc -no-preprocess /FO %t/no-space.res -- %t/no-space.rc 2>&1 | FileCheck %s --check-prefix=DEFAULT_FAIL
+; Non-pragma directives without whitespace after #pragma are ignored, not
+; misparsed: "Б" (UTF-8 0xD0 0x91) is decoded under default CP1252 (U+00D0,
+; U+2018) rather than UTF-8 (U+0411).
+; RUN: llvm-rc -no-preprocess /FO %t/no-space.res -- %t/no-space.rc
+; RUN: llvm-readobj %t/no-space.res | FileCheck %s --check-prefix=NO_SPACE
+; NO_SPACE:      Resource type (int): STRINGTABLE (ID 6)
+; NO_SPACE:      0000: 00000200 D0001820 00000000 00000000
 
 ;--- multi.rc
 #pragma code_page(65001)
