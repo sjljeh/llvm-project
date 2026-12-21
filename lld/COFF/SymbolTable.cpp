@@ -1151,6 +1151,7 @@ StringRef SymbolTable::mangleMaybe(Symbol *s) {
   // If we find a similar mangled symbol, make this an alias to it and return
   // its name.
   Log(ctx) << unmangled->getName() << " aliased to " << mangled->getName();
+  unmangled->isMangleAlias = true;
   unmangled->setWeakAlias(addUndefined(mangled->getName()));
   return mangled->getName();
 }

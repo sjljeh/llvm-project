@@ -109,6 +109,7 @@ protected:
         writtenToSymtab(false), isUsedInRegularObj(false),
         pendingArchiveLoad(false), isGCRoot(false), isRuntimePseudoReloc(false),
         deferUndefined(false), canInline(true), isWeak(false), isAntiDep(false),
+        isMangleAlias(false),
         nameSize(n.size()), nameData(n.empty() ? nullptr : n.data()) {
     assert((!n.empty() || k <= LastDefinedCOFFKind) &&
            "If the name is empty, the Symbol must be a DefinedCOFF.");
@@ -155,6 +156,12 @@ public:
 
   // True if the symbol is an anti-dependency.
   unsigned isAntiDep : 1;
+
+  // True if this symbol is a synthetic weak alias created by
+  // SymbolTable::mangleMaybe (e.g. for an undecorated .def export or /entry
+  // name resolved to a decorated i386 symbol) and should not be emitted as a
+  // duplicate S_PUB32 record in the PDB publics stream.
+  unsigned isMangleAlias : 1;
 
 protected:
   // Symbol name length. Assume symbol lengths fit in a 32-bit integer.

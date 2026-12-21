@@ -148,6 +148,7 @@ bool Undefined::resolveWeakAlias() {
   // are dealing with and copy the correct number of bytes.
   StringRef name = getName();
   bool wasAntiDep = isAntiDep;
+  bool wasMangleAlias = isMangleAlias;
   if (isa<DefinedRegular>(d))
     memcpy(this, d, sizeof(DefinedRegular));
   else if (isa<DefinedAbsolute>(d))
@@ -158,6 +159,7 @@ bool Undefined::resolveWeakAlias() {
   nameData = name.data();
   nameSize = name.size();
   isAntiDep = wasAntiDep;
+  isMangleAlias = wasMangleAlias;
   return true;
 }
 
