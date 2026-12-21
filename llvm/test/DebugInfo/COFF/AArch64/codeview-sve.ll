@@ -37,10 +37,9 @@
 ; CHECK-NEXT:      BytesOfCalleeSavedRegisters: 0x0
 ; CHECK-NEXT:      OffsetOfExceptionHandler: 0x0
 ; CHECK-NEXT:      SectionIdOfExceptionHandler: 0x0
-; CHECK-NEXT:      Flags [ (0x116008)
+; CHECK-NEXT:      Flags [ (0x114008)
 ; CHECK-NEXT:        HasInlineAssembly (0x8)
 ; CHECK-NEXT:        OptimizedForSpeed (0x100000)
-; CHECK-NEXT:        SafeBuffers (0x2000)
 ; CHECK-NEXT:      ]
 ; CHECK-NEXT:      LocalFramePtrReg: ARM64_SP (0x51)
 ; CHECK-NEXT:      ParamFramePtrReg: ARM64_SP (0x51)

@@ -1845,8 +1845,8 @@ void CodeViewDebug::beginFunctionImpl(const MachineFunction *MF) {
         GV.hasFnAttribute(Attribute::StackProtectReq)) {
       FPO |= FrameProcedureOptions::StrictSecurityChecks;
     }
-  } else if (!GV.hasStackProtectorFnAttr()) {
-    // __declspec(safebuffers) disables stack guards.
+  } else if (GV.hasFnAttribute("safebuffers")) {
+    // __declspec(safebuffers) explicitly disables stack guards.
     FPO |= FrameProcedureOptions::SafeBuffers;
   }
   FPO |= FrameProcedureOptions(uint32_t(CurFn->EncodedLocalFramePtrReg) << 14U);

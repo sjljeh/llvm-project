@@ -76,7 +76,7 @@
 ; CHECK:   type = `0x1006 (use_inlineasm)`, debug start = 0, debug end = 1, flags = opt debuginfo
 ; CHECK: S_FRAMEPROC [size = 32]
 ; CHECK:   local fp reg = NONE, param fp reg = NONE
-; CHECK:   flags = has inline asm | safe buffers | opt speed
+; CHECK:   flags = has inline asm | opt speed
 ; CHECK-LABEL: S_GPROC32_ID [size = 48] `cpp_eh`
 ; CHECK:   type = `0x1007 (cpp_eh)`, debug start = 9, debug end = 66, flags = has fp | opt debuginfo
 ; CHECK: S_FRAMEPROC [size = 32]
@@ -86,11 +86,11 @@
 ; CHECK:   type = `0x100C (use_inline)`, debug start = 0, debug end = 5, flags = opt debuginfo
 ; CHECK: S_FRAMEPROC [size = 32]
 ; CHECK:   local fp reg = NONE, param fp reg = NONE
-; CHECK:   flags = safe buffers | opt speed
+; CHECK:   flags = opt speed
 ; CHECK-LABEL: S_LPROC32_ID [size = 56] `is_marked_inline`
 ; CHECK: S_FRAMEPROC [size = 32]
 ; CHECK:   local fp reg = NONE, param fp reg = NONE
-; CHECK:   flags = marked inline | safe buffers | opt speed
+; CHECK:   flags = marked inline | opt speed
 ; CHECK-LABEL: S_GPROC32_ID [size = 44] `seh`
 ; CHECK:   type = `0x100E (seh)`, debug start = 9, debug end = 73, flags = has fp | opt debuginfo
 ; CHECK: S_FRAMEPROC [size = 32]
@@ -99,12 +99,12 @@
 ; CHECK-LABEL: S_LPROC32_ID [size = 56] `?filt$0@0@seh@@`
 ; CHECK: S_FRAMEPROC [size = 32]
 ; CHECK:   local fp reg = EBP, param fp reg = EBP
-; CHECK:   flags = safe buffers | opt speed
+; CHECK:   flags = opt speed
 ; CHECK-LABEL: S_GPROC32_ID [size = 52] `use_naked`
 ; CHECK:   type = `0x1010 (use_naked)`, debug start = 0, debug end = 0, flags = noinline | opt debuginfo
 ; CHECK: S_FRAMEPROC [size = 32]
 ; CHECK:   local fp reg = NONE, param fp reg = NONE
-; CHECK:   flags = has inline asm | naked | safe buffers | opt speed
+; CHECK:   flags = has inline asm | naked | opt speed
 ; CHECK-LABEL: S_GPROC32_ID [size = 52] `stack_guard`
 ; CHECK:   type = `0x1011 (stack_guard)`, debug start = 3, debug end = 58, flags = opt debuginfo
 ; CHECK: S_FRAMEPROC [size = 32]

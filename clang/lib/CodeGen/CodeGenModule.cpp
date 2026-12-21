@@ -3330,6 +3330,10 @@ void CodeGenModule::SetLLVMFunctionAttributesForDefinition(GlobalDecl GD,
   if (std::optional<llvm::Attribute::AttrKind> Attr =
           StackProtectorAttribute(D)) {
     B.addAttribute(*Attr);
+  } else if (D) {
+    if (const auto *NSPA = D->getAttr<NoStackProtectorAttr>();
+        NSPA && NSPA->isDeclspecAttribute())
+      B.addAttribute("safebuffers");
   }
 
   if (!D) {
