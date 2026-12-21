@@ -3332,8 +3332,25 @@ void CodeGenFunction::startOutlinedSEHHelper(CodeGenFunction &ParentCGF,
   }
 
   CGM.SetInternalFunctionAttributes(GlobalDecl(), CurFn, FnInfo);
+  StringRef ParentSec;
   if (ParentCGF.CurFn && ParentCGF.CurFn->hasSection()) {
-    StringRef ParentSec = ParentCGF.CurFn->getSection();
+    ParentSec = ParentCGF.CurFn->getSection();
+  } else if (const Decl *ParentD = ParentCGF.CurGD.getDecl()
+                                       ? ParentCGF.CurGD.getDecl()
+                                       : ParentCGF.CurFuncDecl) {
+    // EmitGlobalFunctionDefinition runs GenerateCode before
+    // setNonAliasAttributes/setSectionAndTargetAttributes; when a function was
+    // first created via an earlier call to a forward declaration lacking the
+    // section attribute (e.g. #pragma alloc_text or #pragma code_seg on the
+    // definition), CurFn does not yet have its section set during outlining.
+    if (const auto *CSA = ParentD->getAttr<CodeSegAttr>())
+      ParentSec = CSA->getName();
+    else if (const auto *SA = ParentD->getAttr<SectionAttr>())
+      ParentSec = SA->getName();
+    else if (const auto *TSA = ParentD->getAttr<PragmaClangTextSectionAttr>())
+      ParentSec = TSA->getName();
+  }
+  if (!ParentSec.empty()) {
     if (Triple.isOSBinFormatCOFF()) {
       SmallString<64> HelperSec(ParentSec.split('$').first);
       HelperSec += "$x";

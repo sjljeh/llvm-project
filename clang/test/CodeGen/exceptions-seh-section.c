@@ -52,6 +52,39 @@ int default_seh(int *p) {
   return r;
 }
 
+// Forward-declared and called before definition with #pragma alloc_text.
+int fwd_called_alloc_text(int *p);
+int fwd_called_code_seg(int *p);
+int caller_before_def(int *p) {
+  return fwd_called_alloc_text(p) + fwd_called_code_seg(p);
+}
+#pragma alloc_text("PAGE", fwd_called_alloc_text)
+int fwd_called_alloc_text(int *p) {
+  int r = 0;
+  __try {
+    __try {
+      r = *p;
+    } __finally {
+      side(r);
+    }
+  } __except (_exception_code() == 1 ? 1 : 0) {
+    r = -3;
+  }
+  return r;
+}
+
+#pragma code_seg("PAGE")
+int fwd_called_code_seg(int *p) {
+  int r = 0;
+  __try {
+    r = *p;
+  } __finally {
+    side(r);
+  }
+  return r;
+}
+#pragma code_seg()
+
 // CHECK-DAG: define dso_local i32 @page_seh({{.*}}) #{{[0-9]+}} section "PAGE"
 // CHECK-DAG: define internal void @"?fin$0@0@page_seh@@"({{.*}}) #{{[0-9]+}} section "PAGE$x"
 // CHECK-DAG: define internal i32 @"?filt$0@0@page_seh@@"({{.*}}) #{{[0-9]+}} section "PAGE$x"
@@ -61,5 +94,10 @@ int default_seh(int *p) {
 // CHECK-DAG: define internal i32 @"?filt$0@0@subsec_seh@@"({{.*}}) #{{[0-9]+}} section "PAGE$x"
 // CHECK-DAG: define dso_local i32 @default_seh({{.*}}) #{{[0-9]+}} personality
 // CHECK-DAG: define internal void @"?fin$0@0@default_seh@@"({{.*}}) #{{[0-9]+}} {
+// CHECK-DAG: define dso_local i32 @fwd_called_alloc_text({{.*}}) #{{[0-9]+}} section "PAGE"
+// CHECK-DAG: define internal void @"?fin$0@0@fwd_called_alloc_text@@"({{.*}}) #{{[0-9]+}} section "PAGE$x"
+// CHECK-DAG: define internal i32 @"?filt$0@0@fwd_called_alloc_text@@"({{.*}}) #{{[0-9]+}} section "PAGE$x"
+// CHECK-DAG: define dso_local i32 @fwd_called_code_seg({{.*}}) #{{[0-9]+}} section "PAGE"
+// CHECK-DAG: define internal void @"?fin$0@0@fwd_called_code_seg@@"({{.*}}) #{{[0-9]+}} section "PAGE$x"
 // CHECK-DAG: attributes #[[INITD_ATTR]] = {{{.*}}"coff-section-flags"="33554432"{{.*}}}
 // CHECK-DAG: attributes #[[INITD_HELP_ATTR]] = {{{.*}}"coff-section-flags"="33554432"{{.*}}}
