@@ -200,6 +200,7 @@ private:
 
     const MCSymbol *Begin = nullptr;
     const MCSymbol *End = nullptr;
+    const MCSymbol *ExceptionHandler = nullptr;
     const MachineInstr *PrologEndMI = nullptr;
     const MachineInstr *EpilogBeginMI = nullptr;
     MCSymbol *DbgStart = nullptr;

@@ -1481,9 +1481,15 @@ void CodeViewDebug::emitDebugInfoForFunction(const Function *GV,
     OS.AddComment("Bytes of callee saved registers");
     OS.emitInt32(FI.CSRSize);
     OS.AddComment("Exception handler offset");
-    OS.emitInt32(0);
-    OS.AddComment("Exception handler section");
-    OS.emitInt16(0);
+    if (FI.ExceptionHandler && FI.ExceptionHandler->isDefined()) {
+      OS.emitCOFFSecRel32(FI.ExceptionHandler, /*Offset=*/0);
+      OS.AddComment("Exception handler section");
+      OS.emitCOFFSectionIndex(FI.ExceptionHandler);
+    } else {
+      OS.emitInt32(0);
+      OS.AddComment("Exception handler section");
+      OS.emitInt16(0);
+    }
     OS.AddComment("Flags (defines frame register)");
     OS.emitInt32(uint32_t(FI.FrameProcOpts));
     endSymbolRecord(FrameProcEnd);
@@ -1829,11 +1835,33 @@ void CodeViewDebug::beginFunctionImpl(const MachineFunction *MF) {
   if (MF->hasInlineAsm())
     FPO |= FrameProcedureOptions::HasInlineAssembly;
   if (GV.hasPersonalityFn()) {
-    if (isAsynchronousEHPersonality(
-            classifyEHPersonality(GV.getPersonalityFn())))
+    const auto *PerFn =
+        dyn_cast<Function>(GV.getPersonalityFn()->stripPointerCasts());
+    EHPersonality Per = classifyEHPersonality(GV.getPersonalityFn());
+    if (isAsynchronousEHPersonality(Per))
       FPO |= FrameProcedureOptions::HasStructuredExceptionHandling;
     else
       FPO |= FrameProcedureOptions::HasExceptionHandling;
+
+    // On 32-bit x86 (FS:[0] frame-based EH), S_FRAMEPROC records the address
+    // of the SEH scope table (__ehtable$) or the C++ EH handler thunk
+    // (__ehhandler$). Table-based Win64/ARM unwind targets leave this 0:0.
+    if (!MF->usesWindowsUnwindInfo() && PerFn) {
+      StringRef FLinkageName =
+          GlobalValue::dropLLVMManglingEscape(GV.getName());
+      if (Per == EHPersonality::MSVC_X86SEH) {
+        if (MF->hasEHFunclets() ||
+            (GV.hasFnAttribute(Attribute::NoUnwind) &&
+             (PerFn->getName() == "_except_handler3_noexcept" ||
+              PerFn->getName() == "_except_handler4_noexcept")))
+          CurFn->ExceptionHandler =
+              Asm->OutContext.getOrCreateLSDASymbol(FLinkageName);
+      } else if (Per == EHPersonality::MSVC_CXX) {
+        if (const Function *HandlerFn = GV.getParent()->getFunction(
+                (Twine("__ehhandler$") + FLinkageName).str()))
+          CurFn->ExceptionHandler = Asm->getSymbol(HandlerFn);
+      }
+    }
   }
   if (GV.hasFnAttribute(Attribute::InlineHint))
     FPO |= FrameProcedureOptions::MarkedInline;
