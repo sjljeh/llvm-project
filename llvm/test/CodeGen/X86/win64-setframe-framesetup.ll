@@ -44,7 +44,7 @@ entry:
 ; ASM:       leaq {{[0-9]+}}(%rsp), %rbp
 ; ASM-NEXT:  .seh_setframe %rbp,
 ; ASM-NEXT:  .seh_endprologue
-; ASM-NEXT:  .Lcv_dbg_start0:
+; ASM:       .Lcv_dbg_start0:
 
 !llvm.dbg.cu = !{!0}
 !llvm.module.flags = !{!3, !4}

@@ -82,6 +82,18 @@ static cl::opt<bool> UseTagRecord2(
     cl::init(false));
 
 namespace {
+// A line number of zero corresponds to optimized code that doesn't have a
+// distinct source location.
+static bool isUsableDebugLoc(DebugLoc DL) {
+  if (!DL)
+    return false;
+  if (DL.getLine() != 0)
+    return true;
+  if (const DILocalScope *Scope = DL->getScope())
+    return Scope->getSubprogram()->isArtificial();
+  return false;
+}
+
 std::pair<const MachineInstr *, const MachineInstr *>
 findPrologEndAndEpilogBegin(const MachineFunction &MF) {
   if (MF.empty())
@@ -111,28 +123,49 @@ findPrologEndAndEpilogBegin(const MachineFunction &MF) {
       continue;
     break;
   }
-  if (LastFrameSetup && HasNonMetaBeforeFrameSetup) {
-    for (MachineBasicBlock::const_iterator
-             It = std::next(MachineBasicBlock::const_iterator(LastFrameSetup)),
-             End = EntryMBB.end();
-         It != End; ++It) {
-      if (!It->isMetaInstruction()) {
+
+  // Advance past compiler-generated prologue setup that carries no usable
+  // debug location (such as parameter home-slot spills, x86 FS:[0] SEH/C++ EH
+  // registration, and security cookie setup) so DbgStart aligns with the first
+  // body instruction where S_DEFRANGE variable ranges begin.
+  bool HasPrologue = LastFrameSetup && HasNonMetaBeforeFrameSetup;
+  const MachineInstr *FirstAfterFrameSetup = nullptr;
+  bool SawSetupAfterFrameSetup = false;
+  auto It = HasPrologue
+                ? std::next(MachineBasicBlock::const_iterator(LastFrameSetup))
+                : EntryMBB.begin();
+  for (auto End = EntryMBB.end(); It != End; ++It) {
+    if (It->isMetaInstruction())
+      continue;
+    if (HasPrologue && !FirstAfterFrameSetup)
+      FirstAfterFrameSetup = &*It;
+    if (isUsableDebugLoc(It->getDebugLoc())) {
+      if (HasPrologue || SawSetupAfterFrameSetup)
         PrologEndMI = &*It;
-        break;
-      }
+      break;
     }
-    if (!PrologEndMI) {
+    if (It->getFlag(MachineInstr::FrameDestroy) || It->isTerminator() ||
+        It->isCall())
+      break;
+    SawSetupAfterFrameSetup = true;
+  }
+
+  if (!PrologEndMI && HasPrologue) {
+    if (It == EntryMBB.end()) {
       auto NextMBB = std::next(EntryMBB.getIterator());
       if (NextMBB != MF.end() && !NextMBB->isBeginSection() &&
           !NextMBB->isEHFuncletEntry()) {
         for (const MachineInstr &MI : *NextMBB) {
           if (!MI.isMetaInstruction()) {
-            PrologEndMI = &MI;
+            if (!FirstAfterFrameSetup || isUsableDebugLoc(MI.getDebugLoc()))
+              PrologEndMI = &MI;
             break;
           }
         }
       }
     }
+    if (!PrologEndMI)
+      PrologEndMI = FirstAfterFrameSetup;
   }
 
   // Find the epilogue start in the last return block belonging to the main
@@ -3481,21 +3514,7 @@ void CodeViewDebug::endFunctionImpl(const MachineFunction *MF) {
 // subprograms because they are associated to the corresponding line within the
 // inlined callee.
 //
-// A line number of zero corresponds to optimized code that doesn't have a
-// distinct source location.
-//
-// In this case, we try to use the previous or next source location depending on
-// the context.
-static bool isUsableDebugLoc(DebugLoc DL) {
-  if (!DL)
-    return false;
-  if (DL.getLine() != 0)
-    return true;
-  if (const DILocalScope *Scope = DL->getScope())
-    return Scope->getSubprogram()->isArtificial();
-  return false;
-}
-
+// Emit line info for this instruction.
 void CodeViewDebug::beginInstruction(const MachineInstr *MI) {
   DebugHandlerBase::beginInstruction(MI);
 

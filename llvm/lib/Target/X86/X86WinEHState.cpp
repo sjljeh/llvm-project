@@ -324,6 +324,7 @@ void WinEHStateFnPassImpl::emitExceptionRegistrationRecord(Function *F) {
          Personality == EHPersonality::MSVC_X86SEH);
 
   IRBuilder<> Builder(F->getEntryBlock().begin());
+  Builder.SetCurrentDebugLocation(DebugLoc());
   Type *Int8PtrType = Builder.getPtrTy();
   Type *Int32Ty = Builder.getInt32Ty();
   Type *VoidTy = Builder.getVoidTy();
@@ -337,7 +338,10 @@ void WinEHStateFnPassImpl::emitExceptionRegistrationRecord(Function *F) {
     // TryLevel = -1
     StateFieldIndex = 2;
     ParentBaseState = -1;
-    insertStateNumberStore(&*Builder.GetInsertPoint(), ParentBaseState);
+    Builder.CreateStore(
+        Builder.getInt32(ParentBaseState),
+        Builder.CreateStructGEP(RegNodeTy, RegNode, StateFieldIndex),
+        usesAsynchronousEH(*F));
     // Handler = __ehhandler$F
     Function *Trampoline = generateLSDAInEAXThunk(F);
     Link = Builder.CreateStructGEP(RegNodeTy, RegNode, 1);
@@ -367,7 +371,10 @@ void WinEHStateFnPassImpl::emitExceptionRegistrationRecord(Function *F) {
     // TryLevel = -2 / -1
     StateFieldIndex = 4;
     ParentBaseState = UseStackGuard ? -2 : -1;
-    insertStateNumberStore(&*Builder.GetInsertPoint(), ParentBaseState);
+    Builder.CreateStore(
+        Builder.getInt32(ParentBaseState),
+        Builder.CreateStructGEP(RegNodeTy, RegNode, StateFieldIndex),
+        usesAsynchronousEH(*F));
     // ScopeTable = llvm.x86.seh.lsda(F)
     Value *LSDA = emitEHLSDA(Builder, F);
     LSDA = Builder.CreatePtrToInt(LSDA, Int32Ty);
