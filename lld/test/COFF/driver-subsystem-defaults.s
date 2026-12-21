@@ -55,6 +55,23 @@
 # WDM-NOT:   IMAGE_DLL_CHARACTERISTICS_TERMINAL_SERVER_AWARE
 # WDM:       IMAGE_DLL_CHARACTERISTICS_WDM_DRIVER
 
+# 2b. /DRIVER:WDM preserves explicit /SUBSYSTEM version for OSVersion, and defaults to 1.0 on 32-bit.
+# RUN: lld-link /driver:wdm /subsystem:native,5.02 /entry:main /nodefaultlib /out:%t-wdm502.sys %t.obj
+# RUN: llvm-readobj --file-headers %t-wdm502.sys | FileCheck %s --check-prefix=WDM502
+# WDM502:  MajorOperatingSystemVersion: 5
+# WDM502:  MinorOperatingSystemVersion: 2
+# WDM502:  MajorSubsystemVersion: 5
+# WDM502:  MinorSubsystemVersion: 2
+# RUN: llvm-mc -triple=i386-windows-msvc %s -filetype=obj -o %t32.obj
+# RUN: lld-link /driver:wdm /entry:main /nodefaultlib /safeseh:no /out:%t-wdm32.sys %t32.obj
+# RUN: llvm-readobj --file-headers %t-wdm32.sys | FileCheck %s --check-prefix=WDM32
+# WDM32:   MajorOperatingSystemVersion: 1
+# WDM32:   MinorOperatingSystemVersion: 0
+# WDM32:   MajorSubsystemVersion: 1
+# WDM32:   MinorSubsystemVersion: 0
+# RUN: lld-link /driver:wdm /subsystem:native,5.02 /entry:main /nodefaultlib /safeseh:no /out:%t-wdm32-502.sys %t32.obj
+# RUN: llvm-readobj --file-headers %t-wdm32-502.sys | FileCheck %s --check-prefix=WDM502
+
 # 3. /SUBSYSTEM:EFI_APPLICATION: IMAGE_FILE_DLL, DllChars=0, OS=0.0, Sub=1.0, valid checksum.
 # RUN: lld-link /subsystem:efi_application /entry:main /nodefaultlib /out:%t.efi %t.obj
 # RUN: llvm-readobj --file-headers %t.efi | FileCheck %s --check-prefix=EFI
@@ -121,8 +138,9 @@
 # POSIX:     ]
 
 .text
-.globl main
+.globl main, _main
 main:
+_main:
   call paged_fn
   call init_fn
   ret

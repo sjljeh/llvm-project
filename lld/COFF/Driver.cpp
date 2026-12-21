@@ -3254,13 +3254,14 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         config->terminalServerAware = false;
     }
     if (config->driverWdm) {
+      uint32_t wdmMinor = config->is64() ? 10 : 0;
       if (!config->subsystemVersionSet) {
         config->majorSubsystemVersion = 1;
-        config->minorSubsystemVersion = 10;
+        config->minorSubsystemVersion = wdmMinor;
       }
-      if (!config->osVersionSet) {
+      if (!config->osVersionSet && !config->subsystemVersionSet) {
         config->majorOSVersion = 1;
-        config->minorOSVersion = 10;
+        config->minorOSVersion = wdmMinor;
       }
     }
   }
