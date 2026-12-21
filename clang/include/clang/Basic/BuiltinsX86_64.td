@@ -25,7 +25,14 @@ let Header = "intrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, 
 }
 
 let Header = "intrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, RequireDeclaration] in {
+  def __addgsbyte : X86LibBuiltin<"void(msuint32_t, unsigned char)">;
+  def __addgsword : X86LibBuiltin<"void(msuint32_t, unsigned short)">;
   def __addgsdword : X86LibBuiltin<"void(msuint32_t, msuint32_t)">;
+  def __addgsqword : X86LibBuiltin<"void(msuint32_t, unsigned long long int)">;
+  def __incgsbyte : X86LibBuiltin<"void(msuint32_t)">;
+  def __incgsword : X86LibBuiltin<"void(msuint32_t)">;
+  def __incgsdword : X86LibBuiltin<"void(msuint32_t)">;
+  def __incgsqword : X86LibBuiltin<"void(msuint32_t)">;
   def __faststorefence : X86LibBuiltin<"void()">;
   def __movsq : X86LibBuiltin<"void(unsigned long long int *, unsigned long long int const *, size_t)">;
   def __stosq : X86LibBuiltin<"void(unsigned long long int *, unsigned long long int, size_t)">;

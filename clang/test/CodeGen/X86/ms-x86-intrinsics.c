@@ -71,6 +71,42 @@ void test__writefsqword(unsigned long Offset, unsigned long long Data) {
 // CHECK-I386-LABEL: define dso_local void @test__writefsqword
 // CHECK-I386:   [[PTR:%[0-9]+]] = inttoptr i32 %Offset to ptr addrspace(257)
 // CHECK-I386:   store volatile i64 %Data, ptr addrspace(257) [[PTR]], align 8
+
+void test__incfsbyte(unsigned long Offset) {
+  __incfsbyte(Offset);
+}
+// CHECK-I386-LABEL: define dso_local void @test__incfsbyte(i32 noundef %Offset)
+// CHECK-I386:   tail call void asm sideeffect "incb %fs:($0)", "r,~{memory},~{dirflag},~{fpsr},~{flags}"(i32 %Offset)
+
+void test__incfsword(unsigned long Offset) {
+  __incfsword(Offset);
+}
+// CHECK-I386-LABEL: define dso_local void @test__incfsword(i32 noundef %Offset)
+// CHECK-I386:   tail call void asm sideeffect "incw %fs:($0)", "r,~{memory},~{dirflag},~{fpsr},~{flags}"(i32 %Offset)
+
+void test__incfsdword(unsigned long Offset) {
+  __incfsdword(Offset);
+}
+// CHECK-I386-LABEL: define dso_local void @test__incfsdword(i32 noundef %Offset)
+// CHECK-I386:   tail call void asm sideeffect "incl %fs:($0)", "r,~{memory},~{dirflag},~{fpsr},~{flags}"(i32 %Offset)
+
+void test__addfsbyte(unsigned long Offset, unsigned char Data) {
+  __addfsbyte(Offset, Data);
+}
+// CHECK-I386-LABEL: define dso_local void @test__addfsbyte(i32 noundef %Offset, i8 noundef %Data)
+// CHECK-I386:   tail call void asm sideeffect "addb ${1:b}, %fs:($0)", "r,q,~{memory},~{dirflag},~{fpsr},~{flags}"(i32 %Offset, i8 %Data)
+
+void test__addfsword(unsigned long Offset, unsigned short Data) {
+  __addfsword(Offset, Data);
+}
+// CHECK-I386-LABEL: define dso_local void @test__addfsword(i32 noundef %Offset, i16 noundef %Data)
+// CHECK-I386:   tail call void asm sideeffect "addw ${1:w}, %fs:($0)", "r,r,~{memory},~{dirflag},~{fpsr},~{flags}"(i32 %Offset, i16 %Data)
+
+void test__addfsdword(unsigned long Offset, unsigned long Data) {
+  __addfsdword(Offset, Data);
+}
+// CHECK-I386-LABEL: define dso_local void @test__addfsdword(i32 noundef %Offset, i32 noundef %Data)
+// CHECK-I386:   tail call void asm sideeffect "addl ${1:k}, %fs:($0)", "r,r,~{memory},~{dirflag},~{fpsr},~{flags}"(i32 %Offset, i32 %Data)
 #endif
 
 void test__nop(void) {
@@ -187,6 +223,94 @@ long long test__readgsqword(unsigned long Offset) {
 // CHECK-X64:   [[PTR:%[0-9]+]] = inttoptr i64 [[ZEXT]] to ptr addrspace(256)
 // CHECK-X64:   [[VALUE:%[0-9]+]] = load volatile i64, ptr addrspace(256) [[PTR]], align 8
 // CHECK-X64:   ret i64 [[VALUE:%[0-9]+]]
+
+void test__writegsbyte(unsigned long Offset, unsigned char Data) {
+  __writegsbyte(Offset, Data);
+}
+// CHECK-X64-LABEL: define dso_local void @test__writegsbyte(i32 noundef %Offset, i8 noundef %Data)
+// CHECK-X64:   [[ZEXT:%[0-9]+]] = zext i32 %Offset to i64
+// CHECK-X64:   [[PTR:%[0-9]+]] = inttoptr i64 [[ZEXT]] to ptr addrspace(256)
+// CHECK-X64:   store volatile i8 %Data, ptr addrspace(256) [[PTR]], align 1
+
+void test__writegsword(unsigned long Offset, unsigned short Data) {
+  __writegsword(Offset, Data);
+}
+// CHECK-X64-LABEL: define dso_local void @test__writegsword(i32 noundef %Offset, i16 noundef %Data)
+// CHECK-X64:   [[ZEXT:%[0-9]+]] = zext i32 %Offset to i64
+// CHECK-X64:   [[PTR:%[0-9]+]] = inttoptr i64 [[ZEXT]] to ptr addrspace(256)
+// CHECK-X64:   store volatile i16 %Data, ptr addrspace(256) [[PTR]], align 2
+
+void test__writegsdword(unsigned long Offset, unsigned long Data) {
+  __writegsdword(Offset, Data);
+}
+// CHECK-X64-LABEL: define dso_local void @test__writegsdword(i32 noundef %Offset, i32 noundef %Data)
+// CHECK-X64:   [[ZEXT:%[0-9]+]] = zext i32 %Offset to i64
+// CHECK-X64:   [[PTR:%[0-9]+]] = inttoptr i64 [[ZEXT]] to ptr addrspace(256)
+// CHECK-X64:   store volatile i32 %Data, ptr addrspace(256) [[PTR]], align 4
+
+void test__writegsqword(unsigned long Offset, unsigned long long Data) {
+  __writegsqword(Offset, Data);
+}
+// CHECK-X64-LABEL: define dso_local void @test__writegsqword(i32 noundef %Offset, i64 noundef %Data)
+// CHECK-X64:   [[ZEXT:%[0-9]+]] = zext i32 %Offset to i64
+// CHECK-X64:   [[PTR:%[0-9]+]] = inttoptr i64 [[ZEXT]] to ptr addrspace(256)
+// CHECK-X64:   store volatile i64 %Data, ptr addrspace(256) [[PTR]], align 8
+
+void test__incgsbyte(unsigned long Offset) {
+  __incgsbyte(Offset);
+}
+// CHECK-X64-LABEL: define dso_local void @test__incgsbyte(i32 noundef %Offset)
+// CHECK-X64:   [[ZEXT:%[0-9]+]] = zext i32 %Offset to i64
+// CHECK-X64:   tail call void asm sideeffect "incb %gs:($0)", "r,~{memory},~{dirflag},~{fpsr},~{flags}"(i64 [[ZEXT]])
+
+void test__incgsword(unsigned long Offset) {
+  __incgsword(Offset);
+}
+// CHECK-X64-LABEL: define dso_local void @test__incgsword(i32 noundef %Offset)
+// CHECK-X64:   [[ZEXT:%[0-9]+]] = zext i32 %Offset to i64
+// CHECK-X64:   tail call void asm sideeffect "incw %gs:($0)", "r,~{memory},~{dirflag},~{fpsr},~{flags}"(i64 [[ZEXT]])
+
+void test__incgsdword(unsigned long Offset) {
+  __incgsdword(Offset);
+}
+// CHECK-X64-LABEL: define dso_local void @test__incgsdword(i32 noundef %Offset)
+// CHECK-X64:   [[ZEXT:%[0-9]+]] = zext i32 %Offset to i64
+// CHECK-X64:   tail call void asm sideeffect "incl %gs:($0)", "r,~{memory},~{dirflag},~{fpsr},~{flags}"(i64 [[ZEXT]])
+
+void test__incgsqword(unsigned long Offset) {
+  __incgsqword(Offset);
+}
+// CHECK-X64-LABEL: define dso_local void @test__incgsqword(i32 noundef %Offset)
+// CHECK-X64:   [[ZEXT:%[0-9]+]] = zext i32 %Offset to i64
+// CHECK-X64:   tail call void asm sideeffect "incq %gs:($0)", "r,~{memory},~{dirflag},~{fpsr},~{flags}"(i64 [[ZEXT]])
+
+void test__addgsbyte(unsigned long Offset, unsigned char Data) {
+  __addgsbyte(Offset, Data);
+}
+// CHECK-X64-LABEL: define dso_local void @test__addgsbyte(i32 noundef %Offset, i8 noundef %Data)
+// CHECK-X64:   [[ZEXT:%[0-9]+]] = zext i32 %Offset to i64
+// CHECK-X64:   tail call void asm sideeffect "addb ${1:b}, %gs:($0)", "r,q,~{memory},~{dirflag},~{fpsr},~{flags}"(i64 [[ZEXT]], i8 %Data)
+
+void test__addgsword(unsigned long Offset, unsigned short Data) {
+  __addgsword(Offset, Data);
+}
+// CHECK-X64-LABEL: define dso_local void @test__addgsword(i32 noundef %Offset, i16 noundef %Data)
+// CHECK-X64:   [[ZEXT:%[0-9]+]] = zext i32 %Offset to i64
+// CHECK-X64:   tail call void asm sideeffect "addw ${1:w}, %gs:($0)", "r,r,~{memory},~{dirflag},~{fpsr},~{flags}"(i64 [[ZEXT]], i16 %Data)
+
+void test__addgsdword(unsigned long Offset, unsigned long Data) {
+  __addgsdword(Offset, Data);
+}
+// CHECK-X64-LABEL: define dso_local void @test__addgsdword(i32 noundef %Offset, i32 noundef %Data)
+// CHECK-X64:   [[ZEXT:%[0-9]+]] = zext i32 %Offset to i64
+// CHECK-X64:   tail call void asm sideeffect "addl ${1:k}, %gs:($0)", "r,r,~{memory},~{dirflag},~{fpsr},~{flags}"(i64 [[ZEXT]], i32 %Data)
+
+void test__addgsqword(unsigned long Offset, unsigned long long Data) {
+  __addgsqword(Offset, Data);
+}
+// CHECK-X64-LABEL: define dso_local void @test__addgsqword(i32 noundef %Offset, i64 noundef %Data)
+// CHECK-X64:   [[ZEXT:%[0-9]+]] = zext i32 %Offset to i64
+// CHECK-X64:   tail call void asm sideeffect "addq ${1:q}, %gs:($0)", "r,r,~{memory},~{dirflag},~{fpsr},~{flags}"(i64 [[ZEXT]], i64 %Data)
 
 __int64 test__mulh(__int64 a, __int64 b) {
   return __mulh(a, b);

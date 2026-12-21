@@ -4685,15 +4685,97 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
         llvm::InlineAsm::get(FTy, "nop", "", /*hasSideEffects=*/true);
     return Builder.CreateCall(IA);
   }
-  case X86::BI__addgsdword: {
-    Value *Offset = Builder.CreateZExtOrTrunc(Ops[0], Int64Ty);
-    Value *Data = Builder.CreateZExtOrTrunc(Ops[1], Int32Ty);
+  case X86::BI__incfsbyte:
+  case X86::BI__incfsword:
+  case X86::BI__incfsdword:
+  case X86::BI__incgsbyte:
+  case X86::BI__incgsword:
+  case X86::BI__incgsdword:
+  case X86::BI__incgsqword: {
+    Value *Offset = Builder.CreateZExtOrTrunc(Ops[0], IntPtrTy);
     llvm::FunctionType *FTy =
-        llvm::FunctionType::get(VoidTy, {Int64Ty, Int32Ty}, false);
+        llvm::FunctionType::get(VoidTy, {IntPtrTy}, false);
+    StringRef Asm;
+    switch (BuiltinID) {
+    case X86::BI__incfsbyte:
+      Asm = "incb %fs:($0)";
+      break;
+    case X86::BI__incfsword:
+      Asm = "incw %fs:($0)";
+      break;
+    case X86::BI__incfsdword:
+      Asm = "incl %fs:($0)";
+      break;
+    case X86::BI__incgsbyte:
+      Asm = "incb %gs:($0)";
+      break;
+    case X86::BI__incgsword:
+      Asm = "incw %gs:($0)";
+      break;
+    case X86::BI__incgsdword:
+      Asm = "incl %gs:($0)";
+      break;
+    case X86::BI__incgsqword:
+      Asm = "incq %gs:($0)";
+      break;
+    default:
+      llvm_unreachable("unexpected segment increment builtin");
+    }
     llvm::InlineAsm *IA = llvm::InlineAsm::get(
-        FTy, "addl ${1:k}, %gs:($0)",
-        "r,r,~{memory},~{dirflag},~{fpsr},~{flags}",
+        FTy, Asm, "r,~{memory},~{dirflag},~{fpsr},~{flags}",
         /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA, {Offset});
+  }
+  case X86::BI__addfsbyte:
+  case X86::BI__addfsword:
+  case X86::BI__addfsdword:
+  case X86::BI__addgsbyte:
+  case X86::BI__addgsword:
+  case X86::BI__addgsdword:
+  case X86::BI__addgsqword: {
+    Value *Offset = Builder.CreateZExtOrTrunc(Ops[0], IntPtrTy);
+    llvm::Type *DataTy = nullptr;
+    StringRef Asm;
+    StringRef Constraints = "r,r,~{memory},~{dirflag},~{fpsr},~{flags}";
+    switch (BuiltinID) {
+    case X86::BI__addfsbyte:
+      DataTy = Int8Ty;
+      Asm = "addb ${1:b}, %fs:($0)";
+      Constraints = "r,q,~{memory},~{dirflag},~{fpsr},~{flags}";
+      break;
+    case X86::BI__addfsword:
+      DataTy = Int16Ty;
+      Asm = "addw ${1:w}, %fs:($0)";
+      break;
+    case X86::BI__addfsdword:
+      DataTy = Int32Ty;
+      Asm = "addl ${1:k}, %fs:($0)";
+      break;
+    case X86::BI__addgsbyte:
+      DataTy = Int8Ty;
+      Asm = "addb ${1:b}, %gs:($0)";
+      Constraints = "r,q,~{memory},~{dirflag},~{fpsr},~{flags}";
+      break;
+    case X86::BI__addgsword:
+      DataTy = Int16Ty;
+      Asm = "addw ${1:w}, %gs:($0)";
+      break;
+    case X86::BI__addgsdword:
+      DataTy = Int32Ty;
+      Asm = "addl ${1:k}, %gs:($0)";
+      break;
+    case X86::BI__addgsqword:
+      DataTy = Int64Ty;
+      Asm = "addq ${1:q}, %gs:($0)";
+      break;
+    default:
+      llvm_unreachable("unexpected segment add builtin");
+    }
+    Value *Data = Builder.CreateZExtOrTrunc(Ops[1], DataTy);
+    llvm::FunctionType *FTy =
+        llvm::FunctionType::get(VoidTy, {IntPtrTy, DataTy}, false);
+    llvm::InlineAsm *IA =
+        llvm::InlineAsm::get(FTy, Asm, Constraints, /*hasSideEffects=*/true);
     return Builder.CreateCall(IA, {Offset, Data});
   }
   case X86::BI__readfsbyte:
@@ -4731,6 +4813,18 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
         IntTy, Ptr, getContext().getTypeAlignInChars(E->getType()));
     Load->setVolatile(true);
     return Load;
+  }
+  case X86::BI__writegsbyte:
+  case X86::BI__writegsword:
+  case X86::BI__writegsdword:
+  case X86::BI__writegsqword: {
+    Value *Ptr = Builder.CreateIntToPtr(
+        Ops[0], llvm::PointerType::get(getLLVMContext(), 256));
+    StoreInst *Store = Builder.CreateAlignedStore(
+        Ops[1], Ptr,
+        getContext().getTypeAlignInChars(E->getArg(1)->getType()));
+    Store->setVolatile(true);
+    return Store;
   }
   case X86::BI__builtin_ia32_encodekey128_u32: {
     Intrinsic::ID IID = Intrinsic::x86_encodekey128;

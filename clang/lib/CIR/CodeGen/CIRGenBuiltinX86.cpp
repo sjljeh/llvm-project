@@ -3237,7 +3237,20 @@ CIRGenFunction::emitX86BuiltinExpr(unsigned builtinID, const CallExpr *expr) {
   case X86::BI__stosw:
   case X86::BI__stosd:
   case X86::BI__stosq:
+  case X86::BI__addfsbyte:
+  case X86::BI__addfsword:
+  case X86::BI__addfsdword:
+  case X86::BI__incfsbyte:
+  case X86::BI__incfsword:
+  case X86::BI__incfsdword:
+  case X86::BI__addgsbyte:
+  case X86::BI__addgsword:
   case X86::BI__addgsdword:
+  case X86::BI__addgsqword:
+  case X86::BI__incgsbyte:
+  case X86::BI__incgsword:
+  case X86::BI__incgsdword:
+  case X86::BI__incgsqword:
   case X86::BI__writefsbyte:
   case X86::BI__writefsword:
   case X86::BI__writefsdword:
@@ -3250,6 +3263,10 @@ CIRGenFunction::emitX86BuiltinExpr(unsigned builtinID, const CallExpr *expr) {
   case X86::BI__readgsword:
   case X86::BI__readgsdword:
   case X86::BI__readgsqword:
+  case X86::BI__writegsbyte:
+  case X86::BI__writegsword:
+  case X86::BI__writegsdword:
+  case X86::BI__writegsqword:
   case X86::BI_fxrstor:
   case X86::BI_fxrstor64:
   case X86::BI_fxsave:
