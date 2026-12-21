@@ -177,7 +177,7 @@ define void @large_frame_align() "probe-stack"="inline-asm" {
   ; CORECLR-NEXT: {{  $}}
   ; CORECLR-NEXT:   $rsp = frame-setup SUB64rr $rsp, $rax, implicit-def dead $eflags
   ; CORECLR-NEXT:   frame-setup SEH_StackAlloc 45040
-  ; CORECLR-NEXT:   $rbp = LEA64r $rsp, 1, $noreg, 128, $noreg
+  ; CORECLR-NEXT:   $rbp = frame-setup LEA64r $rsp, 1, $noreg, 128, $noreg
   ; CORECLR-NEXT:   frame-setup SEH_SetFrame 52, 128
   ; CORECLR-NEXT:   frame-setup SEH_EndPrologue
   ; CORECLR-NEXT:   $rsp = frame-setup AND64ri32 $rsp, -4096, implicit-def dead $eflags

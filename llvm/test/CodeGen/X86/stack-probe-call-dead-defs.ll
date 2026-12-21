@@ -31,7 +31,7 @@ define void @dyn_alloca(i64 %n) "probe-stack"="__chkstk" {
   ; X64-NEXT: {{  $}}
   ; X64-NEXT:   frame-setup PUSH64r killed $rbp, implicit-def $rsp, implicit $rsp
   ; X64-NEXT:   frame-setup SEH_PushReg 52
-  ; X64-NEXT:   $rbp = MOV64rr $rsp
+  ; X64-NEXT:   $rbp = frame-setup MOV64rr $rsp
   ; X64-NEXT:   frame-setup SEH_SetFrame 52, 0
   ; X64-NEXT:   frame-setup SEH_EndPrologue
   ; X64-NEXT:   renamable $rax = LEA64r killed renamable $rcx, 1, $noreg, 15, $noreg
