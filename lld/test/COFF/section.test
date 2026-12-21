@@ -24,8 +24,20 @@
 # RUN: llvm-readobj --sections %t.exe | FileCheck -check-prefix=KP %s
 
 # RUN: lld-link /out:%t.exe /entry:main /subsystem:console /force \
-# RUN:   /section:.foo,!k!p %t.obj
+# RUN:   /section:.foo,!kp %t.obj
 # RUN: llvm-readobj --sections %t.exe | FileCheck -check-prefix=NOT-KP %s
+
+# RUN: lld-link /out:%t.exe /entry:main /subsystem:console /force \
+# RUN:   /section:.foo,!k!p %t.obj
+# RUN: llvm-readobj --sections %t.exe | FileCheck -check-prefix=NOT-K-POS-P %s
+
+# RUN: lld-link /out:%t.exe /entry:main /subsystem:console /force \
+# RUN:   /section:.foo,!dp %t.obj
+# RUN: llvm-readobj --sections %t.exe | FileCheck -check-prefix=NOT-D %s
+
+# RUN: lld-link /out:%t.exe /entry:main /subsystem:console /force \
+# RUN:   /section:.foo,!d!p %t.obj
+# RUN: llvm-readobj --sections %t.exe | FileCheck -check-prefix=NOT-D-POS-P %s
 
 # RUN: lld-link /out:%t.exe /entry:main /subsystem:console /force \
 # RUN:   /section:.foo,!s %t.obj
@@ -40,13 +52,22 @@
 # RUN: llvm-readobj --sections %t.exe | FileCheck -check-prefix=NOT-D %s
 
 # RUN: lld-link /out:%t.exe /entry:main /subsystem:console /force \
-# RUN:   /section:.bar,s /section:.bar,d /section:.bar,!k!p %t.obj
+# RUN:   /section:.bar,s /section:.bar,d /section:.bar,!kp %t.obj
 # RUN: llvm-readobj --sections %t.exe | FileCheck -check-prefix=SET-BAR %s
 
+# RUN: lld-link /out:%t.exe /entry:main /subsystem:console /force \
+# RUN:   /section:.foo,!!r %t.obj
+# RUN: llvm-readobj --sections %t.exe | FileCheck -check-prefix=R %s
+# RUN: lld-link /out:%t.exe /entry:main /subsystem:console /force \
+# RUN:   /section:.foo,r! %t.obj
+# RUN: llvm-readobj --sections %t.exe | FileCheck -check-prefix=R %s
+# RUN: lld-link /out:%t.exe /entry:main /subsystem:console /force \
+# RUN:   /section:.foo,!rw %t.obj
+# RUN: llvm-readobj --sections %t.exe | FileCheck -check-prefix=NOT-RW %s
 # RUN: env LLD_IN_TEST=1 not lld-link /out:%t.exe /entry:main /subsystem:console /force \
-# RUN:   /section:.foo,!!r %t.obj 2>&1 | FileCheck -check-prefix=INVALID %s
+# RUN:   /section:.foo,z %t.obj 2>&1 | FileCheck -check-prefix=INVALID %s
 # RUN: env LLD_IN_TEST=1 not lld-link /out:%t.exe /entry:main /subsystem:console /force \
-# RUN:   /section:.foo,r! %t.obj 2>&1 | FileCheck -check-prefix=INVALID %s
+# RUN:   /section:.foo,!z %t.obj 2>&1 | FileCheck -check-prefix=INVALID %s
 
 # R:      Name: .foo
 # R:      Characteristics [
@@ -119,6 +140,34 @@
 # NOT-KP-NEXT:   IMAGE_SCN_MEM_SHARED
 # NOT-KP-NEXT:   IMAGE_SCN_MEM_WRITE
 # NOT-KP-NEXT: ]
+
+# NOT-K-POS-P:      Name: .foo
+# NOT-K-POS-P:      Characteristics [
+# NOT-K-POS-P-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA
+# NOT-K-POS-P-NEXT:   IMAGE_SCN_MEM_DISCARDABLE
+# NOT-K-POS-P-NEXT:   IMAGE_SCN_MEM_NOT_CACHED
+# NOT-K-POS-P-NEXT:   IMAGE_SCN_MEM_READ
+# NOT-K-POS-P-NEXT:   IMAGE_SCN_MEM_SHARED
+# NOT-K-POS-P-NEXT:   IMAGE_SCN_MEM_WRITE
+# NOT-K-POS-P-NEXT: ]
+
+# NOT-D-POS-P:      Name: .foo
+# NOT-D-POS-P:      Characteristics [
+# NOT-D-POS-P-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA
+# NOT-D-POS-P-NEXT:   IMAGE_SCN_MEM_NOT_CACHED
+# NOT-D-POS-P-NEXT:   IMAGE_SCN_MEM_READ
+# NOT-D-POS-P-NEXT:   IMAGE_SCN_MEM_SHARED
+# NOT-D-POS-P-NEXT:   IMAGE_SCN_MEM_WRITE
+# NOT-D-POS-P-NEXT: ]
+
+# NOT-RW:      Name: .foo
+# NOT-RW:      Characteristics [
+# NOT-RW-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA
+# NOT-RW-NEXT:   IMAGE_SCN_MEM_DISCARDABLE
+# NOT-RW-NEXT:   IMAGE_SCN_MEM_NOT_CACHED
+# NOT-RW-NEXT:   IMAGE_SCN_MEM_NOT_PAGED
+# NOT-RW-NEXT:   IMAGE_SCN_MEM_SHARED
+# NOT-RW-NEXT: ]
 
 # NOT-S:      Name: .foo
 # NOT-S:      Characteristics [

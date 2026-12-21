@@ -265,17 +265,18 @@ static void parseSectionAttributes(COFFLinkerContext &ctx, StringRef s,
   explicitClear = 0;
 
   bool hasRWX = false;
-  std::string attrs = s.lower();
-  for (size_t i = 0; i != attrs.size(); ++i) {
-    bool negated = attrs[i] == '!';
-    if (negated && (++i == attrs.size() || attrs[i] == '!')) {
-      Fatal(ctx) << "/section: invalid argument: " << s;
-      return;
+  bool negated = false;
+  // In link.exe, '!' toggles negation state for all subsequent attribute
+  // letters in the token (e.g. "!DP" negates both D and P, while "!D!P"
+  // negates D and toggles back to positive P).
+  for (char c : s.lower()) {
+    if (c == '!') {
+      negated = !negated;
+      continue;
     }
 
     uint32_t mask;
     bool enable = !negated;
-    char c = attrs[i];
     switch (c) {
     case 'd':
       mask = IMAGE_SCN_MEM_DISCARDABLE;
