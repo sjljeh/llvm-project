@@ -2884,6 +2884,14 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
       } else {
         CXXThisValue = CXXABIThisValue;
       }
+      if (CGDebugInfo *DI = getDebugInfo();
+          DI && CGM.getCodeGenOpts().hasReducedDebugInfo()) {
+        DI->EmitDbgValue(VD, CXXABIThisValue, PostBuilder);
+      }
+    } else if (CGDebugInfo *DI = getDebugInfo();
+               DI && CGM.getCodeGenOpts().hasReducedDebugInfo()) {
+      DI->EmitDeclareOfAutoVariable(VD, Recovered.emitRawPointer(*this),
+                                    PostBuilder);
     }
   }
 

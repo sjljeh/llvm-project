@@ -5931,6 +5931,42 @@ CGDebugInfo::EmitDeclareOfAutoVariable(const VarDecl *VD, llvm::Value *Storage,
   return EmitDeclare(VD, Storage, std::nullopt, Builder, UsePointerValue);
 }
 
+llvm::DILocalVariable *CGDebugInfo::EmitDbgValue(const VarDecl *VD,
+                                                 llvm::Value *Val,
+                                                 CGBuilderTy &Builder) {
+  assert(CGM.getCodeGenOpts().hasReducedDebugInfo());
+  assert(!LexicalBlockStack.empty() && "Region stack mismatch, stack empty!");
+  if (VD->hasAttr<NoDebugAttr>())
+    return nullptr;
+
+  const bool VarIsArtificial = IsArtificial(VD);
+  llvm::DIFile *Unit = VarIsArtificial ? nullptr : getOrCreateFile(VD->getLocation());
+  llvm::DIType *Ty = getOrCreateType(VD->getType(), Unit);
+  if (!Ty)
+    return nullptr;
+
+  unsigned Line = VarIsArtificial ? 0 : getLineNumber(VD->getLocation());
+  unsigned Column = VarIsArtificial ? 0 : getColumnNumber(VD->getLocation());
+  llvm::DINode::DIFlags Flags = llvm::DINode::FlagZero;
+  if (VarIsArtificial)
+    Flags |= llvm::DINode::FlagArtificial;
+  if (const auto *IPD = dyn_cast<ImplicitParamDecl>(VD)) {
+    if (IPD->getParameterKind() == ImplicitParamKind::CXXThis ||
+        IPD->getParameterKind() == ImplicitParamKind::ObjCSelf)
+      Flags |= llvm::DINode::FlagObjectPointer;
+  }
+
+  auto *Scope = cast<llvm::DIScope>(LexicalBlockStack.back());
+  llvm::DILocalVariable *D = DBuilder.createAutoVariable(
+      Scope, VD->getName(), Unit, Line, Ty,
+      CGM.getCodeGenOpts().OptimizationLevel != 0, Flags);
+  DBuilder.insertDbgValue(Val, D, DBuilder.createExpression(),
+                          llvm::DILocation::get(CGM.getLLVMContext(), Line,
+                                                Column, Scope, CurInlinedAt),
+                          Builder.GetInsertBlock());
+  return D;
+}
+
 void CGDebugInfo::EmitLabel(const LabelDecl *D, CGBuilderTy &Builder) {
   assert(CGM.getCodeGenOpts().hasReducedDebugInfo());
   assert(!LexicalBlockStack.empty() && "Region stack mismatch, stack empty!");
