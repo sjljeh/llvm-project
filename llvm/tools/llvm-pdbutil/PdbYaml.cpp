@@ -151,7 +151,8 @@ void MappingTraits<msf::SuperBlock>::mapping(IO &IO, msf::SuperBlock &SB) {
 CoffSectionHeader::CoffSectionHeader() = default;
 
 CoffSectionHeader::CoffSectionHeader(const object::coff_section &Section)
-    : Name(Section.Name), VirtualSize(Section.VirtualSize),
+    : Name(StringRef(Section.Name, sizeof(Section.Name)).split('\0').first),
+      VirtualSize(Section.VirtualSize),
       VirtualAddress(Section.VirtualAddress),
       SizeOfRawData(Section.SizeOfRawData),
       PointerToRawData(Section.PointerToRawData),

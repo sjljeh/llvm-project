@@ -321,7 +321,8 @@ Error YAMLOutputStyle::dumpDbiStream() {
   if (opts::pdb2yaml::DumpSectionHeaders) {
     for (const auto &Section : DS.getSectionHeaders()) {
       yaml::CoffSectionHeader Hdr;
-      Hdr.Name = Section.Name;
+      Hdr.Name =
+          StringRef(Section.Name, sizeof(Section.Name)).split('\0').first;
       Hdr.VirtualSize = Section.VirtualSize;
       Hdr.VirtualAddress = Section.VirtualAddress;
       Hdr.SizeOfRawData = Section.SizeOfRawData;

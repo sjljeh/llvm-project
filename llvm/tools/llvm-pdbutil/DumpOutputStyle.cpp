@@ -433,7 +433,7 @@ static Expected<std::vector<std::string>> getSectionNames(PDBFile &File) {
   std::tie(Stream, Headers) = std::move(*ExpectedHeaders);
   std::vector<std::string> Names;
   for (const auto &H : Headers)
-    Names.push_back(H.Name);
+    Names.push_back(StringRef(H.Name, sizeof(H.Name)).split('\0').first.str());
   return Names;
 }
 
@@ -1897,7 +1897,8 @@ void DumpOutputStyle::dumpSectionHeaders(StringRef Label, DbgHeaderType Type) {
   for (const auto &Header : Headers) {
     P.NewLine();
     P.formatLine("SECTION HEADER #{0}", I);
-    P.formatLine("{0,8} name", Header.Name);
+    P.formatLine("{0,8} name",
+                 StringRef(Header.Name, sizeof(Header.Name)).split('\0').first);
     P.formatLine("{0,8:X-} virtual size", uint32_t(Header.VirtualSize));
     P.formatLine("{0,8:X-} virtual address", uint32_t(Header.VirtualAddress));
     P.formatLine("{0,8:X-} size of raw data", uint32_t(Header.SizeOfRawData));

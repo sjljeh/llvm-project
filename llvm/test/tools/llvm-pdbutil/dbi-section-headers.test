@@ -48,6 +48,10 @@
 # CHECK-YAML2PDB:           IMAGE_SCN_CNT_INITIALIZED_DATA
 # CHECK-YAML2PDB:           IMAGE_SCN_MEM_READ
 
+# CHECK-YAML2PDB:  SECTION HEADER #4
+# CHECK-YAML2PDB:  INITDATA name
+# CHECK-YAML2PDB:      2D40 virtual size
+
 # CHECK-YAML2PDB:                        Section Map
 # CHECK-YAML2PDB:  Section 0000 | ovl = 0, group = 0, frame = 1, name = 65535
 # CHECK-YAML2PDB:                 class = 65535, offset = 0, size = 71
@@ -58,7 +62,10 @@
 # CHECK-YAML2PDB:  Section 0002 | ovl = 0, group = 0, frame = 3, name = 65535
 # CHECK-YAML2PDB:                 class = 65535, offset = 0, size = 24
 # CHECK-YAML2PDB:                 flags = read | 32 bit addr | selector
-# CHECK-YAML2PDB:  Section 0003 | ovl = 0, group = 0, frame = 0, name = 65535
+# CHECK-YAML2PDB:  Section 0003 | ovl = 0, group = 0, frame = 4, name = 65535
+# CHECK-YAML2PDB:                 class = 65535, offset = 0, size = 11584
+# CHECK-YAML2PDB:                 flags = read | write | 32 bit addr | selector
+# CHECK-YAML2PDB:  Section 0004 | ovl = 0, group = 0, frame = 0, name = 65535
 # CHECK-YAML2PDB:                 class = 65535, offset = 0, size = 4294967295
 # CHECK-YAML2PDB:                 flags = 32 bit addr | absolute addr
 
@@ -94,6 +101,8 @@
 # CHECK-PDB2YAML:      NumberOfRelocations: 0
 # CHECK-PDB2YAML:      NumberOfLinenumbers: 0
 # CHECK-PDB2YAML:      Characteristics: 1073741888
+# CHECK-PDB2YAML:    - Name:            INITDATA
+# CHECK-PDB2YAML:      VirtualSize:     11584
 
 ---
 DbiStream:
@@ -128,4 +137,14 @@ DbiStream:
       NumberOfRelocations: 0
       NumberOfLinenumbers: 0
       Characteristics: 1073741888
+    - Name:            INITDATA
+      VirtualSize:     11584
+      VirtualAddress:  16384
+      SizeOfRawData:   11776
+      PointerToRawData: 2560
+      PointerToRelocations: 0
+      PointerToLinenumbers: 0
+      NumberOfRelocations: 0
+      NumberOfLinenumbers: 0
+      Characteristics: 3254779968
 ...
