@@ -1,9 +1,13 @@
 include "llvm/Option/OptParser.td"
 
+// expandAndNormalizeArgs() normalizes slash-prefixed switches to '-' while
+// preserving Unix absolute paths (e.g. /home/..., /mnt/..., /root/...).
+// Keep only '-' here so OptTable does not misparse Unix paths as joined
+// slash options such as /h or /m.
 class F<string name, string help> :
-    Flag<["-", "/"], name>, HelpText<help>;
+    Flag<["-"], name>, HelpText<help>;
 class JS<string name, string help> :
-    JoinedOrSeparate<["-", "/"], name>, HelpText<help>;
+    JoinedOrSeparate<["-"], name>, HelpText<help>;
 
 def input_ansi : F<"a", "Read the input file using the active code page">;
 def output_ansi : F<"A", "Write message text using the active code page">;

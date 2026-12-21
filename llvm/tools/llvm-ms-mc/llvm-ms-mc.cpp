@@ -21,6 +21,7 @@
 #include "llvm/Support/ConvertUTF.h"
 #include "llvm/Support/Driver.h"
 #include "llvm/Support/Endian.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
@@ -955,14 +956,24 @@ static bool tryExpandCombinedFlags(StringRef Body,
 }
 
 static SmallVector<std::string, 16>
-expandAndNormalizeArgs(ArrayRef<const char *> RawArgs) {
+expandAndNormalizeArgs(ArrayRef<const char *> RawArgs,
+                       SmallVectorImpl<std::string> &PositionalInputs) {
   SmallVector<std::string, 16> Result;
   bool ExpectValue = false;
+  bool SawDashDash = false;
   for (const char *Raw : RawArgs) {
     StringRef S(Raw);
+    if (SawDashDash) {
+      PositionalInputs.push_back(S.str());
+      continue;
+    }
     if (ExpectValue) {
       Result.push_back(S.str());
       ExpectValue = false;
+      continue;
+    }
+    if (S == "--") {
+      SawDashDash = true;
       continue;
     }
     if (S.size() < 2 || (S[0] != '-' && S[0] != '/')) {
@@ -971,7 +982,7 @@ expandAndNormalizeArgs(ArrayRef<const char *> RawArgs) {
     }
     char Prefix = S[0];
     StringRef Body = S.drop_front(1);
-    if (Prefix == '/' && Body.contains('/')) {
+    if (Prefix == '/' && (Body.contains('/') || sys::fs::exists(S))) {
       Result.push_back(S.str());
       continue;
     }
@@ -1044,8 +1055,9 @@ expandAndNormalizeArgs(ArrayRef<const char *> RawArgs) {
 
 int llvm_ms_mc_main(int Argc, char **Argv, const ToolContext &) {
   MsMcOptTable Table;
+  SmallVector<std::string, 4> PositionalInputs;
   SmallVector<std::string, 16> ExpandedStorage =
-      expandAndNormalizeArgs(ArrayRef(Argv + 1, Argc - 1));
+      expandAndNormalizeArgs(ArrayRef(Argv + 1, Argc - 1), PositionalInputs);
   SmallVector<const char *, 16> ExpandedArgs;
   ExpandedArgs.reserve(ExpandedStorage.size());
   for (const std::string &ArgStr : ExpandedStorage)
@@ -1075,6 +1087,7 @@ int llvm_ms_mc_main(int Argc, char **Argv, const ToolContext &) {
   }
 
   std::vector<std::string> Inputs = Args.getAllArgValues(OPT_INPUT);
+  Inputs.insert(Inputs.end(), PositionalInputs.begin(), PositionalInputs.end());
   if (Inputs.empty())
     reportError("no input file specified");
 

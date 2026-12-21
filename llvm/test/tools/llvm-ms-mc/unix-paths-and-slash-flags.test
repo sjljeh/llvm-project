@@ -1,0 +1,47 @@
+# RUN: rm -rf %t && split-file %s %t && mkdir -p %t/slash %t/dd
+
+# Unix absolute paths whose first component starts with a JoinedOrSeparate
+# option letter (/h, /m, /r, /e, /s, /p, /w, /x, /z) must be treated as input
+# file paths rather than consumed as slash-prefixed options.
+# RUN: not llvm-ms-mc -u -A -b -h %t -r %t /home/nonexistent/bugcodes.mc 2>&1 | FileCheck %s --check-prefix=ERR_HOME
+# RUN: not llvm-ms-mc -h %t -r %t /mnt/nonexistent/bugcodes.mc 2>&1 | FileCheck %s --check-prefix=ERR_MNT
+# RUN: not llvm-ms-mc -h %t -r %t /root/nonexistent/bugcodes.mc 2>&1 | FileCheck %s --check-prefix=ERR_ROOT
+# RUN: not llvm-ms-mc -h %t -r %t /etc/nonexistent/bugcodes.mc 2>&1 | FileCheck %s --check-prefix=ERR_ETC
+# RUN: not llvm-ms-mc -h %t -r %t /srv/nonexistent/bugcodes.mc 2>&1 | FileCheck %s --check-prefix=ERR_SRV
+
+# ERR_HOME: llvm-ms-mc: error: /home/nonexistent/bugcodes.mc:
+# ERR_HOME-NOT: no input file specified
+# ERR_MNT:  llvm-ms-mc: error: /mnt/nonexistent/bugcodes.mc:
+# ERR_MNT-NOT: no input file specified
+# ERR_ROOT: llvm-ms-mc: error: /root/nonexistent/bugcodes.mc:
+# ERR_ROOT-NOT: no input file specified
+# ERR_ETC:  llvm-ms-mc: error: /etc/nonexistent/bugcodes.mc:
+# ERR_ETC-NOT: no input file specified
+# ERR_SRV:  llvm-ms-mc: error: /srv/nonexistent/bugcodes.mc:
+# ERR_SRV-NOT: no input file specified
+
+# Windows-style slash switches (/A, /b, /h, /r, /z, combined /cdo, /?) still work.
+# RUN: llvm-ms-mc /A /b /cdo /h %t/slash /r %t/slash /z slashout %t/sample.mc
+# RUN: FileCheck %s --check-prefix=HEADER --input-file=%t/slash/slashout.h
+# RUN: llvm-ms-mc /? | FileCheck %s --check-prefix=HELP
+
+# '--' terminates option parsing so dash-prefixed input filenames work.
+# RUN: llvm-ms-mc -A -h %t/dd -r %t/dd -- %t/-dash.mc
+# RUN: FileCheck %s --check-prefix=HEADER --input-file=%t/dd/-dash.h
+
+# HEADER: #define MSG_OK
+# HELP:   OVERVIEW: Microsoft-compatible Message Compiler
+
+#--- sample.mc
+MessageId=1
+SymbolicName=MSG_OK
+Language=English
+Hello
+.
+
+#--- -dash.mc
+MessageId=1
+SymbolicName=MSG_OK
+Language=English
+Hello
+.
