@@ -4776,6 +4776,157 @@ llvm::Error ASTReader::ReadASTBlock(ModuleFile &F,
         RISCVVecIntrinsicPragma[i] |= Record[i + 1];
       break;
     }
+
+    case MS_SECTION_INFOS: {
+      if (Record.empty())
+        return llvm::createStringError(std::errc::illegal_byte_sequence,
+                                       "invalid ms section infos record");
+      unsigned Idx = 0;
+      unsigned NumEntries = Record[Idx++];
+      for (unsigned I = 0; I < NumEntries; ++I) {
+        PendingSectionInfo Entry;
+        Entry.Name = ReadString(Record, Idx);
+        if (Idx + 3 > Record.size())
+          return llvm::createStringError(std::errc::illegal_byte_sequence,
+                                         "truncated ms section infos record");
+        Entry.DeclID = ReadDeclID(F, Record, Idx);
+        Entry.PragmaSectionLocation = ReadSourceLocation(F, Record[Idx++]);
+        Entry.SectionFlags = static_cast<int>(Record[Idx++]);
+        PendingSectionInfos.push_back(std::move(Entry));
+      }
+      break;
+    }
+
+    case MS_SEG_PRAGMA_OPTIONS: {
+      unsigned Idx = 0;
+      auto ReadOptStr = [&](std::optional<std::string> &StrOut,
+                            SourceLocation &LocOut) -> bool {
+        if (Idx >= Record.size())
+          return false;
+        if (Record[Idx++]) {
+          StrOut = ReadString(Record, Idx);
+          if (Idx >= Record.size())
+            return false;
+          LocOut = ReadSourceLocation(F, Record[Idx++]);
+        } else {
+          StrOut.reset();
+          LocOut = SourceLocation();
+        }
+        return true;
+      };
+      std::array<PendingMSSegStack, 4> Stacks;
+      for (auto &S : Stacks) {
+        if (!ReadOptStr(S.CurrentValue, S.CurrentValueLoc) ||
+            Idx + 2 > Record.size())
+          return llvm::createStringError(std::errc::illegal_byte_sequence,
+                                         "invalid ms seg pragma record");
+        S.CurrentLocation = ReadSourceLocation(F, Record[Idx++]);
+        unsigned NumEntries = Record[Idx++];
+        for (unsigned I = 0; I < NumEntries; ++I) {
+          PendingMSSegStackEntry Entry;
+          if (!ReadOptStr(Entry.Value, Entry.ValueLoc) ||
+              Idx + 2 > Record.size())
+            return llvm::createStringError(std::errc::illegal_byte_sequence,
+                                           "truncated ms seg pragma record");
+          Entry.Location = ReadSourceLocation(F, Record[Idx++]);
+          Entry.PushLocation = ReadSourceLocation(F, Record[Idx++]);
+          Entry.SlotLabel = ReadString(Record, Idx);
+          S.Stack.push_back(std::move(Entry));
+        }
+      }
+      PendingMSSegPragmas = std::move(Stacks);
+      break;
+    }
+
+    case MS_ALLOC_TEXT_PRAGMA_OPTIONS: {
+      if (Record.empty())
+        return llvm::createStringError(std::errc::illegal_byte_sequence,
+                                       "invalid ms alloc_text pragma record");
+      unsigned Idx = 0;
+      unsigned NumEntries = Record[Idx++];
+      for (unsigned I = 0; I < NumEntries; ++I) {
+        PendingMSAllocTextEntry Entry;
+        Entry.FuncName = ReadString(Record, Idx);
+        Entry.Section = ReadString(Record, Idx);
+        if (Idx >= Record.size())
+          return llvm::createStringError(
+              std::errc::illegal_byte_sequence,
+              "truncated ms alloc_text pragma record");
+        Entry.Loc = ReadSourceLocation(F, Record[Idx++]);
+        PendingMSAllocText.push_back(std::move(Entry));
+      }
+      break;
+    }
+
+    case MS_VTORDISP_PRAGMA_OPTIONS: {
+      if (Record.size() < 3)
+        return llvm::createStringError(std::errc::illegal_byte_sequence,
+                                       "invalid ms vtordisp pragma record");
+      PendingVtorDispCurrentValue = static_cast<MSVtorDispMode>(Record[0]);
+      PendingVtorDispCurrentLocation = ReadSourceLocation(F, Record[1]);
+      unsigned NumEntries = Record[2];
+      unsigned Idx = 3;
+      PendingVtorDispStack.clear();
+      for (unsigned I = 0; I < NumEntries; ++I) {
+        if (Idx + 3 > Record.size())
+          return llvm::createStringError(std::errc::illegal_byte_sequence,
+                                         "truncated ms vtordisp pragma record");
+        PendingVtorDispEntry Entry;
+        Entry.Value = static_cast<MSVtorDispMode>(Record[Idx++]);
+        Entry.Location = ReadSourceLocation(F, Record[Idx++]);
+        Entry.PushLocation = ReadSourceLocation(F, Record[Idx++]);
+        Entry.SlotLabel = ReadString(Record, Idx);
+        PendingVtorDispStack.push_back(std::move(Entry));
+      }
+      break;
+    }
+
+    case MS_STRICT_GS_CHECK_PRAGMA_OPTIONS: {
+      if (Record.size() < 3)
+        return llvm::createStringError(
+            std::errc::illegal_byte_sequence,
+            "invalid ms strict_gs_check pragma record");
+      PendingStrictGSCheckCurrentValue = Record[0] != 0;
+      PendingStrictGSCheckCurrentLocation = ReadSourceLocation(F, Record[1]);
+      unsigned NumEntries = Record[2];
+      unsigned Idx = 3;
+      PendingStrictGSCheckStack.clear();
+      for (unsigned I = 0; I < NumEntries; ++I) {
+        if (Idx + 3 > Record.size())
+          return llvm::createStringError(
+              std::errc::illegal_byte_sequence,
+              "truncated ms strict_gs_check pragma record");
+        PendingStrictGSCheckEntry Entry;
+        Entry.Value = Record[Idx++] != 0;
+        Entry.Location = ReadSourceLocation(F, Record[Idx++]);
+        Entry.PushLocation = ReadSourceLocation(F, Record[Idx++]);
+        Entry.SlotLabel = ReadString(Record, Idx);
+        PendingStrictGSCheckStack.push_back(std::move(Entry));
+      }
+      break;
+    }
+
+    case MS_INIT_SEG_PRAGMA_OPTIONS: {
+      if (Record.size() < 3)
+        return llvm::createStringError(std::errc::illegal_byte_sequence,
+                                       "invalid ms init_seg pragma record");
+      unsigned Idx = 0;
+      PendingMSInitSegState State;
+      if (Record[Idx++]) {
+        State.Segment = ReadString(Record, Idx);
+        if (Idx >= Record.size())
+          return llvm::createStringError(std::errc::illegal_byte_sequence,
+                                         "truncated ms init_seg pragma record");
+        State.SegmentLoc = ReadSourceLocation(F, Record[Idx++]);
+      }
+      if (Idx + 2 > Record.size())
+        return llvm::createStringError(std::errc::illegal_byte_sequence,
+                                       "truncated ms init_seg pragma record");
+      State.PragmaLocation = ReadSourceLocation(F, Record[Idx++]);
+      State.FuncID = ReadDeclID(F, Record, Idx);
+      PendingMSInitSeg = std::move(State);
+      break;
+    }
     }
   }
 }
@@ -9660,6 +9811,145 @@ void ASTReader::UpdateSema() {
       SemaObj->FpPragmaStack.CurrentValue = *FpPragmaCurrentValue;
       SemaObj->FpPragmaStack.CurrentPragmaLocation = FpPragmaCurrentLocation;
     }
+  }
+
+  auto CopyStrToCtx = [&](StringRef S) -> StringRef {
+    return S.empty() ? StringRef() : S.copy(*ContextObj);
+  };
+  auto MakeOptStrLit = [&](const std::optional<std::string> &Str,
+                           SourceLocation Loc) -> StringLiteral * {
+    if (!Str)
+      return nullptr;
+    QualType StrTy =
+        ContextObj->getStringLiteralArrayType(ContextObj->CharTy, Str->size());
+    return StringLiteral::Create(*ContextObj, *Str, StringLiteralKind::Ordinary,
+                                 /*Pascal=*/false, StrTy, Loc);
+  };
+
+  if (!PendingSectionInfos.empty()) {
+    for (const auto &Entry : PendingSectionInfos) {
+      NamedDecl *ND = Entry.DeclID.isValid()
+                          ? dyn_cast_or_null<NamedDecl>(GetDecl(Entry.DeclID))
+                          : nullptr;
+      auto [It, Inserted] = ContextObj->SectionInfos.try_emplace(
+          Entry.Name, ND, Entry.PragmaSectionLocation, Entry.SectionFlags);
+      if (!Inserted) {
+        // Keep an existing explicit #pragma section over a later implicit one.
+        bool ExistingExplicit =
+            (It->second.SectionFlags & ASTContext::PSF_Implicit) == 0;
+        bool IncomingImplicit =
+            (Entry.SectionFlags & ASTContext::PSF_Implicit) != 0;
+        if (!(ExistingExplicit && IncomingImplicit))
+          It->second = ASTContext::SectionInfo(ND, Entry.PragmaSectionLocation,
+                                               Entry.SectionFlags);
+      }
+    }
+    PendingSectionInfos.clear();
+  }
+
+  if (PendingMSSegPragmas) {
+    Sema::PragmaStack<StringLiteral *> *Stacks[4] = {
+        &SemaObj->DataSegStack,
+        &SemaObj->BSSSegStack,
+        &SemaObj->ConstSegStack,
+        &SemaObj->CodeSegStack,
+    };
+    for (unsigned I = 0; I < 4; ++I) {
+      const auto &Pending = (*PendingMSSegPragmas)[I];
+      auto &Dest = *Stacks[I];
+      bool DropFirst = false;
+      if (!Pending.Stack.empty() && Pending.Stack.front().Location.isInvalid() &&
+          !Pending.Stack.front().Value) {
+        Dest.Stack.emplace_back(CopyStrToCtx(Pending.Stack.front().SlotLabel),
+                                Dest.CurrentValue, Dest.CurrentPragmaLocation,
+                                Pending.Stack.front().PushLocation);
+        DropFirst = true;
+      }
+      for (const auto &Entry :
+           llvm::ArrayRef(Pending.Stack).drop_front(DropFirst ? 1 : 0)) {
+        Dest.Stack.emplace_back(CopyStrToCtx(Entry.SlotLabel),
+                                MakeOptStrLit(Entry.Value, Entry.ValueLoc),
+                                Entry.Location, Entry.PushLocation);
+      }
+      if (Pending.CurrentLocation.isValid() || Pending.CurrentValue) {
+        Dest.CurrentValue =
+            MakeOptStrLit(Pending.CurrentValue, Pending.CurrentValueLoc);
+        Dest.CurrentPragmaLocation = Pending.CurrentLocation;
+      }
+    }
+    PendingMSSegPragmas.reset();
+  }
+
+  if (!PendingMSAllocText.empty()) {
+    for (const auto &Entry : PendingMSAllocText) {
+      SemaObj->FunctionToSectionMap[Entry.FuncName] =
+          std::make_tuple(CopyStrToCtx(Entry.Section), Entry.Loc);
+    }
+    PendingMSAllocText.clear();
+  }
+
+  if (PendingVtorDispCurrentValue) {
+    bool DropFirst = false;
+    if (!PendingVtorDispStack.empty() &&
+        PendingVtorDispStack.front().Location.isInvalid()) {
+      SemaObj->VtorDispStack.Stack.emplace_back(
+          CopyStrToCtx(PendingVtorDispStack.front().SlotLabel),
+          SemaObj->VtorDispStack.CurrentValue,
+          SemaObj->VtorDispStack.CurrentPragmaLocation,
+          PendingVtorDispStack.front().PushLocation);
+      DropFirst = true;
+    }
+    for (const auto &Entry :
+         llvm::ArrayRef(PendingVtorDispStack).drop_front(DropFirst ? 1 : 0)) {
+      SemaObj->VtorDispStack.Stack.emplace_back(
+          CopyStrToCtx(Entry.SlotLabel), Entry.Value, Entry.Location,
+          Entry.PushLocation);
+    }
+    if (PendingVtorDispCurrentLocation.isValid()) {
+      SemaObj->VtorDispStack.CurrentValue = *PendingVtorDispCurrentValue;
+      SemaObj->VtorDispStack.CurrentPragmaLocation =
+          PendingVtorDispCurrentLocation;
+    }
+    PendingVtorDispCurrentValue.reset();
+    PendingVtorDispStack.clear();
+  }
+
+  if (PendingStrictGSCheckCurrentValue) {
+    bool DropFirst = false;
+    if (!PendingStrictGSCheckStack.empty() &&
+        PendingStrictGSCheckStack.front().Location.isInvalid()) {
+      SemaObj->StrictGuardStackCheckStack.Stack.emplace_back(
+          CopyStrToCtx(PendingStrictGSCheckStack.front().SlotLabel),
+          SemaObj->StrictGuardStackCheckStack.CurrentValue,
+          SemaObj->StrictGuardStackCheckStack.CurrentPragmaLocation,
+          PendingStrictGSCheckStack.front().PushLocation);
+      DropFirst = true;
+    }
+    for (const auto &Entry : llvm::ArrayRef(PendingStrictGSCheckStack)
+                                 .drop_front(DropFirst ? 1 : 0)) {
+      SemaObj->StrictGuardStackCheckStack.Stack.emplace_back(
+          CopyStrToCtx(Entry.SlotLabel), Entry.Value, Entry.Location,
+          Entry.PushLocation);
+    }
+    if (PendingStrictGSCheckCurrentLocation.isValid()) {
+      SemaObj->StrictGuardStackCheckStack.CurrentValue =
+          *PendingStrictGSCheckCurrentValue;
+      SemaObj->StrictGuardStackCheckStack.CurrentPragmaLocation =
+          PendingStrictGSCheckCurrentLocation;
+    }
+    PendingStrictGSCheckCurrentValue.reset();
+    PendingStrictGSCheckStack.clear();
+  }
+
+  if (PendingMSInitSeg) {
+    SemaObj->CurInitSeg.Segment =
+        MakeOptStrLit(PendingMSInitSeg->Segment, PendingMSInitSeg->SegmentLoc);
+    SemaObj->CurInitSeg.PragmaLocation = PendingMSInitSeg->PragmaLocation;
+    SemaObj->CurInitSeg.Func =
+        PendingMSInitSeg->FuncID.isValid()
+            ? dyn_cast_or_null<FunctionDecl>(GetDecl(PendingMSInitSeg->FuncID))
+            : nullptr;
+    PendingMSInitSeg.reset();
   }
 
   // For non-modular AST files, restore visiblity of modules.

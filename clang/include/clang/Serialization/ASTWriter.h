@@ -645,6 +645,12 @@ private:
   void WriteMSPointersToMembersPragmaOptions(Sema &SemaRef);
   void WritePackPragmaOptions(Sema &SemaRef);
   void WriteFloatControlPragmaOptions(Sema &SemaRef);
+  void WriteMSSectionInfos(ASTContext &Context);
+  void WriteMSSegPragmaOptions(Sema &SemaRef);
+  void WriteMSAllocTextPragmaOptions(Sema &SemaRef);
+  void WriteMSVtorDispPragmaOptions(Sema &SemaRef);
+  void WriteMSStrictGSCheckPragmaOptions(Sema &SemaRef);
+  void WriteMSInitSegPragmaOptions(Sema &SemaRef);
   void WriteDeclsWithEffectsToVerify(Sema &SemaRef);
   void WriteOpenMPRequiresDecls(Sema &SemaRef);
   void WriteOpenMPDeferredOffloadVTables(Sema &SemaRef);

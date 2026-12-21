@@ -1032,6 +1032,70 @@ private:
   llvm::SmallVector<PragmaAlignPackStackEntry, 2> PragmaAlignPackStack;
   llvm::SmallVector<std::string, 2> PragmaAlignPackStrings;
 
+  /// Pending ASTContext::SectionInfos (#pragma section and implicit sections).
+  struct PendingSectionInfo {
+    std::string Name;
+    GlobalDeclID DeclID;
+    SourceLocation PragmaSectionLocation;
+    int SectionFlags;
+  };
+  SmallVector<PendingSectionInfo, 4> PendingSectionInfos;
+
+  /// Pending #pragma data_seg/bss_seg/const_seg/code_seg stacks.
+  struct PendingMSSegStackEntry {
+    std::optional<std::string> Value;
+    SourceLocation ValueLoc;
+    SourceLocation Location;
+    SourceLocation PushLocation;
+    std::string SlotLabel;
+  };
+  struct PendingMSSegStack {
+    std::optional<std::string> CurrentValue;
+    SourceLocation CurrentValueLoc;
+    SourceLocation CurrentLocation;
+    SmallVector<PendingMSSegStackEntry, 2> Stack;
+  };
+  std::optional<std::array<PendingMSSegStack, 4>> PendingMSSegPragmas;
+
+  /// Pending #pragma alloc_text mappings.
+  struct PendingMSAllocTextEntry {
+    std::string FuncName;
+    std::string Section;
+    SourceLocation Loc;
+  };
+  SmallVector<PendingMSAllocTextEntry, 4> PendingMSAllocText;
+
+  /// Pending #pragma vtordisp stack.
+  struct PendingVtorDispEntry {
+    MSVtorDispMode Value;
+    SourceLocation Location;
+    SourceLocation PushLocation;
+    std::string SlotLabel;
+  };
+  std::optional<MSVtorDispMode> PendingVtorDispCurrentValue;
+  SourceLocation PendingVtorDispCurrentLocation;
+  SmallVector<PendingVtorDispEntry, 2> PendingVtorDispStack;
+
+  /// Pending #pragma strict_gs_check stack.
+  struct PendingStrictGSCheckEntry {
+    bool Value;
+    SourceLocation Location;
+    SourceLocation PushLocation;
+    std::string SlotLabel;
+  };
+  std::optional<bool> PendingStrictGSCheckCurrentValue;
+  SourceLocation PendingStrictGSCheckCurrentLocation;
+  SmallVector<PendingStrictGSCheckEntry, 2> PendingStrictGSCheckStack;
+
+  /// Pending #pragma init_seg state.
+  struct PendingMSInitSegState {
+    std::optional<std::string> Segment;
+    SourceLocation SegmentLoc;
+    SourceLocation PragmaLocation;
+    GlobalDeclID FuncID;
+  };
+  std::optional<PendingMSInitSegState> PendingMSInitSeg;
+
   /// The OpenCL extension settings.
   OpenCLOptions OpenCLExtensions;
 

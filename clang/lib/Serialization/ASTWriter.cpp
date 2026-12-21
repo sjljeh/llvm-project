@@ -997,6 +997,12 @@ void ASTWriter::WriteBlockInfoBlock() {
   RECORD(PP_UNSAFE_BUFFER_USAGE);
   RECORD(VTABLES_TO_EMIT);
   RECORD(RISCV_VECTOR_INTRINSICS_PRAGMA);
+  RECORD(MS_SECTION_INFOS);
+  RECORD(MS_SEG_PRAGMA_OPTIONS);
+  RECORD(MS_ALLOC_TEXT_PRAGMA_OPTIONS);
+  RECORD(MS_VTORDISP_PRAGMA_OPTIONS);
+  RECORD(MS_STRICT_GS_CHECK_PRAGMA_OPTIONS);
+  RECORD(MS_INIT_SEG_PRAGMA_OPTIONS);
 
   // SourceManager Block.
   BLOCK(SOURCE_MANAGER_BLOCK);
@@ -5420,6 +5426,170 @@ void ASTWriter::WriteFloatControlPragmaOptions(Sema &SemaRef) {
   Stream.EmitRecord(FLOAT_CONTROL_PRAGMA_OPTIONS, Record);
 }
 
+/// Write ASTContext::SectionInfos (#pragma section and implicit section
+/// declarations).
+void ASTWriter::WriteMSSectionInfos(ASTContext &Context) {
+  if (Context.SectionInfos.empty())
+    return;
+
+  SmallVector<std::pair<StringRef, const ASTContext::SectionInfo *>, 8> Entries;
+  Entries.reserve(Context.SectionInfos.size());
+  for (const auto &KV : Context.SectionInfos)
+    Entries.emplace_back(KV.first(), &KV.second);
+  llvm::sort(Entries,
+             [](const auto &A, const auto &B) { return A.first < B.first; });
+
+  RecordData Record;
+  Record.push_back(Entries.size());
+  for (const auto &[Name, Info] : Entries) {
+    AddString(Name, Record);
+    const Decl *D =
+        (Info->Decl && wasDeclEmitted(Info->Decl)) ? Info->Decl : nullptr;
+    AddDeclRef(D, Record);
+    AddSourceLocation(Info->PragmaSectionLocation, Record);
+    Record.push_back(static_cast<uint32_t>(Info->SectionFlags));
+  }
+  Stream.EmitRecord(MS_SECTION_INFOS, Record);
+}
+
+/// Write the state of '#pragma data_seg/bss_seg/const_seg/code_seg' at the end
+/// of a PCH.
+void ASTWriter::WriteMSSegPragmaOptions(Sema &SemaRef) {
+  if (WritingModule)
+    return;
+
+  const Sema::PragmaStack<StringLiteral *> *Stacks[4] = {
+      &SemaRef.DataSegStack,
+      &SemaRef.BSSSegStack,
+      &SemaRef.ConstSegStack,
+      &SemaRef.CodeSegStack,
+  };
+  bool AnyNonDefault = false;
+  for (const auto *Stack : Stacks) {
+    if (Stack->CurrentValue || Stack->CurrentPragmaLocation.isValid() ||
+        !Stack->Stack.empty()) {
+      AnyNonDefault = true;
+      break;
+    }
+  }
+  if (!AnyNonDefault)
+    return;
+
+  RecordData Record;
+  auto WriteOptStrLit = [&](StringLiteral *SL) {
+    if (SL) {
+      Record.push_back(1);
+      AddString(SL->getString(), Record);
+      AddSourceLocation(SL->getBeginLoc(), Record);
+    } else {
+      Record.push_back(0);
+    }
+  };
+
+  for (const auto *Stack : Stacks) {
+    WriteOptStrLit(Stack->CurrentValue);
+    AddSourceLocation(Stack->CurrentPragmaLocation, Record);
+    Record.push_back(Stack->Stack.size());
+    for (const auto &Entry : Stack->Stack) {
+      WriteOptStrLit(Entry.Value);
+      AddSourceLocation(Entry.PragmaLocation, Record);
+      AddSourceLocation(Entry.PragmaPushLocation, Record);
+      AddString(Entry.StackSlotLabel, Record);
+    }
+  }
+  Stream.EmitRecord(MS_SEG_PRAGMA_OPTIONS, Record);
+}
+
+/// Write the state of '#pragma alloc_text' at the end of a PCH.
+void ASTWriter::WriteMSAllocTextPragmaOptions(Sema &SemaRef) {
+  if (WritingModule || SemaRef.FunctionToSectionMap.empty())
+    return;
+
+  SmallVector<std::tuple<StringRef, StringRef, SourceLocation>, 8> Entries;
+  Entries.reserve(SemaRef.FunctionToSectionMap.size());
+  for (const auto &KV : SemaRef.FunctionToSectionMap)
+    Entries.emplace_back(KV.first(), std::get<0>(KV.second),
+                         std::get<1>(KV.second));
+  llvm::sort(Entries, [](const auto &A, const auto &B) {
+    return std::get<0>(A) < std::get<0>(B);
+  });
+
+  RecordData Record;
+  Record.push_back(Entries.size());
+  for (const auto &[FuncName, Section, Loc] : Entries) {
+    AddString(FuncName, Record);
+    AddString(Section, Record);
+    AddSourceLocation(Loc, Record);
+  }
+  Stream.EmitRecord(MS_ALLOC_TEXT_PRAGMA_OPTIONS, Record);
+}
+
+/// Write the state of '#pragma vtordisp' at the end of a PCH.
+void ASTWriter::WriteMSVtorDispPragmaOptions(Sema &SemaRef) {
+  if (WritingModule)
+    return;
+  if (SemaRef.VtorDispStack.Stack.empty() &&
+      SemaRef.VtorDispStack.CurrentPragmaLocation.isInvalid())
+    return;
+
+  RecordData Record;
+  Record.push_back(static_cast<uint64_t>(SemaRef.VtorDispStack.CurrentValue));
+  AddSourceLocation(SemaRef.VtorDispStack.CurrentPragmaLocation, Record);
+  Record.push_back(SemaRef.VtorDispStack.Stack.size());
+  for (const auto &Entry : SemaRef.VtorDispStack.Stack) {
+    Record.push_back(static_cast<uint64_t>(Entry.Value));
+    AddSourceLocation(Entry.PragmaLocation, Record);
+    AddSourceLocation(Entry.PragmaPushLocation, Record);
+    AddString(Entry.StackSlotLabel, Record);
+  }
+  Stream.EmitRecord(MS_VTORDISP_PRAGMA_OPTIONS, Record);
+}
+
+/// Write the state of '#pragma strict_gs_check' at the end of a PCH.
+void ASTWriter::WriteMSStrictGSCheckPragmaOptions(Sema &SemaRef) {
+  if (WritingModule)
+    return;
+  if (SemaRef.StrictGuardStackCheckStack.Stack.empty() &&
+      SemaRef.StrictGuardStackCheckStack.CurrentPragmaLocation.isInvalid())
+    return;
+
+  RecordData Record;
+  Record.push_back(SemaRef.StrictGuardStackCheckStack.CurrentValue ? 1 : 0);
+  AddSourceLocation(SemaRef.StrictGuardStackCheckStack.CurrentPragmaLocation,
+                    Record);
+  Record.push_back(SemaRef.StrictGuardStackCheckStack.Stack.size());
+  for (const auto &Entry : SemaRef.StrictGuardStackCheckStack.Stack) {
+    Record.push_back(Entry.Value ? 1 : 0);
+    AddSourceLocation(Entry.PragmaLocation, Record);
+    AddSourceLocation(Entry.PragmaPushLocation, Record);
+    AddString(Entry.StackSlotLabel, Record);
+  }
+  Stream.EmitRecord(MS_STRICT_GS_CHECK_PRAGMA_OPTIONS, Record);
+}
+
+/// Write the state of '#pragma init_seg' at the end of a PCH.
+void ASTWriter::WriteMSInitSegPragmaOptions(Sema &SemaRef) {
+  if (WritingModule)
+    return;
+  const auto &Cur = SemaRef.CurInitSeg;
+  if (!Cur.Segment && Cur.PragmaLocation.isInvalid() && !Cur.Func)
+    return;
+
+  RecordData Record;
+  if (Cur.Segment) {
+    Record.push_back(1);
+    AddString(Cur.Segment->getString(), Record);
+    AddSourceLocation(Cur.Segment->getBeginLoc(), Record);
+  } else {
+    Record.push_back(0);
+  }
+  AddSourceLocation(Cur.PragmaLocation, Record);
+  const Decl *FuncD =
+      (Cur.Func && wasDeclEmitted(Cur.Func)) ? Cur.Func : nullptr;
+  AddDeclRef(FuncD, Record);
+  Stream.EmitRecord(MS_INIT_SEG_PRAGMA_OPTIONS, Record);
+}
+
 /// Write Sema's collected list of declarations with unverified effects.
 void ASTWriter::WriteDeclsWithEffectsToVerify(Sema &SemaRef) {
   if (SemaRef.DeclsWithEffectsToVerify.empty())
@@ -6523,10 +6693,16 @@ ASTFileSignature ASTWriter::WriteASTCore(Sema *SemaPtr, StringRef isysroot,
 
   WriteObjCCategories();
   if (SemaPtr) {
+    WriteMSSectionInfos(SemaPtr->Context);
     if (!WritingModule) {
       WriteOptimizePragmaOptions(*SemaPtr);
       WriteMSStructPragmaOptions(*SemaPtr);
       WriteMSPointersToMembersPragmaOptions(*SemaPtr);
+      WriteMSSegPragmaOptions(*SemaPtr);
+      WriteMSAllocTextPragmaOptions(*SemaPtr);
+      WriteMSVtorDispPragmaOptions(*SemaPtr);
+      WriteMSStrictGSCheckPragmaOptions(*SemaPtr);
+      WriteMSInitSegPragmaOptions(*SemaPtr);
     }
     WritePackPragmaOptions(*SemaPtr);
     WriteFloatControlPragmaOptions(*SemaPtr);

@@ -760,6 +760,25 @@ enum ASTRecordTypes {
 
   /// Record code for mapped classes whose offload vtable marking was deferred.
   OMP_DEFERRED_OFFLOAD_VTABLES = 82,
+
+  /// Record code for ASTContext::SectionInfos (#pragma section and implicit
+  /// section declarations).
+  MS_SECTION_INFOS = 83,
+
+  /// Record code for #pragma data_seg/bss_seg/const_seg/code_seg stacks.
+  MS_SEG_PRAGMA_OPTIONS = 84,
+
+  /// Record code for #pragma alloc_text function-to-section mappings.
+  MS_ALLOC_TEXT_PRAGMA_OPTIONS = 85,
+
+  /// Record code for #pragma vtordisp stack.
+  MS_VTORDISP_PRAGMA_OPTIONS = 86,
+
+  /// Record code for #pragma strict_gs_check stack.
+  MS_STRICT_GS_CHECK_PRAGMA_OPTIONS = 87,
+
+  /// Record code for #pragma init_seg state.
+  MS_INIT_SEG_PRAGMA_OPTIONS = 88,
 };
 
 /// Record types used within a source manager block.

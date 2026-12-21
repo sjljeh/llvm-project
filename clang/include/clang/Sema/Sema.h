@@ -2113,9 +2113,6 @@ public:
     ValueType CurrentValue;
     SourceLocation CurrentPragmaLocation;
   };
-  // FIXME: We should serialize / deserialize these if they occur in a PCH (but
-  // we shouldn't do so if they're in a module).
-
   /// Whether to insert vtordisps prior to virtual bases in the Microsoft
   /// C++ ABI.  Possible values are 0, 1, and 2, which mean:
   ///
