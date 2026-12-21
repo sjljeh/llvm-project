@@ -1239,6 +1239,8 @@ void Clang::AddPreprocessingOptions(Compilation &C, const JobAction &JA,
 
   Args.addOptInFlag(CmdArgs, options::OPT_fdefine_target_os_macros,
                     options::OPT_fno_define_target_os_macros);
+  Args.addOptOutFlag(CmdArgs, options::OPT_fdefine_clang_macros,
+                     options::OPT_fno_define_clang_macros);
 }
 
 // FIXME: Move to target hook.

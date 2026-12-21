@@ -861,17 +861,20 @@ static void InitializePredefinedMacros(const TargetInfo &TI,
                                        MacroBuilder &Builder) {
   // Compiler version introspection macros.
   Builder.defineMacro("__llvm__");  // LLVM Backend
-  Builder.defineMacro("__clang__"); // Clang Frontend
+  if (LangOpts.DefineClangMacros) {
+    Builder.defineMacro("__clang__"); // Clang Frontend
 #define TOSTR2(X) #X
 #define TOSTR(X) TOSTR2(X)
-  Builder.defineMacro("__clang_major__", TOSTR(CLANG_VERSION_MAJOR));
-  Builder.defineMacro("__clang_minor__", TOSTR(CLANG_VERSION_MINOR));
-  Builder.defineMacro("__clang_patchlevel__", TOSTR(CLANG_VERSION_PATCHLEVEL));
+    Builder.defineMacro("__clang_major__", TOSTR(CLANG_VERSION_MAJOR));
+    Builder.defineMacro("__clang_minor__", TOSTR(CLANG_VERSION_MINOR));
+    Builder.defineMacro("__clang_patchlevel__",
+                        TOSTR(CLANG_VERSION_PATCHLEVEL));
 #undef TOSTR
 #undef TOSTR2
-  Builder.defineMacro("__clang_version__",
-                      "\"" CLANG_VERSION_STRING " "
-                      + getClangFullRepositoryVersion() + "\"");
+    Builder.defineMacro("__clang_version__",
+                        "\"" CLANG_VERSION_STRING " "
+                        + getClangFullRepositoryVersion() + "\"");
+  }
 
   if (LangOpts.GNUCVersion != 0) {
     // Major, minor, patch, are given two decimal places each, so 4.2.1 becomes

@@ -2239,6 +2239,12 @@ def fcomment_block_commands : CommaJoined<["-"], "fcomment-block-commands=">, Gr
 defm define_target_os_macros : OptInCC1FFlag<"define-target-os-macros",
   "Enable", "Disable", " predefined target OS macros",
   [ClangOption, CC1Option]>;
+defm define_clang_macros : BoolFOption<"define-clang-macros",
+  LangOpts<"DefineClangMacros">, DefaultTrue,
+  PosFlag<SetTrue, [], [ClangOption, CLOption], "Define">,
+  NegFlag<SetFalse, [], [ClangOption, CLOption, CC1Option], "Do not define">,
+  BothFlags<[], [ClangOption, CLOption],
+            " predefined __clang__ version macros">>;
 def fparse_all_comments : Flag<["-"], "fparse-all-comments">, Group<f_clang_Group>,
   Visibility<[ClangOption, CLOption, CC1Option]>,
   MarshallingInfoFlag<LangOpts<"CommentOpts.ParseAllComments">>;
