@@ -64,7 +64,8 @@ bool PatchableFunction::run(MachineFunction &MF) {
     const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
     // The initial .loc covers PATCHABLE_FUNCTION_ENTER.
     BuildMI(FirstMBB, FirstMBB.begin(), DebugLoc(),
-            TII->get(TargetOpcode::PATCHABLE_FUNCTION_ENTER));
+            TII->get(TargetOpcode::PATCHABLE_FUNCTION_ENTER))
+        .setMIFlag(MachineInstr::FrameSetup);
     return true;
   } else if (MF.getFunction().hasFnAttribute("patchable-function")) {
 #ifndef NDEBUG
@@ -75,7 +76,8 @@ bool PatchableFunction::run(MachineFunction &MF) {
     auto *TII = MF.getSubtarget().getInstrInfo();
     BuildMI(FirstMBB, FirstMBB.begin(), DebugLoc(),
             TII->get(TargetOpcode::PATCHABLE_OP))
-        .addImm(2);
+        .addImm(2)
+        .setMIFlag(MachineInstr::FrameSetup);
     MF.ensureAlignment(Align(16));
     return true;
   }
