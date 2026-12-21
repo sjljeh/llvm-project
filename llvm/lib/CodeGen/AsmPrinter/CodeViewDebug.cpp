@@ -3775,24 +3775,30 @@ void CodeViewDebug::emitDebugInfoForGlobal(const CVGlobalVariable &CVGV) {
   if (const auto *MemberDecl = dyn_cast_or_null<DIDerivedType>(
           DIGV->getRawStaticDataMemberDeclaration()))
     Scope = MemberDecl->getScope();
+  bool IsLocalScope = Scope && isa<DILocalScope>(Scope);
   // For static local variables and Fortran, the scoping portion is elided
   // in its name so that we can reference the variable in the command line
   // of the VS debugger.
   std::string QualifiedName =
-      (moduleIsInFortran() || (Scope && isa<DILocalScope>(Scope)))
+      (moduleIsInFortran() || IsLocalScope)
           ? std::string(DIGV->getName())
           : getFullyQualifiedName(Scope, DIGV->getName());
 
   if (const GlobalVariable *GV =
           dyn_cast_if_present<const GlobalVariable *>(CVGV.GVInfo)) {
     // DataSym record, see SymbolRecord.h for more info. Thread local data
-    // happens to have the same format as global data.
+    // happens to have the same format as global data. Function-scoped static
+    // locals (including those in inline/member functions whose LLVM globals
+    // have linkonce_odr linkage and !isLocalToUnit()) must use S_LDATA32 /
+    // S_LTHREAD32 so they stay scoped inside their procedure record rather than
+    // colliding as unqualified global S_GDATA32 symbols.
+    bool IsLocal = DIGV->isLocalToUnit() || IsLocalScope;
     MCSymbol *GVSym = Asm->getSymbol(GV);
     SymbolKind DataSym = GV->isThreadLocal()
-                             ? (DIGV->isLocalToUnit() ? SymbolKind::S_LTHREAD32
-                                                      : SymbolKind::S_GTHREAD32)
-                             : (DIGV->isLocalToUnit() ? SymbolKind::S_LDATA32
-                                                      : SymbolKind::S_GDATA32);
+                             ? (IsLocal ? SymbolKind::S_LTHREAD32
+                                        : SymbolKind::S_GTHREAD32)
+                             : (IsLocal ? SymbolKind::S_LDATA32
+                                        : SymbolKind::S_GDATA32);
     MCSymbol *DataEnd = beginSymbolRecord(DataSym);
     OS.AddComment("Type");
     OS.emitInt32(getCompleteTypeIndex(DIGV->getType()).getIndex());
