@@ -245,6 +245,10 @@ public:
       std::vector<CodeGen::LValue> &ResultRegDests, std::string &AsmString,
       unsigned NumOutputs) const {}
 
+  /// Emit target-specific handling when falling off the end of a non-void
+  /// function that contains a Microsoft-style inline assembly block.
+  virtual void emitMSAsmImplicitReturn(CodeGen::CodeGenFunction &CGF) const {}
+
   /// doesReturnSlotInterfereWithArgs - Return true if the target uses an
   /// argument slot for an 'sret' type.
   virtual bool doesReturnSlotInterfereWithArgs() const { return true; }

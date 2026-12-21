@@ -238,6 +238,8 @@ public:
                                 std::string &AsmString,
                                 unsigned NumOutputs) const override;
 
+  void emitMSAsmImplicitReturn(CodeGenFunction &CGF) const override;
+
   StringRef getARCRetainAutoreleasedReturnValueMarker() const override {
     return "movl\t%ebp, %ebp"
            "\t\t// marker for objc_retainAutoreleaseReturnValue";
@@ -295,14 +297,54 @@ static void rewriteInputConstraintReferences(unsigned FirstIn,
   AsmString = std::move(Buf);
 }
 
-/// Add output constraints for EAX:EDX because they are return registers.
+static bool isX86_32X87FPResult(CodeGenFunction &CGF, QualType RetTy) {
+  if (!RetTy->isRealFloatingType())
+    return false;
+  if (CGF.getTarget().getTriple().isOSIAMCU() ||
+      !CGF.getTarget().hasFeature("x87"))
+    return false;
+  unsigned CC = CGF.CurFnInfo->getCallingConvention();
+  if (CC == llvm::CallingConv::X86_VectorCall ||
+      CC == llvm::CallingConv::X86_RegCall)
+    return false;
+  llvm::Type *FPTy = CGF.ConvertTypeForMem(RetTy);
+  return FPTy->isFloatTy() || FPTy->isDoubleTy() || FPTy->isX86_FP80Ty();
+}
+
+/// Add output constraints for return registers (EAX:EDX or XMM0).
+/// x87 st(0) floating-point returns are handled at fallthrough in
+/// emitMSAsmImplicitReturn() so inline asm blocks in functions with explicit
+/// return statements (or split asm blocks) do not corrupt the x87 stack.
 void X86_32TargetCodeGenInfo::addReturnRegisterOutputs(
     CodeGenFunction &CGF, LValue ReturnSlot, std::string &Constraints,
     std::vector<llvm::Type *> &ResultRegTypes,
     std::vector<llvm::Type *> &ResultTruncRegTypes,
     std::vector<LValue> &ResultRegDests, std::string &AsmString,
     unsigned NumOutputs) const {
-  uint64_t RetWidth = CGF.getContext().getTypeSize(ReturnSlot.getType());
+  QualType RetTy = ReturnSlot.getType();
+  if (isX86_32X87FPResult(CGF, RetTy))
+    return;
+
+  if (RetTy->isRealFloatingType()) {
+    unsigned CC = CGF.CurFnInfo->getCallingConvention();
+    if (CC == llvm::CallingConv::X86_VectorCall ||
+        CC == llvm::CallingConv::X86_RegCall) {
+      llvm::Type *FPTy = CGF.ConvertTypeForMem(RetTy);
+      if (FPTy->isFloatTy() || FPTy->isDoubleTy()) {
+        if (!Constraints.empty())
+          Constraints += ',';
+        Constraints += "={xmm0}";
+        ResultRegTypes.push_back(FPTy);
+        ResultTruncRegTypes.push_back(FPTy);
+        ReturnSlot.setAddress(ReturnSlot.getAddress().withElementType(FPTy));
+        ResultRegDests.push_back(ReturnSlot);
+        rewriteInputConstraintReferences(NumOutputs, 1, AsmString);
+        return;
+      }
+    }
+  }
+
+  uint64_t RetWidth = CGF.getContext().getTypeSize(RetTy);
 
   // Use the EAX constraint if the width is 32 or smaller and EAX:EDX if it is
   // larger.
@@ -326,6 +368,22 @@ void X86_32TargetCodeGenInfo::addReturnRegisterOutputs(
   ResultRegDests.push_back(ReturnSlot);
 
   rewriteInputConstraintReferences(NumOutputs, 1, AsmString);
+}
+
+void X86_32TargetCodeGenInfo::emitMSAsmImplicitReturn(
+    CodeGenFunction &CGF) const {
+  const ABIArgInfo &RetAI = CGF.CurFnInfo->getReturnInfo();
+  if (!RetAI.isDirect() && !RetAI.isExtend())
+    return;
+  if (!isX86_32X87FPResult(CGF, CGF.FnRetTy))
+    return;
+
+  llvm::Type *FPTy = CGF.ConvertTypeForMem(CGF.FnRetTy);
+  llvm::FunctionType *FTy = llvm::FunctionType::get(FPTy, false);
+  llvm::InlineAsm *IA =
+      llvm::InlineAsm::get(FTy, "", "={st}", /*hasSideEffects=*/true);
+  llvm::Value *RetVal = CGF.Builder.CreateCall(IA);
+  CGF.Builder.CreateStore(RetVal, CGF.ReturnValue);
 }
 
 /// shouldReturnTypeInRegister - Determine if the given type should be

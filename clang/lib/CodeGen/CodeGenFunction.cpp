@@ -1653,6 +1653,9 @@ void CodeGenFunction::GenerateCode(GlobalDecl GD, llvm::Function *Fn,
       Builder.CreateUnreachable();
       Builder.ClearInsertionPoint();
     }
+  } else if (SawAsmBlock && !FD->getReturnType()->isVoidType() &&
+             Builder.GetInsertBlock()) {
+    CGM.getTargetCodeGenInfo().emitMSAsmImplicitReturn(*this);
   }
 
   // Emit the standard function epilogue.
