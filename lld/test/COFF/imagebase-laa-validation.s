@@ -60,7 +60,14 @@
 # RUN: not lld-link /entry:main /subsystem:console /fixed /base:0x140000000 /out:%t.addr32-oor.exe %t.addr32.obj 2>&1 | FileCheck --check-prefix=ERR-ADDR32-OOR %s
 # ERR-ADDR32-OOR: error: IMAGE_REL_AMD64_ADDR32 relocation to 'target' in {{.*}} is out of range
 
-# RUN: not lld-link /entry:main /subsystem:console /fixed /base:0x10000000 /out:%t.addr32-fixed-laa.exe %t.addr32.obj 2>&1 | FileCheck --check-prefix=ERR-ADDR32-LAA %s
+# Non-relocatable images below 2GB accept ADDR32 even without /largeaddressaware:no
+# (matching link.exe: /fixed on EXE/DLL, or /dynamicbase:no on EXE which implies /fixed).
+# RUN: lld-link /entry:main /subsystem:console /fixed /base:0x10000000 /out:%t.addr32-fixed-ok.exe %t.addr32.obj
+# RUN: lld-link /entry:main /subsystem:console /dynamicbase:no /base:0x10000000 /out:%t.addr32-nodb-ok.exe %t.addr32.obj
+# RUN: lld-link /dll /noentry /dynamicbase:no /fixed /base:0x10000000 /out:%t.addr32-dll-fixed-ok.dll %t.addr32.obj
+# Relocatable LAA images below 2GB still reject ADDR32.
+# RUN: not lld-link /entry:main /subsystem:console /dynamicbase:no /fixed:no /base:0x10000000 /out:%t.addr32-reloc-bad.exe %t.addr32.obj 2>&1 | FileCheck --check-prefix=ERR-ADDR32-LAA %s
+# RUN: not lld-link /dll /noentry /dynamicbase:no /base:0x10000000 /out:%t.addr32-dll-reloc-bad.dll %t.addr32.obj 2>&1 | FileCheck --check-prefix=ERR-ADDR32-LAA %s
 
 # RUN: llvm-mc -triple=x86_64-windows-msvc -filetype=obj %t.dir/x64_addr32_addend.s -o %t.addr32-addend.obj
 # RUN: not lld-link /entry:main /subsystem:console /largeaddressaware:no /base:0x7ff00000 /out:%t.addr32-addend.exe %t.addr32-addend.obj 2>&1 | FileCheck --check-prefix=ERR-ADDR32-OOR %s

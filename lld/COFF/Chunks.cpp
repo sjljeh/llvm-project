@@ -202,9 +202,9 @@ void SectionChunk::applyRelocation(uint8_t *off,
       !isa<DefinedAbsolute>(sym) && !ctx.config.mingw) {
     int64_t addend = SignExtend64<32>(read32le(off));
     uint64_t va = s + ctx.config.imageBase + static_cast<uint64_t>(addend);
-    bool laa = ctx.config.largeAddressAware;
+    bool laa = ctx.config.largeAddressAware && ctx.config.relocatable;
     if (laa || va >= 0x80000000) {
-      bool isOOR = !(laa && ctx.config.relocatable) && va >= 0x80000000;
+      bool isOOR = !laa && va >= 0x80000000;
       Err(ctx) << "IMAGE_REL_AMD64_ADDR32 relocation to '" << sym->getName()
                << "' in " << file
                << (isOOR ? " is out of range"
