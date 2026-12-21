@@ -36,6 +36,19 @@
 # RUN: lld-link /lldmingw /entry:main /nodefaultlib /merge:.tls=.rdata /out:x64-mingw.exe x64.obj
 # RUN: llvm-readobj --coff-tls-directory --hex-dump=.data x64-mingw.exe | FileCheck %s --check-prefix=X64
 
+# Non-MinGW default merges .tls into .rdata automatically without /merge:.
+# RUN: lld-link /entry:main /nodefaultlib /out:x64-default.exe x64.obj
+# RUN: llvm-readobj --sections x64-default.exe | FileCheck %s --check-prefix=DEF-MERGED
+# RUN: llvm-readobj --coff-tls-directory --hex-dump=.data x64-default.exe | FileCheck %s --check-prefix=X64
+# DEF-MERGED-NOT: Name: .tls
+# DEF-MERGED: Name: .rdata
+# DEF-MERGED: Characteristics [ (0x40000040)
+
+# MinGW keeps .tls separate by default.
+# RUN: lld-link /lldmingw /entry:main /nodefaultlib /out:x64-mingw-def.exe x64.obj
+# RUN: llvm-readobj --sections x64-mingw-def.exe | FileCheck %s --check-prefix=MINGW-SEP
+# MINGW-SEP: Name: .tls
+
 # NOWARN-NOT: warning:
 
 #--- x64.s

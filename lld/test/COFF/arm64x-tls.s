@@ -20,13 +20,13 @@
 // CHECK-NEXT: AddressSize: 64bit
 // CHECK-EMPTY:
 // CHECK-NEXT: Hex dump of section '.a64':
-// CHECK-NEXT: 0x180004000 00500000 04500000 00800000 01800000
+// CHECK-NEXT: 0x180004000 00500000 04500000 08130000 09130000
 // CHECK-EMPTY:
 // CHECK-NEXT: Hex dump of section '.ec':
-// CHECK-NEXT: 0x180007000 00600000 04600000 00800000 01800000
+// CHECK-NEXT: 0x180007000 00600000 04600000 08130000 09130000
 // CHECK-NEXT: TLSDirectory {
-// CHECK-NEXT:   StartAddressOfRawData: 0x180008000
-// CHECK-NEXT:   EndAddressOfRawData: 0x180008001
+// CHECK-NEXT:   StartAddressOfRawData: 0x180001308
+// CHECK-NEXT:   EndAddressOfRawData: 0x180001309
 // CHECK-NEXT:   AddressOfIndex: 0x180005000
 // CHECK-NEXT:   AddressOfCallBacks: 0x0
 // CHECK-NEXT:   SizeOfZeroFill: 0x0
@@ -40,13 +40,13 @@
 // CHECK-NEXT:   AddressSize: 64bit
 // CHECK-EMPTY:
 // CHECK-NEXT:   Hex dump of section '.a64':
-// CHECK-NEXT:   0x180004000 00500000 04500000 00800000 01800000
+// CHECK-NEXT:   0x180004000 00500000 04500000 08130000 09130000
 // CHECK-EMPTY:
 // CHECK-NEXT:   Hex dump of section '.ec':
-// CHECK-NEXT:   0x180007000 00600000 04600000 00800000 01800000
+// CHECK-NEXT:   0x180007000 00600000 04600000 08130000 09130000
 // CHECK-NEXT:   TLSDirectory {
-// CHECK-NEXT:     StartAddressOfRawData: 0x180008000
-// CHECK-NEXT:     EndAddressOfRawData: 0x180008001
+// CHECK-NEXT:     StartAddressOfRawData: 0x180001308
+// CHECK-NEXT:     EndAddressOfRawData: 0x180001309
 // CHECK-NEXT:     AddressOfIndex: 0x180006000
 // CHECK-NEXT:     AddressOfCallBacks: 0x0
 // CHECK-NEXT:     SizeOfZeroFill: 0x0
@@ -68,8 +68,8 @@
 // EC-ONLY-NEXT:   Arch: aarch64
 // EC-ONLY-NEXT:   AddressSize: 64bit
 // EC-ONLY-NEXT:   TLSDirectory {
-// EC-ONLY-NEXT:     StartAddressOfRawData: 0x180006000
-// EC-ONLY-NEXT:     EndAddressOfRawData: 0x180006001
+// EC-ONLY-NEXT:     StartAddressOfRawData: 0x180001308
+// EC-ONLY-NEXT:     EndAddressOfRawData: 0x180001309
 // EC-ONLY-NEXT:     AddressOfIndex: 0x180004000
 // EC-ONLY-NEXT:     AddressOfCallBacks: 0x0
 // EC-ONLY-NEXT:     SizeOfZeroFill: 0x0
@@ -85,8 +85,8 @@
 // NATIVE-ONLY-NEXT: Arch: aarch64
 // NATIVE-ONLY-NEXT: AddressSize: 64bit
 // NATIVE-ONLY-NEXT: TLSDirectory {
-// NATIVE-ONLY-NEXT:   StartAddressOfRawData: 0x180006000
-// NATIVE-ONLY-NEXT:   EndAddressOfRawData: 0x180006001
+// NATIVE-ONLY-NEXT:   StartAddressOfRawData: 0x180001308
+// NATIVE-ONLY-NEXT:   EndAddressOfRawData: 0x180001309
 // NATIVE-ONLY-NEXT:   AddressOfIndex: 0x180005000
 // NATIVE-ONLY-NEXT:   AddressOfCallBacks: 0x0
 // NATIVE-ONLY-NEXT:   SizeOfZeroFill: 0x0

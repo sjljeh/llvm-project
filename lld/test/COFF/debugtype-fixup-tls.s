@@ -6,12 +6,12 @@
 # RUN: llvm-mc -triple x86_64-windows-msvc %s -filetype=obj -o %t.obj
 # RUN: rm -f %t.pdb %t.dll
 # RUN: lld-link /debug /debugtype:cv,fixup /pdb:%t.pdb /dll /out:%t.dll \
-# RUN:   /entry:main /nodefaultlib %t.obj
+# RUN:   /entry:main /nodefaultlib /merge:.tls=.tls %t.obj
 # RUN: llvm-readobj --section-headers %t.dll > %t.combined
 # RUN: llvm-pdbutil dump --fixups %t.pdb >> %t.combined
 # RUN: FileCheck %s < %t.combined
 # RUN: lld-link /debug /debugtype:cv,fixup /pdb:%t.pdb /dll /out:%t.dll \
-# RUN:   /entry:main /nodefaultlib /merge:.tls=.rdata %t.obj
+# RUN:   /entry:main /nodefaultlib %t.obj
 # RUN: llvm-readobj --section-headers %t.dll > %t.merged
 # RUN: llvm-pdbutil dump --fixups %t.pdb >> %t.merged
 # RUN: FileCheck %s --check-prefix=MERGED < %t.merged

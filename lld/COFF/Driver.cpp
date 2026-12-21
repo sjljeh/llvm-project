@@ -2624,6 +2624,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Internal default: fold read-only .didat descriptors into .rdata while
   // still rejecting explicit user /merge:.didat=... directives (LNK1272).
   config->merge.insert({".didat", ".rdata"});
+  // link.exe merges .tls into .rdata by default on non-incremental links;
+  // use map insert so an explicit /merge:.tls=... overrides without warning.
+  if (!config->mingw)
+    config->merge.insert({".tls", ".rdata"});
   parseMerge(".edata=.rdata", /*isExplicit=*/false);
   parseMerge(".xdata=.rdata", /*isExplicit=*/false);
   parseMerge(".00cfg=.rdata", /*isExplicit=*/false);

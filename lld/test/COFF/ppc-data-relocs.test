@@ -8,19 +8,20 @@
 # RUN: llvm-objdump -s -j .data %t/rel.exe | FileCheck %s --check-prefix=DATA
 # RUN: llvm-readobj --coff-basereloc %t/rel.exe | FileCheck %s --check-prefix=BASEREL
 
-# IMAGE_REL_PPC_ADDR16 stores the low half of the target VA (0x403004) and is
+# IMAGE_REL_PPC_ADDR16 stores the low half of the target VA (0x40C004) and is
 # rebased with a LOW base relocation. SECRELHI/SECRELLO rebuild the 0x9000
-# section offset of the TLS variable as ha/lo halves.
-# DISASM:      401000: li 3, 12292
+# section offset of the TLS variable as ha/lo halves (even after .tls merges
+# into .rdata by default).
+# DISASM:      401000: li 3, -16380
 # DISASM-NEXT: 401004: lis 4, 1
 # DISASM-NEXT: 401008: addi 4, 4, -28672
 
-# DATA: 403000 00000000 01000000 0430
+# DATA: 40c000 00000000 01000000 04c0
 
 # BASEREL:      Type: LOW
 # BASEREL-NEXT: Address: 0x1000
 # BASEREL:      Type: LOW
-# BASEREL-NEXT: Address: 0x3008
+# BASEREL-NEXT: Address: 0xC008
 
 #--- rel.s
 .text
