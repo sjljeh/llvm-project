@@ -1049,16 +1049,18 @@ std::vector<Symbol *> SymbolTable::getSymsWithPrefix(StringRef prefix) {
 }
 
 Symbol *SymbolTable::findMangle(StringRef name, bool includeExact) {
+  Symbol *exact = nullptr;
   if (includeExact) {
-    if (Symbol *sym = find(name)) {
-      if (auto *u = dyn_cast<Undefined>(sym)) {
+    if ((exact = find(name))) {
+      if (auto *u = dyn_cast<Undefined>(exact)) {
         // We're specifically looking for weak aliases that ultimately resolve to
         // defined symbols, hence the call to getWeakAlias() instead of just using
         // the weakAlias member variable. This matches link.exe's behavior.
-        if (Symbol *weakAlias = u->getWeakAlias())
+        if (Symbol *weakAlias = u->getWeakAlias();
+            weakAlias && isa<Defined>(weakAlias))
           return weakAlias;
-      } else {
-        return sym;
+      } else if (isa<Defined>(exact)) {
+        return exact;
       }
     }
   }
@@ -1068,31 +1070,51 @@ Symbol *SymbolTable::findMangle(StringRef name, bool includeExact) {
   // vector. Then compare each possibly matching symbol with each possible
   // mangling.
   std::vector<Symbol *> syms = getSymsWithPrefix(name);
-  auto findByPrefix = [&syms](const Twine &t) -> Symbol * {
-    std::string prefix = t.str();
-    for (auto *s : syms)
-      if (s->getName().starts_with(prefix))
-        return s;
-    return nullptr;
+  auto searchMangled = [&](auto pred) -> Symbol * {
+    auto findByPrefix = [&](const Twine &t) -> Symbol * {
+      std::string prefix = t.str();
+      for (auto *s : syms)
+        if (s->getName().starts_with(prefix) && pred(s))
+          return s;
+      return nullptr;
+    };
+
+    // For non-x86, just look for C++ functions.
+    if (machine != I386)
+      return findByPrefix("?" + name + "@@Y");
+
+    if (!name.starts_with("_"))
+      return nullptr;
+    // Search for x86 stdcall function.
+    if (Symbol *s = findByPrefix(name + "@"))
+      return s;
+    // Search for x86 fastcall function.
+    if (Symbol *s = findByPrefix("@" + name.substr(1) + "@"))
+      return s;
+    // Search for x86 vectorcall function.
+    if (Symbol *s = findByPrefix(name.substr(1) + "@@"))
+      return s;
+    // Search for x86 C++ non-member function.
+    return findByPrefix("?" + name.substr(1) + "@@Y");
   };
 
-  // For non-x86, just look for C++ functions.
-  if (machine != I386)
-    return findByPrefix("?" + name + "@@Y");
+  // Match link.exe: prefer an already-defined decorated symbol over any lazy
+  // archive/import symbol (even one with a higher-priority calling convention).
+  if (Symbol *s = searchMangled([](Symbol *sym) { return isa<Defined>(sym); }))
+    return s;
 
-  if (!name.starts_with("_"))
-    return nullptr;
-  // Search for x86 stdcall function.
-  if (Symbol *s = findByPrefix(name + "@"))
+  if (exact) {
+    if (auto *u = dyn_cast<Undefined>(exact)) {
+      if (Symbol *weakAlias = u->getWeakAlias())
+        return weakAlias;
+    } else {
+      return exact;
+    }
+  }
+
+  if (Symbol *s = searchMangled([](Symbol *sym) { return sym->isLazy(); }))
     return s;
-  // Search for x86 fastcall function.
-  if (Symbol *s = findByPrefix("@" + name.substr(1) + "@"))
-    return s;
-  // Search for x86 vectorcall function.
-  if (Symbol *s = findByPrefix(name.substr(1) + "@@"))
-    return s;
-  // Search for x86 C++ non-member function.
-  return findByPrefix("?" + name.substr(1) + "@@Y");
+  return searchMangled([](Symbol *) { return true; });
 }
 
 bool SymbolTable::findUnderscoreMangle(StringRef sym) {
