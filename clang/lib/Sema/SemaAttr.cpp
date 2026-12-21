@@ -1010,6 +1010,14 @@ void Sema::ActOnPragmaMSSeg(SourceLocation PragmaLocation,
             Diag(It->second.PragmaSectionLocation,
                  diag::note_pragma_entered_here);
         }
+      } else if (PragmaName == "code_seg") {
+        // Record implicit code section so subsequent __declspec(allocate)
+        // variables inherit execute + CNT_CODE flags even if no function is
+        // defined while this code_seg is active.
+        UnifySection(SegmentName->getString(),
+                     ASTContext::PSF_Implicit | ASTContext::PSF_Execute |
+                         ASTContext::PSF_Read,
+                     PragmaLocation);
       }
     }
   }

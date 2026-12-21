@@ -1331,12 +1331,13 @@ void CodeGenModule::Release() {
       if (SectionFlags & ASTContext::PSF_Remove)
         COFFFlags |= llvm::COFF::IMAGE_SCN_LNK_REMOVE;
       if (auto *GV = dyn_cast<llvm::GlobalVariable>(GO)) {
-        if (!(SectionFlags & ASTContext::PSF_Implicit)) {
-          if ((SectionFlags & ASTContext::PSF_Write) == 0)
-            GV->setConstant(true);
-          else
-            GV->setConstant(false);
-        }
+        if ((SectionFlags & ASTContext::PSF_Write) == 0)
+          GV->setConstant(true);
+        else if (!(SectionFlags & ASTContext::PSF_Implicit))
+          GV->setConstant(false);
+        if ((SectionFlags & ASTContext::PSF_Implicit) &&
+            (SectionFlags & ASTContext::PSF_Execute))
+          COFFFlags |= llvm::COFF::IMAGE_SCN_CNT_CODE;
         if ((SectionFlags & ASTContext::PSF_ZeroInit) && !GV->isConstant() &&
             GV->hasInitializer() && GV->getInitializer()->isNullValue())
           COFFFlags |= llvm::COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA;
@@ -3784,6 +3785,9 @@ static void setCOFFSectionFlagsAttribute(const ASTContext &Context,
   if (SectionFlags & ASTContext::PSF_Remove)
     COFFFlags |= llvm::COFF::IMAGE_SCN_LNK_REMOVE;
   if (auto *GV = dyn_cast<llvm::GlobalVariable>(GO)) {
+    if ((SectionFlags & ASTContext::PSF_Implicit) &&
+        (SectionFlags & ASTContext::PSF_Execute))
+      COFFFlags |= llvm::COFF::IMAGE_SCN_CNT_CODE;
     if ((SectionFlags & ASTContext::PSF_ZeroInit) && !GV->isConstant() &&
         GV->hasInitializer() && GV->getInitializer()->isNullValue())
       COFFFlags |= llvm::COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA;

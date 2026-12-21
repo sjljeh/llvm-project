@@ -7,6 +7,7 @@
 @g_disc = dso_local constant i32 4, section ".s_disc", align 4 #3
 @g_remove = dso_local constant i32 5, section ".s_rem", align 4 #4
 @g_bss = dso_local global i32 0, section "MYBSS", align 4 #6
+@g_code_data = dso_local constant i32 6, section "PAGE", align 4 #7
 
 define dso_local void @f_init() #5 section "INIT" {
   ret void
@@ -26,6 +27,8 @@ attributes #4 = { "coff-section-flags"="2048" }
 attributes #5 = { "coff-section-flags"="33554432" }
 ; IMAGE_SCN_CNT_UNINITIALIZED_DATA = 0x80 = 128
 attributes #6 = { "coff-section-flags"="128" }
+; IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE = 0x20000020 = 536870944
+attributes #7 = { "coff-section-flags"="536870944" }
 
 ; CHECK:      Name: INIT
 ; CHECK:      Characteristics [
@@ -86,4 +89,12 @@ attributes #6 = { "coff-section-flags"="128" }
 ; CHECK-NEXT:   IMAGE_SCN_CNT_UNINITIALIZED_DATA
 ; CHECK-NEXT:   IMAGE_SCN_MEM_READ
 ; CHECK-NEXT:   IMAGE_SCN_MEM_WRITE
+; CHECK-NEXT: ]
+
+; CHECK:      Name: PAGE
+; CHECK:      Characteristics [
+; CHECK-NEXT:   IMAGE_SCN_ALIGN_4BYTES
+; CHECK-NEXT:   IMAGE_SCN_CNT_CODE
+; CHECK-NEXT:   IMAGE_SCN_MEM_EXECUTE
+; CHECK-NEXT:   IMAGE_SCN_MEM_READ
 ; CHECK-NEXT: ]

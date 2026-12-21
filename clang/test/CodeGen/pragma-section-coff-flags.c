@@ -78,6 +78,18 @@ const int const_tent_then_newseg = 77;
 // CHECK-DAG: @const_tent_then_default = dso_local constant i32 99, align 4{{$}}
 // CHECK-DAG: @const_tent_then_newseg = dso_local constant i32 77, section "MYCONST2", align 4
 
+// Data allocated into an implicit code section (__declspec(code_seg),
+// #pragma code_seg, or #pragma alloc_text) receives IMAGE_SCN_CNT_CODE |
+// IMAGE_SCN_MEM_EXECUTE (0x20000020 = 536870944) and is non-writable, matching
+// MSVC so functions and data share the section without LNK4078.
+__declspec(code_seg("PAGE")) int page_fn(void) { return 42; }
+__declspec(allocate("PAGE")) const int page_const = 4;
+#pragma code_seg("PAGE2")
+#pragma code_seg()
+__declspec(allocate("PAGE2")) int page2_var = 5;
+// CHECK-DAG: @page_const = dso_local constant i32 4, section "PAGE", align 4 #[[CODE_DATA:[0-9]+]]
+// CHECK-DAG: @page2_var = dso_local constant i32 5, section "PAGE2", align 4 #[[CODE_DATA]]
+
 // IMAGE_SCN_MEM_SHARED = 0x10000000 = 268435456
 // CHECK-DAG: attributes #[[SHR]] = { "coff-section-flags"="268435456" }
 // IMAGE_SCN_MEM_NOT_PAGED = 0x08000000 = 134217728
@@ -90,3 +102,5 @@ const int const_tent_then_newseg = 77;
 // CHECK-DAG: attributes #[[RWE]] = { "coff-section-flags"="536870912" }
 // IMAGE_SCN_CNT_UNINITIALIZED_DATA = 0x80 = 128
 // CHECK-DAG: attributes #[[BSS]] = { "coff-section-flags"="128" }
+// IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE = 0x20000020 = 536870944
+// CHECK-DAG: attributes #[[CODE_DATA]] = { "coff-section-flags"="536870944" }
