@@ -36,7 +36,7 @@ public:
   void emitCode64() override;
 
   bool emitFPOProc(const MCSymbol *ProcSym, unsigned ParamsSize,
-                   SMLoc L) override;
+                   SMLoc L, unsigned Flags = 0) override;
   bool emitFPOEndPrologue(SMLoc L) override;
   bool emitFPOEndProc(SMLoc L) override;
   bool emitFPOData(const MCSymbol *ProcSym, SMLoc L) override;
@@ -65,6 +65,7 @@ struct FPOData {
   MCSymbol *PrologueEnd = nullptr;
   MCSymbol *End = nullptr;
   unsigned ParamsSize = 0;
+  unsigned Flags = 0;
 
   SmallVector<FPOInstruction, 5> Instructions;
 };
@@ -89,7 +90,7 @@ public:
   X86WinCOFFTargetStreamer(MCStreamer &S) : X86TargetStreamer(S) {}
 
   bool emitFPOProc(const MCSymbol *ProcSym, unsigned ParamsSize,
-                   SMLoc L) override;
+                   SMLoc L, unsigned Flags = 0) override;
   bool emitFPOEndPrologue(SMLoc L) override;
   bool emitFPOEndProc(SMLoc L) override;
   bool emitFPOData(const MCSymbol *ProcSym, SMLoc L) override;
@@ -107,10 +108,14 @@ void X86WinCOFFAsmTargetStreamer::emitCode32() { OS << "\t.code32\n"; }
 void X86WinCOFFAsmTargetStreamer::emitCode64() { OS << "\t.code64\n"; }
 
 bool X86WinCOFFAsmTargetStreamer::emitFPOProc(const MCSymbol *ProcSym,
-                                              unsigned ParamsSize, SMLoc L) {
+                                              unsigned ParamsSize, SMLoc L,
+                                              unsigned Flags) {
   OS << "\t.cv_fpo_proc\t";
   ProcSym->print(OS, &getContext().getAsmInfo());
-  OS << ' ' << ParamsSize << '\n';
+  OS << ' ' << ParamsSize;
+  if (Flags)
+    OS << ' ' << Flags;
+  OS << '\n';
   return false;
 }
 
@@ -174,7 +179,8 @@ MCSymbol *X86WinCOFFTargetStreamer::emitFPOLabel() {
 }
 
 bool X86WinCOFFTargetStreamer::emitFPOProc(const MCSymbol *ProcSym,
-                                           unsigned ParamsSize, SMLoc L) {
+                                           unsigned ParamsSize, SMLoc L,
+                                           unsigned Flags) {
   if (haveOpenFPOData()) {
     getContext().reportError(
         L, "opening new .cv_fpo_proc before closing previous frame");
@@ -184,6 +190,7 @@ bool X86WinCOFFTargetStreamer::emitFPOProc(const MCSymbol *ProcSym,
   CurFPOData->Function = ProcSym;
   CurFPOData->Begin = emitFPOLabel();
   CurFPOData->ParamsSize = ParamsSize;
+  CurFPOData->Flags = Flags;
   return false;
 }
 
@@ -277,7 +284,8 @@ struct RegSaveOffset {
 };
 
 struct FPOStateMachine {
-  explicit FPOStateMachine(const FPOData *FPO) : FPO(FPO) {}
+  explicit FPOStateMachine(const FPOData *FPO)
+      : FPO(FPO), Flags(FPO->Flags) {}
 
   const FPOData *FPO = nullptr;
   unsigned FrameReg = 0;
@@ -287,7 +295,7 @@ struct FPOStateMachine {
   unsigned SavedRegSize = 0;
   unsigned StackOffsetBeforeAlign = 0;
   unsigned StackAlign = 0;
-  unsigned Flags = 0; // FIXME: Set HasSEH / HasEH.
+  unsigned Flags = 0;
 
   SmallString<128> FrameFunc;
 
@@ -421,6 +429,7 @@ bool X86WinCOFFTargetStreamer::emitFPOData(const MCSymbol *ProcSym, SMLoc L) {
   FPOStateMachine FSM(FPO);
 
   FSM.emitFrameDataRecord(OS, FPO->Begin);
+  bool PendingRecord = false;
   for (const FPOInstruction &Inst : FPO->Instructions) {
     switch (Inst.Op) {
     case FPOInstruction::PushReg:
@@ -439,13 +448,20 @@ bool X86WinCOFFTargetStreamer::emitFPOData(const MCSymbol *ProcSym, SMLoc L) {
     case FPOInstruction::StackAlloc:
       FSM.CurOffset += Inst.RegOrOffset;
       FSM.LocalSize += Inst.RegOrOffset;
-      // No need to emit FrameData for stack allocations with a frame pointer.
-      if (FSM.FrameReg)
+      // Defer emitting FrameData for stack allocations with a frame pointer
+      // until the next state change or PrologueEnd so the function body gets
+      // accurate LocalSize and PrologSize == 0.
+      if (FSM.FrameReg) {
+        PendingRecord = true;
         continue;
+      }
       break;
     }
+    PendingRecord = false;
     FSM.emitFrameDataRecord(OS, Inst.Label);
   }
+  if (PendingRecord)
+    FSM.emitFrameDataRecord(OS, FPO->PrologueEnd);
 
   OS.emitValueToAlignment(Align(4), 0);
   OS.emitLabel(FrameEnd);

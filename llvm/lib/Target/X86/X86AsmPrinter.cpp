@@ -32,6 +32,7 @@
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/CodeGenTypes/MachineValueType.h"
+#include "llvm/DebugInfo/CodeView/CodeView.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/InlineAsm.h"
@@ -124,9 +125,19 @@ void X86AsmPrinter::emitFunctionBodyStart() {
   if (EmitFPOData) {
     auto *XTS =
         static_cast<X86TargetStreamer *>(OutStreamer->getTargetStreamer());
+    unsigned Flags = 0;
+    const Function &F = MF->getFunction();
+    if (F.hasPersonalityFn()) {
+      EHPersonality Personality = classifyEHPersonality(F.getPersonalityFn());
+      if (isAsynchronousEHPersonality(Personality))
+        Flags |= codeview::FrameData::HasSEH;
+      else
+        Flags |= codeview::FrameData::HasEH;
+    }
     XTS->emitFPOProc(
         CurrentFnSym,
-        MF->getInfo<X86MachineFunctionInfo>()->getArgumentStackSize());
+        MF->getInfo<X86MachineFunctionInfo>()->getArgumentStackSize(),
+        /*L=*/{}, Flags);
   }
 }
 

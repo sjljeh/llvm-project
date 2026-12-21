@@ -176,4 +176,24 @@ _foo:
 # OBJ-NEXT:        $esi $T0 16 - ^ =
 # OBJ-NEXT:      ]
 # OBJ-NEXT:    }
+# OBJ-NEXT:    FrameData {
+# OBJ-NEXT:      RvaStart: 0x9
+# OBJ-NEXT:      CodeSize: 0x1A
+# OBJ-NEXT:      LocalSize: 0x14
+# OBJ-NEXT:      ParamsSize: 0x4
+# OBJ-NEXT:      MaxStackSize: 0x0
+# OBJ-NEXT:      PrologSize: 0x0
+# OBJ-NEXT:      SavedRegsSize: 0x10
+# OBJ-NEXT:      Flags [ (0x0)
+# OBJ-NEXT:      ]
+# OBJ-NEXT:      FrameFunc [
+# OBJ-NEXT:        $T0 $ebp 4 + =
+# OBJ-NEXT:        $eip $T0 ^ =
+# OBJ-NEXT:        $esp $T0 4 + =
+# OBJ-NEXT:        $ebp $T0 4 - ^ =
+# OBJ-NEXT:        $ebx $T0 8 - ^ =
+# OBJ-NEXT:        $edi $T0 12 - ^ =
+# OBJ-NEXT:        $esi $T0 16 - ^ =
+# OBJ-NEXT:      ]
+# OBJ-NEXT:    }
 # OBJ-NOT: FrameData

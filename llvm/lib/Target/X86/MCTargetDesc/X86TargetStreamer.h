@@ -23,7 +23,7 @@ public:
   virtual void emitCode64() {}
 
   virtual bool emitFPOProc(const MCSymbol *ProcSym, unsigned ParamsSize,
-                           SMLoc L = {}) {
+                           SMLoc L = {}, unsigned Flags = 0) {
     return false;
   }
   virtual bool emitFPOEndPrologue(SMLoc L = {}) { return false; }

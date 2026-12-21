@@ -5921,10 +5921,17 @@ bool X86AsmParser::parseDirectiveFPOProc(SMLoc L) {
     return true;
   if (!isUIntN(32, ParamsSize))
     return Parser.TokError("parameters size out of range");
+  int64_t Flags = 0;
+  if (getLexer().is(AsmToken::Integer)) {
+    if (Parser.parseIntToken(Flags, "expected flags"))
+      return true;
+    if (!isUIntN(32, Flags))
+      return Parser.TokError("flags out of range");
+  }
   if (parseEOL())
     return true;
   MCSymbol *ProcSym = getContext().getOrCreateSymbol(ProcName);
-  return getTargetStreamer().emitFPOProc(ProcSym, ParamsSize, L);
+  return getTargetStreamer().emitFPOProc(ProcSym, ParamsSize, L, Flags);
 }
 
 // .cv_fpo_setframe ebp
