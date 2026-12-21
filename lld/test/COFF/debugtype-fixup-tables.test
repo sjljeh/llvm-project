@@ -4,7 +4,7 @@ RUN: llvm-mc -filetype=obj -triple=x86_64-windows input.s -o input.obj
 RUN: llvm-lib -machine:x64 -def:regular.def -out:regular.lib
 RUN: llvm-lib -machine:x64 -def:delay.def -out:delay.lib
 RUN: lld-link -dll -noentry -debug -debugtype:cv,fixup -pdb:tables.pdb \
-RUN:          -pdbaltpath:tables.pdb -out:tables.dll -delayload:delay.dll -merge:.late=.text \
+RUN:          -pdbaltpath:tables.pdb -out:tables.dll -delayload:delay.dll -merge:.zlate=.text \
 RUN:          -export:exported,@1 -export:forward=other.func,@3 input.obj regular.lib delay.lib
 RUN: llvm-readobj --file-headers --coff-imports --coff-exports --unwind tables.dll > tables.txt
 RUN: llvm-pdbutil dump --fixups tables.pdb >> tables.txt
@@ -83,7 +83,7 @@ exported:
     .rva late
     .rva late_end
     .rva unwind
-    .section .late,"xr"
+    .section .zlate,"xr"
 late:
     retq
 late_end:

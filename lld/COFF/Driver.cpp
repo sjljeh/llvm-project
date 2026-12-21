@@ -2619,23 +2619,23 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   // Add default section merging rules after user rules. User rules take
   // precedence, but we will emit a warning if there is a conflict.
-  parseMerge(".idata=.rdata");
+  parseMerge(".idata=.rdata", /*isExplicit=*/false);
   // Internal default: fold read-only .didat descriptors into .rdata while
   // still rejecting explicit user /merge:.didat=... directives (LNK1272).
   config->merge.insert({".didat", ".rdata"});
-  parseMerge(".edata=.rdata");
-  parseMerge(".xdata=.rdata");
-  parseMerge(".00cfg=.rdata");
-  parseMerge(".bss=.data");
+  parseMerge(".edata=.rdata", /*isExplicit=*/false);
+  parseMerge(".xdata=.rdata", /*isExplicit=*/false);
+  parseMerge(".00cfg=.rdata", /*isExplicit=*/false);
+  parseMerge(".bss=.data", /*isExplicit=*/false);
 
   if (isArm64EC(config->machine))
-    parseMerge(".wowthk=.text");
+    parseMerge(".wowthk=.text", /*isExplicit=*/false);
 
   if (config->mingw) {
-    parseMerge(".ctors=.rdata");
-    parseMerge(".dtors=.rdata");
-    parseMerge(".CRT=.rdata");
-    parseMerge(".data_cygwin_nocopy=.data");
+    parseMerge(".ctors=.rdata", /*isExplicit=*/false);
+    parseMerge(".dtors=.rdata", /*isExplicit=*/false);
+    parseMerge(".CRT=.rdata", /*isExplicit=*/false);
+    parseMerge(".data_cygwin_nocopy=.data", /*isExplicit=*/false);
   }
 
   // Handle /section
@@ -2644,6 +2644,16 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle /sectionlayout
   if (auto *arg = args.getLastArg(OPT_sectionlayout))
     parseSectionLayout(arg->getValue());
+
+  // Handle /last
+  uint32_t lastSectionOrder = 0;
+  for (auto *arg : args.filtered(OPT_last)) {
+    StringRef name = arg->getValue();
+    if (name.empty())
+      Err(ctx) << "/last: missing section name";
+    else
+      config->lastSections[name] = ++lastSectionOrder;
+  }
 
   // Handle /align
   if (auto *arg = args.getLastArg(OPT_align)) {
@@ -3255,8 +3265,12 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     }
   }
 
-  // PE requires FileAlignment <= SectionAlignment; clamp matching link.exe.
-  if (config->fileAlign > config->align)
+  // PE requires FileAlignment <= SectionAlignment, and when SectionAlignment
+  // is less than the page size (flat PE layout), FileAlignment must equal
+  // SectionAlignment (matching link.exe and the PE/COFF specification).
+  if (config->align < pageSize)
+    config->fileAlign = config->align;
+  else if (config->fileAlign > config->align)
     config->fileAlign = config->align;
 
   // link.exe makes a regular executable with /dynamicbase:no fixed unless

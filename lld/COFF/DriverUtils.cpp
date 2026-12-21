@@ -219,7 +219,7 @@ void LinkerDriver::parseSubsystem(StringRef arg, WindowsSubsystem *sys,
 
 // Parse a string of the form of "<from>=<to>".
 // Results are directly written to Config.
-void LinkerDriver::parseMerge(StringRef s) {
+void LinkerDriver::parseMerge(StringRef s, bool isExplicit) {
   auto [from, to] = s.split('=');
   if (from.empty() || to.empty())
     Fatal(ctx) << "/merge: invalid argument: " << s;
@@ -238,6 +238,8 @@ void LinkerDriver::parseMerge(StringRef s) {
     if (existing != to)
       Warn(ctx) << s << ": already merged into " << existing;
   }
+  if (isExplicit && pair.first->second == to)
+    ctx.config.explicitMerge.insert(from);
 }
 
 void LinkerDriver::parsePDBPageSize(StringRef s) {

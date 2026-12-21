@@ -78,6 +78,7 @@ def idlout : P<"idlout", "Specify .idl output file name">;
 def implib  : P<"implib", "Import library name">;
 def noimplib : F<"noimplib">,
     HelpText<"Don't output an import lib">;
+def last    : P<"last", "Place section at the end of the image">;
 def lib : F<"lib">,
     HelpText<"Act like lib.exe; must be first argument if present">;
 def libpath : P<"libpath", "Additional library search path">;

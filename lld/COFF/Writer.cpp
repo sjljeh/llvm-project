@@ -1726,27 +1726,28 @@ void Writer::createSections() {
 }
 
 void Writer::sortSectionsByRank() {
-  auto sectionOrder = [&](const OutputSection *s) {
+  auto sectionOrder = [&](const OutputSection *s) -> std::pair<int, uint32_t> {
+    uint32_t lastRank = ctx.config.lastSections.lookup(s->name);
     // Move DISCARDABLE (or non-memory-mapped) sections to the end of file
     // because the loader cannot handle holes. Runtime sections must precede
     // .reloc so their RVAs are assigned before base relocations are collected.
     // Keep strippable debug sections after .reloc to avoid leaving holes.
     if (s->header.Characteristics & IMAGE_SCN_MEM_DISCARDABLE) {
       if (s == relocSec)
-        return 3;
+        return {3, lastRank};
       // Move discardable sections named .debug_ to the end, after other
       // discardable sections. Stripping only removes the sections named
       // .debug_* - thus try to avoid leaving holes after stripping.
       if (s->name.starts_with(".debug_"))
-        return 4;
-      return 2;
+        return {4, lastRank};
+      return {2, lastRank};
     }
     // .rsrc should come at the end of the non-discardable sections because its
     // size may change by the Win32 UpdateResources() function, causing
     // subsequent sections to move (see https://crbug.com/827082).
     if (s == rsrcSec)
-      return 1;
-    return 0;
+      return {1, lastRank};
+    return {0, lastRank};
   };
   llvm::stable_sort(ctx.outputSections,
                     [&](const OutputSection *s, const OutputSection *t) {
@@ -2662,9 +2663,113 @@ void Writer::mergeSections() {
     ctx.pdataLast = pdataSec->chunks.back();
   }
 
+  // Group non-.bss merges by resolved destination section so explicitly merged
+  // sections are ordered lexicographically by their original section name,
+  // matching link.exe.
+  struct MergeGroup {
+    SmallVector<std::pair<OutputSection *, StringRef>, 4> lexSources;
+    SmallVector<std::pair<OutputSection *, StringRef>, 4> appendSources;
+  };
+  llvm::MapVector<StringRef, MergeGroup> groups;
+
   for (auto &p : ctx.config.merge) {
-    if (p.first != ".bss")
-      mergeSection(p);
+    if (p.first == ".bss" || p.first == p.second)
+      continue;
+    StringRef toSection = getMergeDestination(p.first, p.second);
+    OutputSection *from = findSection(p.first);
+    if (!from)
+      continue;
+    MergeGroup &g = groups[toSection];
+    if (ctx.config.explicitMerge.contains(p.first))
+      g.lexSources.push_back({from, p.first});
+    else
+      g.appendSources.push_back({from, p.first});
+  }
+
+  auto prepareMergedTls = [&](OutputSection *from, OutputSection *to) {
+    if (!to || from->chunks.empty())
+      return;
+    // Align the start of the merged TLS template to the maximum alignment of
+    // its chunks so template-relative (SECREL) offsets preserve every TLS
+    // variable's alignment after the loader copies the template into an
+    // aligned runtime block.
+    uint32_t maxAlign = 1;
+    for (Chunk *c : from->chunks)
+      maxAlign = std::max(maxAlign, c->getAlignment());
+    if (from->chunks.front()->getAlignment() < maxAlign)
+      from->chunks.front()->setAlignment(maxAlign);
+    ctx.mergedTlsChunks.insert(from->chunks.begin(), from->chunks.end());
+    ctx.tlsTemplateStart = from->chunks.front();
+    ctx.tlsTemplateSection =
+        make<OutputSection>(".tls", from->header.Characteristics);
+  };
+
+  for (auto &[toSection, g] : groups) {
+    OutputSection *to = findSection(toSection);
+    StringRef toOrigName = toSection;
+    if (!to) {
+      if (!g.lexSources.empty()) {
+        llvm::stable_sort(g.lexSources,
+                          [](const auto &a, const auto &b) {
+                            return a.second < b.second;
+                          });
+        to = g.lexSources.front().first;
+        toOrigName = g.lexSources.front().second;
+        g.lexSources.erase(g.lexSources.begin());
+      } else {
+        to = g.appendSources.front().first;
+        toOrigName = g.appendSources.front().second;
+        g.appendSources.erase(g.appendSources.begin());
+      }
+      to->name = toSection;
+    }
+
+    if (!g.lexSources.empty()) {
+      for (auto &[from, origName] : g.lexSources)
+        if (origName == ".tls")
+          prepareMergedTls(from, to);
+
+      SmallVector<std::pair<OutputSection *, StringRef>, 8> ordered;
+      ordered.push_back({to, toOrigName});
+      ordered.append(g.lexSources.begin(), g.lexSources.end());
+      llvm::stable_sort(ordered, [](const auto &a, const auto &b) {
+        return a.second < b.second;
+      });
+
+      std::vector<Chunk *> newChunks;
+      std::vector<PartialSection *> newContrib;
+      size_t totalChunks = 0, totalContrib = 0;
+      for (auto &[sec, origName] : ordered) {
+        totalChunks += sec->chunks.size();
+        totalContrib += sec->contribSections.size();
+      }
+      newChunks.reserve(totalChunks);
+      newContrib.reserve(totalContrib);
+      for (auto &[sec, origName] : ordered) {
+        newChunks.insert(newChunks.end(), sec->chunks.begin(),
+                         sec->chunks.end());
+        newContrib.insert(newContrib.end(), sec->contribSections.begin(),
+                          sec->contribSections.end());
+        if (sec != to) {
+          sec->chunks.clear();
+          sec->contribSections.clear();
+          if (sec->header.Characteristics & IMAGE_SCN_CNT_CODE) {
+            to->header.Characteristics |= IMAGE_SCN_CNT_CODE;
+            to->header.Characteristics &=
+                ~(IMAGE_SCN_CNT_INITIALIZED_DATA |
+                  IMAGE_SCN_CNT_UNINITIALIZED_DATA);
+          }
+        }
+      }
+      to->chunks = std::move(newChunks);
+      to->contribSections = std::move(newContrib);
+    }
+
+    for (auto &[from, origName] : g.appendSources) {
+      if (origName == ".tls")
+        prepareMergedTls(from, to);
+      to->merge(from);
+    }
   }
 
   // Because .bss contains all zeros, it should be merged at the end of
@@ -2803,6 +2908,15 @@ void Writer::assignAddresses() {
     }
     if (virtualSize > UINT32_MAX)
       Err(ctx) << "section larger than 4 GiB: " << sec->name;
+    // When SectionAlignment < pageSize (flat PE layout), match link.exe by
+    // writing the full aligned virtual size on disk for sections that carry
+    // code or initialized data, rather than stripping trailing merged .bss,
+    // while leaving purely uninitialized sections with zero raw data.
+    if (config->align < pageSize && virtualSize != 0 &&
+        (rawSize != 0 ||
+         (sec->header.Characteristics &
+          (IMAGE_SCN_CNT_CODE | IMAGE_SCN_CNT_INITIALIZED_DATA))))
+      rawSize = alignTo(virtualSize, config->fileAlign);
     sec->header.VirtualSize = virtualSize;
     sec->header.SizeOfRawData = rawSize;
     if (rawSize != 0)

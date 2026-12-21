@@ -253,6 +253,8 @@ struct Configuration {
 
   // Used for /merge:from=to (e.g. /merge:.rdata=.text)
   std::map<StringRef, StringRef> merge;
+  // Section names merged via explicit user /merge: options (CLI or .drectve).
+  llvm::StringSet<> explicitMerge;
 
   // Used for /discard-section:.name
   llvm::StringSet<> discardSection;
@@ -274,6 +276,8 @@ struct Configuration {
   std::map<StringRef, SectionAttributes> defSection;
   // Used for /sectionlayout: to layout sections in specified order.
   std::map<std::string, int> sectionOrder;
+  // Used for /last:<section> to move sections to the end of their rank group.
+  llvm::StringMap<uint32_t> lastSections;
 
   // Options for manifest files.
   ManifestKind manifest = Default;

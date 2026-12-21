@@ -43,7 +43,7 @@
 # CHECK-NEXT:   Section {
 # CHECK-NEXT:     Number: 3
 # CHECK-NEXT:     Name: .testx3 (2E 74 65 73 74 78 33 00)
-# CHECK-NEXT:     VirtualSize: 0x12
+# CHECK-NEXT:     VirtualSize: 0x18
 # CHECK-NEXT:     VirtualAddress: 0x3000
 # CHECK-NEXT:     RawDataSize: 0x200
 # CHECK-NEXT:     PointerToRawData: 0x800
@@ -60,7 +60,7 @@
 # CHECK-NEXT:   Section {
 # CHECK-NEXT:     Number: 4
 # CHECK-NEXT:     Name: .testx4 (2E 74 65 73 74 78 34 00)
-# CHECK-NEXT:     VirtualSize: 0x14
+# CHECK-NEXT:     VirtualSize: 0x18
 # CHECK-NEXT:     VirtualAddress: 0x4000
 # CHECK-NEXT:     RawDataSize: 0x200
 # CHECK-NEXT:     PointerToRawData: 0xA00
@@ -121,8 +121,13 @@
 # DISASM-NEXT: Disassembly of section .testx3:
 # DISASM-EMPTY:
 # DISASM-NEXT: 0000000180003000 <.testx3>:
-# DISASM-NEXT: 180003000: 48 c7 c0 03 00 00 00         movq    $0x3, %rax
-# DISASM-NEXT: 180003007: c3                           retq
+# DISASM-NEXT: 180003000: 02 00                        addb    (%rax), %al
+# DISASM-NEXT: 180003002: cc                           int3
+# DISASM-NEXT: 180003003: cc                           int3
+# DISASM-NEXT: 180003004: cc                           int3
+# DISASM-NEXT: 180003005: cc                           int3
+# DISASM-NEXT: 180003006: cc                           int3
+# DISASM-NEXT: 180003007: cc                           int3
 # DISASM-NEXT: 180003008: cc                           int3
 # DISASM-NEXT: 180003009: cc                           int3
 # DISASM-NEXT: 18000300a: cc                           int3
@@ -131,13 +136,18 @@
 # DISASM-NEXT: 18000300d: cc                           int3
 # DISASM-NEXT: 18000300e: cc                           int3
 # DISASM-NEXT: 18000300f: cc                           int3
-# DISASM-NEXT: 180003010: 02 00                        addb    (%rax), %al
+# DISASM-NEXT: 180003010: 48 c7 c0 03 00 00 00         movq    $0x3, %rax
+# DISASM-NEXT: 180003017: c3                           retq
 # DISASM-EMPTY:
 # DISASM-NEXT: Disassembly of section .testx4:
 # DISASM-EMPTY:
 # DISASM-NEXT: 0000000180004000 <.testx4>:
-# DISASM-NEXT: 180004000: 48 c7 c0 04 00 00 00         movq    $0x4, %rax
-# DISASM-NEXT: 180004007: c3                           retq
+# DISASM-NEXT: 180004000: 00 00                        addb    %al, (%rax)
+# DISASM-NEXT: 180004002: 00 00                        addb    %al, (%rax)
+# DISASM-NEXT: 180004004: cc                           int3
+# DISASM-NEXT: 180004005: cc                           int3
+# DISASM-NEXT: 180004006: cc                           int3
+# DISASM-NEXT: 180004007: cc                           int3
 # DISASM-NEXT: 180004008: cc                           int3
 # DISASM-NEXT: 180004009: cc                           int3
 # DISASM-NEXT: 18000400a: cc                           int3
@@ -146,8 +156,8 @@
 # DISASM-NEXT: 18000400d: cc                           int3
 # DISASM-NEXT: 18000400e: cc                           int3
 # DISASM-NEXT: 18000400f: cc                           int3
-# DISASM-NEXT: 180004010: 00 00                        addb    %al, (%rax)
-# DISASM-NEXT: 180004012: 00 00                        addb    %al, (%rax)
+# DISASM-NEXT: 180004010: 48 c7 c0 04 00 00 00         movq    $0x4, %rax
+# DISASM-NEXT: 180004017: c3                           retq
 
 
         .section .testx, "xr"

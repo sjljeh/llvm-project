@@ -5,12 +5,20 @@
 # RUN: llvm-pdbutil dump -symbols %t.pdb | FileCheck %s
 
 # Verify S_COFFGROUP records in the linker module are ordered by RVA rather
-# than section name: .rdata starts at offset 0 and merged .aaa follows it.
+# than section name:
+# - In .rdata, explicitly merged .aaa sorts before .rdata (matching link.exe).
+# - In .data, .data starts at offset 0 and merged .bss follows it even though
+#   '.bss' < '.data' alphabetically.
 # CHECK:      S_SECTION {{.*}} `.rdata`
-# CHECK:      S_COFFGROUP {{.*}} `.rdata`
-# CHECK-NEXT:   length = 4, addr = 0002:0000
 # CHECK:      S_COFFGROUP {{.*}} `.aaa`
-# CHECK-NEXT:   length = 4, addr = 0002:{{[0-9a-fA-F]+}}
+# CHECK-NEXT:   length = 4, addr = 0002:0000
+# CHECK:      S_COFFGROUP {{.*}} `.rdata`
+# CHECK-NEXT:   length = 4, addr = 0002:0004
+# CHECK:      S_SECTION {{.*}} `.data`
+# CHECK:      S_COFFGROUP {{.*}} `.data`
+# CHECK-NEXT:   length = 4, addr = 0003:0000
+# CHECK:      S_COFFGROUP {{.*}} `.bss`
+# CHECK-NEXT:   length = 4, addr = 0003:0004
 
 .text
 .globl main
@@ -22,3 +30,9 @@ main:
 
 .section .aaa,"dr"
   .long 0x55667788
+
+.data
+  .long 0x99aabbcc
+
+.bss
+  .zero 4

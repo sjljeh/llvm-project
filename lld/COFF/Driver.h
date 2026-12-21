@@ -243,7 +243,7 @@ private:
   void parseSubsystem(StringRef arg, WindowsSubsystem *sys, uint32_t *major,
                       uint32_t *minor, bool *gotVersion = nullptr);
 
-  void parseMerge(StringRef);
+  void parseMerge(StringRef, bool isExplicit = true);
   void parsePDBPageSize(StringRef);
   void parseSection(StringRef);
   void parseSectionLayout(StringRef);
