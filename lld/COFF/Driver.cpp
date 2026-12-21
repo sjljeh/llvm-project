@@ -1117,7 +1117,8 @@ uint64_t LinkerDriver::getDefaultImageBase() {
   if (ctx.config.is64())
     return (ctx.config.dll || (isEFI && !ctx.config.mingw)) ? 0x180000000
                                                             : 0x140000000;
-  return ctx.config.dll ? 0x10000000 : 0x400000;
+  return (ctx.config.dll || (isEFI && !ctx.config.mingw)) ? 0x10000000
+                                                          : 0x400000;
 }
 
 static std::string rewritePath(StringRef s) {

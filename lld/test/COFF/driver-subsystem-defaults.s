@@ -90,6 +90,15 @@
 # EFI:     Characteristics [ (0x0)
 # EFI-NEXT: ]
 
+# 3b. 32-bit /SUBSYSTEM:EFI_APPLICATION defaults ImageBase to 0x10000000 (matching link.exe).
+# RUN: lld-link /subsystem:efi_application /entry:main /nodefaultlib /safeseh:no /out:%t32.efi %t32.obj
+# RUN: llvm-readobj --file-headers %t32.efi | FileCheck %s --check-prefix=EFI32
+# EFI32:   Characteristics [
+# EFI32:     IMAGE_FILE_DLL
+# EFI32:   ]
+# EFI32:   ImageBase: 0x10000000
+# EFI32:   Subsystem: IMAGE_SUBSYSTEM_EFI_APPLICATION
+
 # 4. /SUBSYSTEM:EFI_ROM: FileAlignment=16 + EFI defaults.
 # RUN: lld-link /subsystem:efi_rom /entry:main /nodefaultlib /out:%t-rom.efi %t.obj
 # RUN: llvm-readobj --file-headers %t-rom.efi | FileCheck %s --check-prefix=EFIROM
