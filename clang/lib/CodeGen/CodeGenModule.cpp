@@ -1307,7 +1307,13 @@ void CodeGenModule::Release() {
   });
   if (getTriple().isOSBinFormatCOFF() && !Context.SectionInfos.empty()) {
     auto RefreshCOFFSectionFlags = [&](llvm::GlobalObject *GO) {
-      auto It = Context.SectionInfos.find(GO->getSection());
+      StringRef SecName = GO->getSection();
+      auto It = Context.SectionInfos.find(SecName);
+      if (It == Context.SectionInfos.end()) {
+        StringRef BaseSec = SecName.split('$').first;
+        if (BaseSec != SecName)
+          It = Context.SectionInfos.find(BaseSec);
+      }
       if (It == Context.SectionInfos.end())
         return;
       unsigned SectionFlags = It->second.SectionFlags;

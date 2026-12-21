@@ -3268,6 +3268,16 @@ void CodeGenFunction::startOutlinedSEHHelper(CodeGenFunction &ParentCGF,
   }
 
   CGM.SetInternalFunctionAttributes(GlobalDecl(), CurFn, FnInfo);
+  if (ParentCGF.CurFn && ParentCGF.CurFn->hasSection()) {
+    StringRef ParentSec = ParentCGF.CurFn->getSection();
+    if (Triple.isOSBinFormatCOFF()) {
+      SmallString<64> HelperSec(ParentSec.split('$').first);
+      HelperSec += "$x";
+      CurFn->setSection(HelperSec);
+    } else {
+      CurFn->setSection(ParentSec);
+    }
+  }
   for (const CodeGenFunction *P = &ParentCGF; P; P = P->ParentCGF) {
     if (P->isSEHTryScope()) {
       CurFn->addFnAttr(llvm::Attribute::NullPointerIsValid);
