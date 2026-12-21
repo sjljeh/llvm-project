@@ -1334,17 +1334,21 @@ bool X86TargetLowering::mayBeEmittedAsTailCall(const CallInst *CI) const {
   return true;
 }
 
-SDValue
-X86TargetLowering::LowerMemArgument(SDValue Chain, CallingConv::ID CallConv,
-                                    const SmallVectorImpl<ISD::InputArg> &Ins,
-                                    const SDLoc &dl, SelectionDAG &DAG,
-                                    const CCValAssign &VA,
-                                    MachineFrameInfo &MFI, unsigned i) const {
+SDValue X86TargetLowering::LowerMemArgument(
+    SDValue Chain, CallingConv::ID CallConv,
+    const SmallVectorImpl<ISD::InputArg> &Ins, const SDLoc &dl,
+    SelectionDAG &DAG, const CCValAssign &VA, MachineFrameInfo &MFI,
+    unsigned i, SmallVectorImpl<SDValue> *MemArgChains) const {
   // Create the nodes corresponding to a load from this parameter slot.
   ISD::ArgFlagsTy Flags = Ins[i].Flags;
-  bool AlwaysUseMutable = shouldGuaranteeTCO(
-      CallConv, DAG.getTarget().Options.GuaranteedTailCallOpt);
+  bool IsMSVarArg = DAG.getMachineFunction().getFunction().isVarArg() &&
+                    Subtarget.isTargetWindowsMSVC();
+  bool AlwaysUseMutable =
+      shouldGuaranteeTCO(CallConv,
+                         DAG.getTarget().Options.GuaranteedTailCallOpt) ||
+      IsMSVarArg;
   bool isImmutable = !AlwaysUseMutable && !Flags.isByVal();
+  bool isAliased = IsMSVarArg;
   EVT ValVT;
   MVT PtrVT = getPointerTy(DAG.getDataLayout());
 
@@ -1396,11 +1400,14 @@ X86TargetLowering::LowerMemArgument(SDValue Chain, CallingConv::ID CallConv,
       // load from our portion of it. This assumes that if the first part of an
       // argument is in memory, the rest will also be in memory.
       int FI = MFI.CreateFixedObject(ArgVT.getStoreSize(), VA.getLocMemOffset(),
-                                     /*IsImmutable=*/false);
+                                     /*IsImmutable=*/false, isAliased);
       PartAddr = DAG.getFrameIndex(FI, PtrVT);
-      return DAG.getLoad(
+      SDValue Val = DAG.getLoad(
           ValVT, dl, Chain, PartAddr,
           MachinePointerInfo::getFixedStack(DAG.getMachineFunction(), FI));
+      if (MemArgChains)
+        MemArgChains->push_back(Val.getValue(1));
+      return Val;
     }
 
     // This is not the first piece of an argument in memory. See if there is
@@ -1420,14 +1427,18 @@ X86TargetLowering::LowerMemArgument(SDValue Chain, CallingConv::ID CallConv,
       SDValue Addr =
           DAG.getNode(ISD::ADD, dl, PtrVT, DAG.getFrameIndex(FI, PtrVT),
                       DAG.getIntPtrConstant(Ins[i].PartOffset, dl));
-      return DAG.getLoad(ValVT, dl, Chain, Addr,
-                         MachinePointerInfo::getFixedStack(
-                             DAG.getMachineFunction(), FI, Ins[i].PartOffset));
+      SDValue Val = DAG.getLoad(
+          ValVT, dl, Chain, Addr,
+          MachinePointerInfo::getFixedStack(DAG.getMachineFunction(), FI,
+                                            Ins[i].PartOffset));
+      if (MemArgChains)
+        MemArgChains->push_back(Val.getValue(1));
+      return Val;
     }
   }
 
   int FI = MFI.CreateFixedObject(ValVT.getSizeInBits() / 8,
-                                 VA.getLocMemOffset(), isImmutable);
+                                 VA.getLocMemOffset(), isImmutable, isAliased);
 
   // Set SExt or ZExt flag.
   if (VA.getLocInfo() == CCValAssign::ZExt) {
@@ -1445,6 +1456,8 @@ X86TargetLowering::LowerMemArgument(SDValue Chain, CallingConv::ID CallConv,
       ValVT, dl, Chain, FIN,
       MachinePointerInfo::getFixedStack(DAG.getMachineFunction(), FI),
       Alignment);
+  if (MemArgChains)
+    MemArgChains->push_back(Val.getValue(1));
   return ExtendedInMem
              ? (VA.getValVT().isVector()
                     ? DAG.getNode(ISD::SCALAR_TO_VECTOR, dl, VA.getValVT(), Val)
@@ -1550,8 +1563,9 @@ void VarArgsLoweringHelper::createVarArgAreaAndStoreRegisters(
   // can skip this if there are no va_start calls.
   if (is64Bit() || (CallConv != CallingConv::X86_FastCall &&
                     CallConv != CallingConv::X86_ThisCall)) {
-    FuncInfo->setVarArgsFrameIndex(
-        FrameInfo.CreateFixedObject(1, StackSize, true));
+    bool IsMSVC = Subtarget.isTargetWindowsMSVC();
+    FuncInfo->setVarArgsFrameIndex(FrameInfo.CreateFixedObject(
+        1, StackSize, /*IsImmutable=*/!IsMSVC, /*isAliased=*/IsMSVC));
   }
 
   // 64-bit calling conventions support varargs and register parameters, so we
@@ -1571,8 +1585,9 @@ void VarArgsLoweringHelper::createVarArgAreaAndStoreRegisters(
       // Get to the caller-allocated home save location.  Add 8 to account
       // for the return address.
       int HomeOffset = FrameLowering.getOffsetOfLocalArea() + 8;
-      FuncInfo->setRegSaveFrameIndex(
-          FrameInfo.CreateFixedObject(1, NumIntRegs * 8 + HomeOffset, false));
+      FuncInfo->setRegSaveFrameIndex(FrameInfo.CreateFixedObject(
+          1, NumIntRegs * 8 + HomeOffset, /*IsImmutable=*/false,
+          /*isAliased=*/true));
       // Fixup to set vararg frame on shadow area (4 x i64).
       if (NumIntRegs < 4)
         FuncInfo->setVarArgsFrameIndex(FuncInfo->getRegSaveFrameIndex());
@@ -1766,6 +1781,8 @@ SDValue X86TargetLowering::LowerFormalArguments(
          "Argument Location list must be sorted before lowering");
 
   SDValue ArgValue;
+  SmallVector<SDValue, 8> MemArgChains;
+  bool TrackMemArgChains = IsVarArg && Subtarget.isTargetWindowsMSVC();
   for (unsigned I = 0, InsIndex = 0, E = ArgLocs.size(); I != E;
        ++I, ++InsIndex) {
     assert(InsIndex < Ins.size() && "Invalid Ins index");
@@ -1854,8 +1871,9 @@ SDValue X86TargetLowering::LowerFormalArguments(
       }
     } else {
       assert(VA.isMemLoc());
-      ArgValue =
-          LowerMemArgument(Chain, CallConv, Ins, dl, DAG, VA, MFI, InsIndex);
+      ArgValue = LowerMemArgument(
+          Chain, CallConv, Ins, dl, DAG, VA, MFI, InsIndex,
+          TrackMemArgChains ? &MemArgChains : nullptr);
     }
 
     // If value is passed via pointer - do a load.
@@ -1866,6 +1884,11 @@ SDValue X86TargetLowering::LowerFormalArguments(
     }
 
     InVals.push_back(ArgValue);
+  }
+
+  if (!MemArgChains.empty()) {
+    MemArgChains.push_back(Chain);
+    Chain = DAG.getNode(ISD::TokenFactor, dl, MVT::Other, MemArgChains);
   }
 
   for (unsigned I = 0, E = Ins.size(); I != E; ++I) {

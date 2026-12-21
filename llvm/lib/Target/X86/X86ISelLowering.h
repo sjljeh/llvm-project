@@ -790,7 +790,9 @@ namespace llvm {
                              const SmallVectorImpl<ISD::InputArg> &ArgInfo,
                              const SDLoc &dl, SelectionDAG &DAG,
                              const CCValAssign &VA, MachineFrameInfo &MFI,
-                             unsigned i) const;
+                             unsigned i,
+                             SmallVectorImpl<SDValue> *MemArgChains = nullptr)
+        const;
     SDValue LowerMemOpCallTo(SDValue Chain, SDValue StackPtr, SDValue Arg,
                              const SDLoc &dl, SelectionDAG &DAG,
                              const CCValAssign &VA,
