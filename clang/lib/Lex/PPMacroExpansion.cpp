@@ -395,10 +395,23 @@ void Preprocessor::RegisterBuiltinMacros() {
 static bool isTrivialSingleTokenExpansion(const MacroInfo *MI,
                                           const IdentifierInfo *MacroIdent,
                                           Preprocessor &PP) {
-  IdentifierInfo *II = MI->tokens().front().getIdentifierInfo();
+  const Token &Tok = MI->tokens().front();
+  IdentifierInfo *II = Tok.getIdentifierInfo();
 
-  // If the token isn't an identifier, it's always literally expanded.
-  if (!II) return true;
+  // If the token isn't an identifier, it's always literally expanded, except in
+  // MSVC traditional preprocessor mode where a string/char literal ud-suffix
+  // may name a macro parameter or active macro.
+  if (!II) {
+    if (Tok.hasUDSuffix() && PP.getLangOpts().MSVCCompat &&
+        !PP.getLangOpts().MSVCConformingPreprocessor &&
+        PP.getLangOpts().CPlusPlus11 &&
+        (tok::isStringLiteral(Tok.getKind()) ||
+         Tok.isOneOf(tok::char_constant, tok::wide_char_constant,
+                     tok::utf8_char_constant, tok::utf16_char_constant,
+                     tok::utf32_char_constant)))
+      return false;
+    return true;
+  }
 
   // If the information about this identifier is out of date, update it from
   // the external source.

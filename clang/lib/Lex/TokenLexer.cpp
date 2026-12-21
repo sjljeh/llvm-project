@@ -34,6 +34,36 @@
 
 using namespace clang;
 
+/// In MSVC traditional preprocessor mode (-fms-compatibility without
+/// /Zc:preprocessor), C++11 user-defined literal suffixes on string and
+/// character literals inside macro replacement lists are still subject to
+/// macro parameter substitution and macro expansion (e.g. `"prefix:"MACRO(x)`).
+/// Split \p Tok into its literal prefix (up to and including the closing quote)
+/// and its ud-suffix identifier text.
+static bool splitMSVCMacroUDSuffix(const Token &Tok, Preprocessor &PP,
+                                   SmallVectorImpl<char> &SpellingBuf,
+                                   StringRef &LiteralPart,
+                                   StringRef &SuffixPart) {
+  if (!Tok.hasUDSuffix())
+    return false;
+  char Quote;
+  if (tok::isStringLiteral(Tok.getKind()))
+    Quote = '"';
+  else if (Tok.isOneOf(tok::char_constant, tok::wide_char_constant,
+                       tok::utf8_char_constant, tok::utf16_char_constant,
+                       tok::utf32_char_constant))
+    Quote = '\'';
+  else
+    return false;
+  StringRef Spelling = PP.getSpelling(Tok, SpellingBuf);
+  size_t QuotePos = Spelling.rfind(Quote);
+  if (QuotePos == StringRef::npos || QuotePos + 1 >= Spelling.size())
+    return false;
+  LiteralPart = Spelling.substr(0, QuotePos + 1);
+  SuffixPart = Spelling.substr(QuotePos + 1);
+  return true;
+}
+
 /// Create a TokenLexer for the specified macro with the specified actual
 /// arguments.  Note that this ctor takes ownership of the ActualArgs pointer.
 void TokenLexer::Init(Token &Tok, SourceLocation ELEnd, MacroInfo *MI,
@@ -430,6 +460,38 @@ void TokenLexer::ExpandFunctionArguments() {
     // output buffer.
     IdentifierInfo *II = CurTok.getIdentifierInfo();
     int ArgNo = II ? Macro->getParameterNum(II) : -1;
+    if (ArgNo == -1 && PP.getLangOpts().MSVCCompat &&
+        !PP.getLangOpts().MSVCConformingPreprocessor &&
+        PP.getLangOpts().CPlusPlus11 && CurTok.hasUDSuffix()) {
+      SmallString<64> SpellingBuf;
+      StringRef LiteralPart, SuffixPart;
+      if (splitMSVCMacroUDSuffix(CurTok, PP, SpellingBuf, LiteralPart,
+                                 SuffixPart)) {
+        IdentifierInfo *SuffixII = PP.getIdentifierInfo(SuffixPart);
+        int SuffixArgNo = Macro->getParameterNum(SuffixII);
+        if (SuffixArgNo != -1) {
+          Token LitTok;
+          LitTok.startToken();
+          LitTok.setKind(CurTok.getKind());
+          LitTok.setFlagValue(Token::StartOfLine, CurTok.isAtStartOfLine());
+          LitTok.setFlagValue(Token::LeadingSpace,
+                              NextTokGetsSpace || CurTok.hasLeadingSpace());
+          if (PasteBefore && !NonEmptyPasteBefore)
+            LitTok.clearFlag(Token::LeadingSpace);
+          SourceLocation LitLoc =
+              ExpandLocStart.isValid()
+                  ? getExpansionLocForMacroDefLoc(CurTok.getLocation())
+                  : CurTok.getLocation();
+          PP.CreateString(LiteralPart, LitTok, LitLoc, LitLoc);
+          ResultToks.push_back(LitTok);
+          NextTokGetsSpace = false;
+          PasteBefore = false;
+          NonEmptyPasteBefore = false;
+          II = SuffixII;
+          ArgNo = SuffixArgNo;
+        }
+      }
+    }
     if (ArgNo == -1) {
       // This isn't an argument, just add it.
       ResultToks.push_back(CurTok);
@@ -743,6 +805,45 @@ bool TokenLexer::Lex(Token &Tok) {
   }
   AtStartOfLine = false;
   HasLeadingSpace = false;
+
+  // In MSVC traditional preprocessor mode (-fms-compatibility without
+  // /Zc:preprocessor), a string or character literal with a ud-suffix inside
+  // macro expansion still expands the suffix when it names an active macro.
+  if (!DisableMacroExpansion && !IsReinject && PP.getLangOpts().MSVCCompat &&
+      !PP.getLangOpts().MSVCConformingPreprocessor &&
+      PP.getLangOpts().CPlusPlus11 && Tok.hasUDSuffix()) {
+    SmallString<64> SpellingBuf;
+    StringRef LiteralPart, SuffixPart;
+    if (splitMSVCMacroUDSuffix(Tok, PP, SpellingBuf, LiteralPart, SuffixPart)) {
+      IdentifierInfo *SuffixII = PP.getIdentifierInfo(SuffixPart);
+      MacroDefinition MD = PP.getMacroDefinition(SuffixII);
+      MacroInfo *SuffixMI = MD.getMacroInfo();
+      if (SuffixMI && SuffixMI->isEnabled() &&
+          (!SuffixMI->isFunctionLike() ||
+           PP.isNextPPTokenOneOf(tok::l_paren))) {
+        SourceLocation TokLoc = Tok.getLocation();
+        tok::TokenKind OrigKind = Tok.getKind();
+        bool OrigSOL = Tok.isAtStartOfLine();
+        bool OrigSpace = Tok.hasLeadingSpace();
+
+        Tok.startToken();
+        Tok.setKind(OrigKind);
+        Tok.setFlagValue(Token::StartOfLine, OrigSOL);
+        Tok.setFlagValue(Token::LeadingSpace, OrigSpace);
+        PP.CreateString(LiteralPart, Tok, TokLoc, TokLoc);
+
+        auto IdentTok = std::make_unique<Token[]>(1);
+        IdentTok[0].startToken();
+        IdentTok[0].setKind(tok::raw_identifier);
+        PP.CreateString(SuffixPart, IdentTok[0], TokLoc, TokLoc);
+        IdentTok[0].setIdentifierInfo(SuffixII);
+        IdentTok[0].setKind(SuffixII->getTokenID());
+        PP.EnterTokenStream(std::move(IdentTok), 1,
+                            TokenStreamMode::AllowMacroExpansion);
+        return true;
+      }
+    }
+  }
 
   // Handle recursive expansion!
   if (!Tok.isAnnotation() && Tok.getIdentifierInfo() != nullptr &&
