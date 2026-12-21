@@ -2521,10 +2521,12 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
 
     if (SEHFrameOffset)
       addRegOffset(BuildMI(MBB, MBBI, DL, TII.get(X86::LEA64r), FramePtr),
-                   SPOrEstablisher, SEHFrameOffset);
+                   SPOrEstablisher, SEHFrameOffset)
+          .setMIFlag(MachineInstr::FrameSetup);
     else
       BuildMI(MBB, MBBI, DL, TII.get(X86::MOV64rr), FramePtr)
-          .addReg(SPOrEstablisher);
+          .addReg(SPOrEstablisher)
+          .setMIFlag(MachineInstr::FrameSetup);
 
     if (!IsFunclet)
       EmitSEHAfter(EmitSEHSetFrame);
