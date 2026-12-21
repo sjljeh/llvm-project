@@ -20,6 +20,12 @@ MODULE_PASS("ia64-asm-printer-begin", IA64AsmPrinterBeginPass())
 MODULE_PASS("ia64-asm-printer-end", IA64AsmPrinterEndPass())
 #undef MODULE_PASS
 
+#ifndef FUNCTION_PASS
+#define FUNCTION_PASS(NAME, CREATE_PASS)
+#endif
+FUNCTION_PASS("ia64-simd-opt", IA64SIMDOptPass())
+#undef FUNCTION_PASS
+
 #ifndef MACHINE_FUNCTION_PASS
 #define MACHINE_FUNCTION_PASS(NAME, CREATE_PASS)
 #endif

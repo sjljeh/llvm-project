@@ -1780,7 +1780,10 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
       return llvm::any_of(B, [](const MachineInstr &I) { return I.isCall(); });
     });
     unsigned MaxAllowedSor =
-        (!HasCalls && NonLoopGRs <= 40) ? 40U : IA64MaxRotGRs.getValue();
+        IA64MaxRotGRs.getNumOccurrences() > 0
+            ? IA64MaxRotGRs.getValue()
+            : ((!HasCalls && NonLoopGRs <= 40) ? 40U
+                                               : IA64MaxRotGRs.getValue());
     if (EffectiveSor > MaxAllowedSor)
       return Plan;
     if (EffectiveSor > 0 && EffectiveSor + NonLoopGRs > 80)

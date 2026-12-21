@@ -36,6 +36,9 @@ def CC_IA64 : CallingConv<[
   // Promote sub-64-bit integer arguments to 64 bits.
   CCIfType<[i1, i8, i16, i32], CCPromoteToType<i64>>,
 
+  // 64-bit packed integer SIMD vectors pass in a single GR parameter slot.
+  CCIfType<[v8i8, v4i16, v2i32], CCBitConvertToType<i64>>,
+
   // 16-byte aligned integer / split i128 arguments must start on an even
   // parameter slot (R32, R34, R36, R38) or a 16-byte aligned stack slot.
   CCIfType<[i64], CCCustom<"CC_IA64_AlignEvenSlot">>,
@@ -62,6 +65,9 @@ def CC_IA64 : CallingConv<[
 def RetCC_IA64 : CallingConv<[
   // Promote sub-64-bit integer returns to 64 bits.
   CCIfType<[i1, i8, i16, i32], CCPromoteToType<i64>>,
+
+  // 64-bit packed integer SIMD vectors return in R8..R11.
+  CCIfType<[v8i8, v4i16, v2i32], CCBitConvertToType<i64>>,
 
   // Integer and non-HFA aggregate returns up to 32 bytes in R8..R11.
   CCIfType<[i64], CCAssignToReg<[R8, R9, R10, R11]>>,

@@ -50,6 +50,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeIA64Target() {
 
   PassRegistry &PR = *PassRegistry::getPassRegistry();
   initializeIA64AsmPrinterPass(PR);
+  initializeIA64SIMDOptLegacyPassPass(PR);
   initializeIA64DAGToDAGISelLegacyPass(PR);
   initializeIA64OptExtLegacyPass(PR);
   initializeIA64PostIncFoldLegacyPass(PR);
@@ -145,6 +146,8 @@ public:
 
   void addIRPasses() override {
     addPass(createAtomicExpandLegacyPass());
+    if (getOptLevel() != CodeGenOptLevel::None)
+      addPass(createIA64SIMDOptPass());
     TargetPassConfig::addIRPasses();
   }
 

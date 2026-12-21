@@ -265,7 +265,7 @@ def PSR_UM : IA64SpecReg<"psr.um">;
 // gp, sp, ar.unat, priunat, pr] + 8 call outputs so sof <= 80 + 1 + 7 + 8 = 96
 // is architecturally guaranteed), and virtual OUT0..OUT7 (rewritten to
 // physical r(32 + sol + k) by IA64RSEFrameFinalizer).
-def GR : RegisterClass<"IA64", [i64], 64,
+def GR : RegisterClass<"IA64", [i64, v8i8, v4i16, v2i32], 64,
                        (add (sequence "R%u", 14, 31),
                             R2, R3,
                             R8, R9, R10, R11,

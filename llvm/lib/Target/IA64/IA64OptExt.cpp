@@ -766,15 +766,17 @@ static bool isCmp4Opcode(unsigned Opc) {
 
 static uint8_t getRegDemandedBits(
     Register Reg, const MachineRegisterInfo &MRI,
-    SmallPtrSetImpl<const MachineInstr *> &Visited, unsigned Depth,
-    unsigned &Budget, SmallVectorImpl<MachineInstr *> &TouchedMIs);
+    SmallVectorImpl<std::pair<const MachineInstr *, bool>> &ActiveStack,
+    unsigned Depth, unsigned &Budget,
+    SmallVectorImpl<MachineInstr *> &TouchedMIs);
 
 /// Return the maximum number of low bits (1..64) demanded by operand \p OpIdx
 /// of \p UseMI (returns 64 conservatively for all other operands/instructions).
 static uint8_t getOperandDemandedBits(
     MachineInstr &UseMI, unsigned OpIdx, const MachineRegisterInfo &MRI,
-    SmallPtrSetImpl<const MachineInstr *> &Visited, unsigned Depth,
-    unsigned &Budget, SmallVectorImpl<MachineInstr *> &TouchedMIs) {
+    SmallVectorImpl<std::pair<const MachineInstr *, bool>> &ActiveStack,
+    unsigned Depth, unsigned &Budget,
+    SmallVectorImpl<MachineInstr *> &TouchedMIs) {
   unsigned Opc = UseMI.getOpcode();
   switch (Opc) {
   case IA64::ST1:
@@ -896,8 +898,14 @@ static uint8_t getOperandDemandedBits(
 
   // Low-bit-preserving ops: bit k of the output depends only on bits <= k of
   // the relevant value operand(s). Propagate demanded width with a tight bound.
-  if (Depth >= 3 || Budget == 0 || UseMI.getNumOperands() < 2)
+  if (Depth >= 8 || Budget == 0 || UseMI.getNumOperands() < 2)
     return 64;
+  auto lookupActiveCycle = [&](const MachineInstr *MI) -> int {
+    for (unsigned I = 0, E = ActiveStack.size(); I < E; ++I)
+      if (ActiveStack[I].first == MI)
+        return static_cast<int>(I);
+    return -1;
+  };
   bool IsBitPreservingOp = false;
   switch (Opc) {
   case TargetOpcode::COPY:
@@ -937,11 +945,13 @@ static uint8_t getOperandDemandedBits(
     if ((OpIdx == 1 || OpIdx == 2) && isUnpredicated(UseMI)) {
       const MachineOperand &DstOp = UseMI.getOperand(0);
       if (DstOp.isReg() && DstOp.isDef() && DstOp.getReg().isVirtual() &&
-          DstOp.getSubReg() == 0 && Visited.insert(&UseMI).second) {
+          DstOp.getSubReg() == 0 && lookupActiveCycle(&UseMI) < 0) {
         --Budget;
         TouchedMIs.push_back(&UseMI);
-        uint8_t OutD = getRegDemandedBits(DstOp.getReg(), MRI, Visited,
+        ActiveStack.push_back({&UseMI, false});
+        uint8_t OutD = getRegDemandedBits(DstOp.getReg(), MRI, ActiveStack,
                                           Depth + 1, Budget, TouchedMIs);
+        ActiveStack.pop_back();
         if (OutD == 0)
           return 0;
         if (OutD <= 32)
@@ -955,11 +965,13 @@ static uint8_t getOperandDemandedBits(
     if ((OpIdx == 1 || OpIdx == 2) && isUnpredicated(UseMI)) {
       const MachineOperand &DstOp = UseMI.getOperand(0);
       if (DstOp.isReg() && DstOp.isDef() && DstOp.getReg().isVirtual() &&
-          DstOp.getSubReg() == 0 && Visited.insert(&UseMI).second) {
+          DstOp.getSubReg() == 0 && lookupActiveCycle(&UseMI) < 0) {
         --Budget;
         TouchedMIs.push_back(&UseMI);
-        uint8_t OutD = getRegDemandedBits(DstOp.getReg(), MRI, Visited,
+        ActiveStack.push_back({&UseMI, false});
+        uint8_t OutD = getRegDemandedBits(DstOp.getReg(), MRI, ActiveStack,
                                           Depth + 1, Budget, TouchedMIs);
+        ActiveStack.pop_back();
         if (OutD == 0)
           return 0;
         if (OutD <= 16)
@@ -983,11 +995,22 @@ static uint8_t getOperandDemandedBits(
             return 0;
           const MachineOperand &DstOp = UseMI.getOperand(0);
           if (DstOp.isReg() && DstOp.isDef() && DstOp.getReg().isVirtual() &&
-              DstOp.getSubReg() == 0 && Visited.insert(&UseMI).second) {
+              DstOp.getSubReg() == 0) {
+            int CycPos = lookupActiveCycle(&UseMI);
+            if (CycPos >= 0) {
+              for (unsigned K = static_cast<unsigned>(CycPos),
+                            E = ActiveStack.size();
+                   K < E; ++K)
+                if (!ActiveStack[K].second)
+                  return 64;
+              return 0;
+            }
             --Budget;
             TouchedMIs.push_back(&UseMI);
-            uint8_t OutD = getRegDemandedBits(DstOp.getReg(), MRI, Visited,
+            ActiveStack.push_back({&UseMI, true});
+            uint8_t OutD = getRegDemandedBits(DstOp.getReg(), MRI, ActiveStack,
                                               Depth + 1, Budget, TouchedMIs);
+            ActiveStack.pop_back();
             return std::min(Cap, OutD);
           }
           return Cap;
@@ -1006,27 +1029,36 @@ static uint8_t getOperandDemandedBits(
   if (!DstOp.isReg() || !DstOp.isDef() || !DstOp.getReg().isVirtual() ||
       DstOp.getSubReg() != 0)
     return 64;
-  if (!Visited.insert(&UseMI).second)
-    return 64;
+  // A cycle consisting solely of low-bit-preserving operations (e.g., an
+  // accumulator ADD -> PHI -> ADD) adds no new bit demand beyond its exits.
+  if (int CycPos = lookupActiveCycle(&UseMI); CycPos >= 0) {
+    for (unsigned K = static_cast<unsigned>(CycPos), E = ActiveStack.size();
+         K < E; ++K)
+      if (!ActiveStack[K].second)
+        return 64;
+    return 0;
+  }
   --Budget;
   TouchedMIs.push_back(&UseMI);
-  return getRegDemandedBits(DstOp.getReg(), MRI, Visited, Depth + 1, Budget,
-                            TouchedMIs);
+  ActiveStack.push_back({&UseMI, true});
+  uint8_t Res = getRegDemandedBits(DstOp.getReg(), MRI, ActiveStack, Depth + 1,
+                                   Budget, TouchedMIs);
+  ActiveStack.pop_back();
+  return Res;
 }
 
 static uint8_t getRegDemandedBits(
     Register Reg, const MachineRegisterInfo &MRI,
-    SmallPtrSetImpl<const MachineInstr *> &Visited, unsigned Depth,
-    unsigned &Budget, SmallVectorImpl<MachineInstr *> &TouchedMIs) {
+    SmallVectorImpl<std::pair<const MachineInstr *, bool>> &ActiveStack,
+    unsigned Depth, unsigned &Budget,
+    SmallVectorImpl<MachineInstr *> &TouchedMIs) {
   uint8_t MaxDemanded = 0;
   for (const MachineOperand &MO : MRI.use_nodbg_operands(Reg)) {
     if (MO.isUndef() || MO.getSubReg() != 0)
       return 64;
     MachineInstr &UseMI = *const_cast<MachineInstr *>(MO.getParent());
     unsigned OpIdx = UseMI.getOperandNo(&MO);
-    SmallPtrSet<const MachineInstr *, 8> BranchVisited(Visited.begin(),
-                                                       Visited.end());
-    uint8_t D = getOperandDemandedBits(UseMI, OpIdx, MRI, BranchVisited, Depth,
+    uint8_t D = getOperandDemandedBits(UseMI, OpIdx, MRI, ActiveStack, Depth,
                                        Budget, TouchedMIs);
     if (D >= 64)
       return 64;
@@ -1484,12 +1516,12 @@ static bool foldSignBitSxtComparesToTbit(MachineFunction &MF,
               OtherMatch.ValReg == DefDstReg)
             continue;
           if (ExtWidth != 0) {
-            SmallPtrSet<const MachineInstr *, 8> Vis;
+            SmallVector<std::pair<const MachineInstr *, bool>, 8> ActiveStack;
             unsigned Budget = 32;
             SmallVector<MachineInstr *, 4> Touched;
             unsigned UIdx = UseMI.getOperandNo(&UMO);
             if (getOperandDemandedBits(const_cast<MachineInstr &>(UseMI), UIdx,
-                                       MRI, Vis, 0, Budget, Touched) <=
+                                       MRI, ActiveStack, 0, Budget, Touched) <=
                 ExtWidth)
               continue;
           }
@@ -1579,11 +1611,11 @@ static bool eliminateDemandedDeadExts(MachineFunction &MF,
         if (MRI.use_nodbg_empty(DstReg))
           continue;
 
-        SmallPtrSet<const MachineInstr *, 8> Visited;
+        SmallVector<std::pair<const MachineInstr *, bool>, 8> ActiveStack;
         unsigned Budget = 64;
         SmallVector<MachineInstr *, 8> TouchedMIs;
-        if (getRegDemandedBits(DstReg, MRI, Visited, 0, Budget, TouchedMIs) >
-            Ext.Width)
+        if (getRegDemandedBits(DstReg, MRI, ActiveStack, 0, Budget,
+                               TouchedMIs) > Ext.Width)
           continue;
         if (!MRI.constrainRegClass(SrcReg, MRI.getRegClass(DstReg)))
           continue;

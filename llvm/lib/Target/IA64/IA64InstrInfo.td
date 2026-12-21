@@ -810,12 +810,14 @@ def SHR_U     : FmtI_Op7_RR<1, 0b00, 1, 0b00, 0b00, "shr.u $r1 = $r3, $r2">;
 def SHR       : FmtI_Op7_RR<1, 0b00, 1, 0b00, 0b10, "shr $r1 = $r3, $r2">;
 def SHL       : FmtI_Op7_RR<1, 0b00, 1, 0b01, 0b00, "shl $r1 = $r2, $r3">;
 
-def PSHR2_U   : FmtI_Op7_RR<0, 0b00, 1, 0b00, 0b00, "pshr2.u $r1 = $r3, $r2">;
-def PSHR2     : FmtI_Op7_RR<0, 0b00, 1, 0b00, 0b10, "pshr2 $r1 = $r3, $r2">;
-def PSHL2     : FmtI_Op7_RR<0, 0b00, 1, 0b01, 0b00, "pshl2 $r1 = $r2, $r3">;
-def PSHR4_U   : FmtI_Op7_RR<1, 0b00, 0, 0b00, 0b00, "pshr4.u $r1 = $r3, $r2">;
-def PSHR4     : FmtI_Op7_RR<1, 0b00, 0, 0b00, 0b10, "pshr4 $r1 = $r3, $r2">;
-def PSHL4     : FmtI_Op7_RR<1, 0b00, 0, 0b01, 0b00, "pshl4 $r1 = $r2, $r3">;
+let SchedRW = [WriteMMI, ReadMM, ReadMM] in {
+  def PSHR2_U   : FmtI_Op7_RR<0, 0b00, 1, 0b00, 0b00, "pshr2.u $r1 = $r3, $r2">;
+  def PSHR2     : FmtI_Op7_RR<0, 0b00, 1, 0b00, 0b10, "pshr2 $r1 = $r3, $r2">;
+  def PSHL2     : FmtI_Op7_RR<0, 0b00, 1, 0b01, 0b00, "pshl2 $r1 = $r2, $r3">;
+  def PSHR4_U   : FmtI_Op7_RR<1, 0b00, 0, 0b00, 0b00, "pshr4.u $r1 = $r3, $r2">;
+  def PSHR4     : FmtI_Op7_RR<1, 0b00, 0, 0b00, 0b10, "pshr4 $r1 = $r3, $r2">;
+  def PSHL4     : FmtI_Op7_RR<1, 0b00, 0, 0b01, 0b00, "pshl4 $r1 = $r2, $r3">;
+}
 
 // Fixed-count Parallel Multimedia Shifts (Formats I6, I8).
 def PSHR2_U_IMM : FmtI6<0, 1, 0b01, "pshr2.u $r1 = $r3, $count5">;
@@ -825,39 +827,44 @@ def PSHR4_IMM   : FmtI6<1, 0, 0b11, "pshr4 $r1 = $r3, $count5">;
 def PSHL2_IMM   : FmtI8<0, 1, "pshl2 $r1 = $r2, $count5">;
 def PSHL4_IMM   : FmtI8<1, 0, "pshl4 $r1 = $r2, $count5">;
 
-def PMIN1_U   : FmtI_Op7_RR<0, 0b10, 0, 0b00, 0b01, "pmin1.u $r1 = $r2, $r3">;
-def PMAX1_U   : FmtI_Op7_RR<0, 0b10, 0, 0b01, 0b01, "pmax1.u $r1 = $r2, $r3">;
-def PSAD1     : FmtI_Op7_RR<0, 0b10, 0, 0b10, 0b11, "psad1 $r1 = $r2, $r3">;
-def PMIN2     : FmtI_Op7_RR<0, 0b10, 1, 0b00, 0b11, "pmin2 $r1 = $r2, $r3">;
-def PMAX2     : FmtI_Op7_RR<0, 0b10, 1, 0b01, 0b11, "pmax2 $r1 = $r2, $r3">;
+let SchedRW = [WriteMMI, ReadMM, ReadMM] in {
+  def PMIN1_U   : FmtI_Op7_RR<0, 0b10, 0, 0b00, 0b01, "pmin1.u $r1 = $r2, $r3">;
+  def PMAX1_U   : FmtI_Op7_RR<0, 0b10, 0, 0b01, 0b01, "pmax1.u $r1 = $r2, $r3">;
+  def PSAD1     : FmtI_Op7_RR<0, 0b10, 0, 0b10, 0b11, "psad1 $r1 = $r2, $r3">;
+  def PMIN2     : FmtI_Op7_RR<0, 0b10, 1, 0b00, 0b11, "pmin2 $r1 = $r2, $r3">;
+  def PMAX2     : FmtI_Op7_RR<0, 0b10, 1, 0b01, 0b11, "pmax2 $r1 = $r2, $r3">;
+}
 
 def POPCNT    : FmtI9<"popcnt $r1 = $r3", 0b10>;
 def CLZ       : FmtI9<"clz $r1 = $r3",    0b11>;
 
-let SchedRW = [WriteMul] in {
+let SchedRW = [WriteMul, ReadMM, ReadMM] in {
   def MPY4    : FmtI_Op7_RR<1, 0b00, 0, 0b10, 0b01, "mpy4 $r1 = $r2, $r3">;
   def MPYSHL4 : FmtI_Op7_RR<1, 0b00, 0, 0b10, 0b11, "mpyshl4 $r1 = $r2, $r3">;
 }
 
-def PACK2_USS : FmtI_Op7_RR<0, 0b10, 1, 0b00, 0b00, "pack2.uss $r1 = $r2, $r3">;
-def PACK2_SSS : FmtI_Op7_RR<0, 0b10, 1, 0b00, 0b10, "pack2.sss $r1 = $r2, $r3">;
-def PACK4_SSS : FmtI_Op7_RR<1, 0b10, 0, 0b00, 0b10, "pack4.sss $r1 = $r2, $r3">;
+let SchedRW = [WriteMMI, ReadMM, ReadMM] in {
+  def PACK2_USS : FmtI_Op7_RR<0, 0b10, 1, 0b00, 0b00, "pack2.uss $r1 = $r2, $r3">;
+  def PACK2_SSS : FmtI_Op7_RR<0, 0b10, 1, 0b00, 0b10, "pack2.sss $r1 = $r2, $r3">;
+  def PACK4_SSS : FmtI_Op7_RR<1, 0b10, 0, 0b00, 0b10, "pack4.sss $r1 = $r2, $r3">;
 
-def UNPACK1_H : FmtI_Op7_RR<0, 0b10, 0, 0b01, 0b00, "unpack1.h $r1 = $r2, $r3">;
-def UNPACK1_L : FmtI_Op7_RR<0, 0b10, 0, 0b01, 0b10, "unpack1.l $r1 = $r2, $r3">;
-def UNPACK2_H : FmtI_Op7_RR<0, 0b10, 1, 0b01, 0b00, "unpack2.h $r1 = $r2, $r3">;
-def UNPACK2_L : FmtI_Op7_RR<0, 0b10, 1, 0b01, 0b10, "unpack2.l $r1 = $r2, $r3">;
-def UNPACK4_H : FmtI_Op7_RR<1, 0b10, 0, 0b01, 0b00, "unpack4.h $r1 = $r2, $r3">;
-def UNPACK4_L : FmtI_Op7_RR<1, 0b10, 0, 0b01, 0b10, "unpack4.l $r1 = $r2, $r3">;
+  def UNPACK1_H : FmtI_Op7_RR<0, 0b10, 0, 0b01, 0b00, "unpack1.h $r1 = $r2, $r3">;
+  def UNPACK1_L : FmtI_Op7_RR<0, 0b10, 0, 0b01, 0b10, "unpack1.l $r1 = $r2, $r3">;
+  def UNPACK2_H : FmtI_Op7_RR<0, 0b10, 1, 0b01, 0b00, "unpack2.h $r1 = $r2, $r3">;
+  def UNPACK2_L : FmtI_Op7_RR<0, 0b10, 1, 0b01, 0b10, "unpack2.l $r1 = $r2, $r3">;
+  def UNPACK4_H : FmtI_Op7_RR<1, 0b10, 0, 0b01, 0b00, "unpack4.h $r1 = $r2, $r3">;
+  def UNPACK4_L : FmtI_Op7_RR<1, 0b10, 0, 0b01, 0b10, "unpack4.l $r1 = $r2, $r3">;
 
-def MIX1_R    : FmtI_Op7_RR<0, 0b10, 0, 0b10, 0b00, "mix1.r $r1 = $r2, $r3">;
-def MIX1_L    : FmtI_Op7_RR<0, 0b10, 0, 0b10, 0b10, "mix1.l $r1 = $r2, $r3">;
-def MIX2_R    : FmtI_Op7_RR<0, 0b10, 1, 0b10, 0b00, "mix2.r $r1 = $r2, $r3">;
-def MIX2_L    : FmtI_Op7_RR<0, 0b10, 1, 0b10, 0b10, "mix2.l $r1 = $r2, $r3">;
-def MIX4_R    : FmtI_Op7_RR<1, 0b10, 0, 0b10, 0b00, "mix4.r $r1 = $r2, $r3">;
-def MIX4_L    : FmtI_Op7_RR<1, 0b10, 0, 0b10, 0b10, "mix4.l $r1 = $r2, $r3">;
+  def MIX1_R    : FmtI_Op7_RR<0, 0b10, 0, 0b10, 0b00, "mix1.r $r1 = $r2, $r3">;
+  def MIX1_L    : FmtI_Op7_RR<0, 0b10, 0, 0b10, 0b10, "mix1.l $r1 = $r2, $r3">;
+  def MIX2_R    : FmtI_Op7_RR<0, 0b10, 1, 0b10, 0b00, "mix2.r $r1 = $r2, $r3">;
+  def MIX2_L    : FmtI_Op7_RR<0, 0b10, 1, 0b10, 0b10, "mix2.l $r1 = $r2, $r3">;
+  def MIX4_R    : FmtI_Op7_RR<1, 0b10, 0, 0b10, 0b00, "mix4.r $r1 = $r2, $r3">;
+  def MIX4_L    : FmtI_Op7_RR<1, 0b10, 0, 0b10, 0b10, "mix4.l $r1 = $r2, $r3">;
+}
 
-let isCommutable = 1, SlotClass = 3, Itinerary = IIC_I0, SchedRW = [WriteMul] in {
+let isCommutable = 1, SlotClass = 3, Itinerary = IIC_I0,
+    SchedRW = [WriteMul, ReadMM, ReadMM] in {
   def PMPY2_R    : FmtI_Op7_RR<0, 0b10, 1, 0b11, 0b01, "pmpy2.r $r1 = $r2, $r3">;
   def PMPY2_L    : FmtI_Op7_RR<0, 0b10, 1, 0b11, 0b11, "pmpy2.l $r1 = $r2, $r3">;
 }
@@ -1984,6 +1991,12 @@ def SDT_IA64IntBinOp     : SDTypeProfile<1, 2, [SDTCisVT<0, i64>, SDTCisVT<1, i6
                                                 SDTCisVT<2, i64>]>;
 def SDT_IA64IntDivRem    : SDTypeProfile<2, 2, [SDTCisVT<0, i64>, SDTCisVT<1, i64>,
                                                 SDTCisVT<2, i64>, SDTCisVT<3, i64>]>;
+def SDT_IA64VecBinOp     : SDTypeProfile<1, 2, [SDTCisSameAs<0, 1>, SDTCisSameAs<0, 2>]>;
+def SDT_IA64VecImmOp     : SDTypeProfile<1, 2, [SDTCisSameAs<0, 1>, SDTCisVT<2, i64>]>;
+def SDT_IA64Pmpy2        : SDTypeProfile<1, 2, [SDTCisVT<0, v2i32>, SDTCisVT<1, v4i16>,
+                                                SDTCisVT<2, v4i16>]>;
+def SDT_IA64PmpyShr2     : SDTypeProfile<1, 3, [SDTCisVT<0, v4i16>, SDTCisVT<1, v4i16>,
+                                                SDTCisVT<2, v4i16>, SDTCisVT<3, i64>]>;
 
 def callseq_start : SDNode<"ISD::CALLSEQ_START", SDT_IA64CallSeqStart,
                            [SDNPHasChain, SDNPOutGlue]>;
@@ -2015,6 +2028,46 @@ def IA64srem64           : SDNode<"IA64ISD::SREM64", SDT_IA64IntBinOp>;
 def IA64urem64           : SDNode<"IA64ISD::UREM64", SDT_IA64IntBinOp>;
 def IA64sdivrem64        : SDNode<"IA64ISD::SDIVREM64", SDT_IA64IntDivRem>;
 def IA64udivrem64        : SDNode<"IA64ISD::UDIVREM64", SDT_IA64IntDivRem>;
+
+def IA64pcmp1_eq         : SDNode<"IA64ISD::PCMP1_EQ",   SDT_IA64VecBinOp>;
+def IA64pcmp1_gt         : SDNode<"IA64ISD::PCMP1_GT",   SDT_IA64VecBinOp>;
+def IA64pcmp2_eq         : SDNode<"IA64ISD::PCMP2_EQ",   SDT_IA64VecBinOp>;
+def IA64pcmp2_gt         : SDNode<"IA64ISD::PCMP2_GT",   SDT_IA64VecBinOp>;
+def IA64pcmp4_eq         : SDNode<"IA64ISD::PCMP4_EQ",   SDT_IA64VecBinOp>;
+def IA64pcmp4_gt         : SDNode<"IA64ISD::PCMP4_GT",   SDT_IA64VecBinOp>;
+def IA64unpack1_l        : SDNode<"IA64ISD::UNPACK1_L",  SDT_IA64VecBinOp>;
+def IA64unpack1_h        : SDNode<"IA64ISD::UNPACK1_H",  SDT_IA64VecBinOp>;
+def IA64unpack2_l        : SDNode<"IA64ISD::UNPACK2_L",  SDT_IA64VecBinOp>;
+def IA64unpack2_h        : SDNode<"IA64ISD::UNPACK2_H",  SDT_IA64VecBinOp>;
+def IA64unpack4_l        : SDNode<"IA64ISD::UNPACK4_L",  SDT_IA64VecBinOp>;
+def IA64unpack4_h        : SDNode<"IA64ISD::UNPACK4_H",  SDT_IA64VecBinOp>;
+def IA64mix1_r           : SDNode<"IA64ISD::MIX1_R",     SDT_IA64VecBinOp>;
+def IA64mix1_l           : SDNode<"IA64ISD::MIX1_L",     SDT_IA64VecBinOp>;
+def IA64mix2_r           : SDNode<"IA64ISD::MIX2_R",     SDT_IA64VecBinOp>;
+def IA64mix2_l           : SDNode<"IA64ISD::MIX2_L",     SDT_IA64VecBinOp>;
+def IA64mix4_r           : SDNode<"IA64ISD::MIX4_R",     SDT_IA64VecBinOp>;
+def IA64mix4_l           : SDNode<"IA64ISD::MIX4_L",     SDT_IA64VecBinOp>;
+def IA64mux1             : SDNode<"IA64ISD::MUX1",       SDT_IA64VecImmOp>;
+def IA64mux2             : SDNode<"IA64ISD::MUX2",       SDT_IA64VecImmOp>;
+def IA64pmpy2_r          : SDNode<"IA64ISD::PMPY2_R",    SDT_IA64Pmpy2>;
+def IA64pmpy2_l          : SDNode<"IA64ISD::PMPY2_L",    SDT_IA64Pmpy2>;
+def IA64pmpyshr2         : SDNode<"IA64ISD::PMPYSHR2",   SDT_IA64PmpyShr2>;
+def IA64pmpyshr2_u       : SDNode<"IA64ISD::PMPYSHR2_U", SDT_IA64PmpyShr2>;
+def IA64pshl2_imm        : SDNode<"IA64ISD::PSHL2_IMM",   SDT_IA64VecImmOp>;
+def IA64pshr2_imm        : SDNode<"IA64ISD::PSHR2_IMM",   SDT_IA64VecImmOp>;
+def IA64pshr2_u_imm      : SDNode<"IA64ISD::PSHR2_U_IMM", SDT_IA64VecImmOp>;
+def IA64pshl4_imm        : SDNode<"IA64ISD::PSHL4_IMM",   SDT_IA64VecImmOp>;
+def IA64pshr4_imm        : SDNode<"IA64ISD::PSHR4_IMM",   SDT_IA64VecImmOp>;
+def IA64pshr4_u_imm      : SDNode<"IA64ISD::PSHR4_U_IMM", SDT_IA64VecImmOp>;
+
+def uimm4_timm   : TImmLeaf<i64, [{ return isUInt<4>(Imm); }]>;
+def uimm5_timm   : TImmLeaf<i64, [{ return isUInt<5>(Imm); }]>;
+def uimm8_timm   : TImmLeaf<i64, [{ return isUInt<8>(Imm); }]>;
+def pmpyshr_timm : TImmLeaf<i64, [{ return Imm == 0 || Imm == 7 || Imm == 15 || Imm == 16; }]>;
+
+def ia64_vzero_v8i8  : PatFrag<(ops), (v8i8  (bitconvert (i64 0)))>;
+def ia64_vzero_v4i16 : PatFrag<(ops), (v4i16 (bitconvert (i64 0)))>;
+def ia64_vzero_v2i32 : PatFrag<(ops), (v2i32 (bitconvert (i64 0)))>;
 
 def simm8_imm    : ImmLeaf<i64, [{ return isInt<8>(Imm); }]>;
 def simm14_imm   : ImmLeaf<i64, [{ return isInt<14>(Imm); }]>;
@@ -2168,7 +2221,7 @@ def CATCHRET : IA64Pseudo<(outs), (ins brtarget25:$dst, brtarget25:$from),
 // rematerializable under pressure without being marked asCheapAsAMove.
 let isMoveImm = 1, isReMaterializable = 1, SchedRW = [WriteMovl] in
 def PSEUDO_MOV_IMM64 : IA64Pseudo<(outs GR:$dst), (ins i64imm:$imm), "",
-                                  [(set GR:$dst, imm:$imm)]>;
+                                  [(set i64:$dst, imm:$imm)]>;
 
 let isReMaterializable = 1, Uses = [R1], SchedRW = [WriteLoad] in {
   def PSEUDO_LOAD_GLOBAL_ADDR
@@ -2272,7 +2325,7 @@ let isBranch = 1, isTerminator = 1, hasSideEffects = 0, SchedRW = [WriteBr] in {
                                   "", [(br bb:$target)]>;
   let isBarrier = 1, isIndirectBranch = 1, Defs = [B6] in
   def PSEUDO_BR_IND  : IA64Pseudo<(outs), (ins GR:$target),
-                                  "", [(brind GR:$target)]>;
+                                  "", [(brind i64:$target)]>;
 }
 
 // Predicated select pseudos (expanded to unconditional false + predicated true).
@@ -2280,7 +2333,7 @@ let isSelect = 1, Constraints = "@earlyclobber $dst" in {
   let SchedRW = [WriteALU] in
   def PSEUDO_SELECT_GR : IA64Pseudo<(outs GR:$dst),
                                     (ins PR_NO0:$pred, GR:$tval, GR:$fval), "",
-                                    [(set GR:$dst, (select PR_NO0:$pred, GR:$tval, GR:$fval))]>;
+                                    [(set i64:$dst, (select PR_NO0:$pred, i64:$tval, i64:$fval))]>;
   let SchedRW = [WriteFPMisc] in
   def PSEUDO_SELECT_FR : IA64Pseudo<(outs FR:$dst),
                                     (ins PR_NO0:$pred, FR:$tval, FR:$fval)>;
@@ -2558,9 +2611,9 @@ let mayLoad = 1, IsPredicated = 1, IsPredicableTS = 1, isPredicable = 1,
 
 // Constants fitting in 14-bit or 22-bit signed immediates (1-slot A-unit).
 let AddedComplexity = 10 in
-def : Pat<(i64 simm14_imm:$imm), (ADDS simm14_imm:$imm, R0)>;
+def : Pat<(i64 simm14_imm:$imm), (ADDS simm14_imm:$imm, (i64 R0))>;
 let AddedComplexity = 5 in
-def : Pat<(i64 simm22_imm:$imm), (ADDL simm22_imm:$imm, R0)>;
+def : Pat<(i64 simm22_imm:$imm), (ADDL simm22_imm:$imm, (i64 R0))>;
 
 // Symbol address and function pointer materialization.
 def : Pat<(IA64load_global_addr tglobaltlsaddr:$sym), (PSEUDO_LOAD_GLOBAL_ADDR tglobaltlsaddr:$sym)>;
@@ -2570,97 +2623,194 @@ def : Pat<(IA64load_global_addr tjumptable:$sym),     (PSEUDO_LOAD_GLOBAL_ADDR t
 def : Pat<(IA64load_global_addr tblockaddress:$sym),  (PSEUDO_LOAD_GLOBAL_ADDR tblockaddress:$sym)>;
 def : Pat<(IA64load_fptr texternalsym:$sym),          (PSEUDO_LOAD_FPTR texternalsym:$sym)>;
 let AddedComplexity = 5 in
-def : Pat<(add GR:$r2, (IA64get_gp)),                 (ADD GR:$r2, R1)>;
-def : Pat<(IA64get_gp),                               (ADDS 0, R1)>;
+def : Pat<(add i64:$r2, (IA64get_gp)),                 (ADD i64:$r2, (i64 R1))>;
+def : Pat<(IA64get_gp),                                (ADDS 0, (i64 R1))>;
 
 // Integer ALU.
-def : Pat<(add GR:$r2, GR:$r3),                  (ADD GR:$r2, GR:$r3)>;
-def : Pat<(add GR:$r3, simm14_imm:$imm14),       (ADDS simm14_imm:$imm14, GR:$r3)>;
+def : Pat<(add i64:$r2, i64:$r3),                  (ADD i64:$r2, i64:$r3)>;
+def : Pat<(add i64:$r3, simm14_imm:$imm14),        (ADDS simm14_imm:$imm14, i64:$r3)>;
 let AddedComplexity = 10 in
-def : Pat<(add (shl GR:$r2, shladd_count:$ct2), GR:$r3),
-          (SHLADD GR:$r2, shladd_count:$ct2, GR:$r3)>;
-def : Pat<(sub GR:$r2, GR:$r3),                  (SUB GR:$r2, GR:$r3)>;
-def : Pat<(sub simm8_imm:$imm8, GR:$r3),         (SUB_IMM simm8_imm:$imm8, GR:$r3)>;
-def : Pat<(and GR:$r2, GR:$r3),                  (AND GR:$r2, GR:$r3)>;
-def : Pat<(and GR:$r3, simm8_imm:$imm8),         (AND_IMM simm8_imm:$imm8, GR:$r3)>;
-def : Pat<(and GR:$r2, (not GR:$r3)),            (ANDCM GR:$r2, GR:$r3)>;
-def : Pat<(and (not GR:$r3), simm8_imm:$imm8),   (ANDCM_IMM simm8_imm:$imm8, GR:$r3)>;
-def : Pat<(or  GR:$r2, GR:$r3),                  (OR GR:$r2, GR:$r3)>;
-def : Pat<(or  GR:$r3, simm8_imm:$imm8),         (OR_IMM simm8_imm:$imm8, GR:$r3)>;
-def : Pat<(xor GR:$r2, GR:$r3),                  (XOR GR:$r2, GR:$r3)>;
-def : Pat<(xor GR:$r3, simm8_imm:$imm8),         (XOR_IMM simm8_imm:$imm8, GR:$r3)>;
+def : Pat<(add (shl i64:$r2, shladd_count:$ct2), i64:$r3),
+          (SHLADD i64:$r2, shladd_count:$ct2, i64:$r3)>;
+def : Pat<(sub i64:$r2, i64:$r3),                  (SUB i64:$r2, i64:$r3)>;
+def : Pat<(sub simm8_imm:$imm8, i64:$r3),          (SUB_IMM simm8_imm:$imm8, i64:$r3)>;
+def : Pat<(and i64:$r2, i64:$r3),                  (AND i64:$r2, i64:$r3)>;
+def : Pat<(and i64:$r3, simm8_imm:$imm8),          (AND_IMM simm8_imm:$imm8, i64:$r3)>;
+def : Pat<(and i64:$r2, (not i64:$r3)),            (ANDCM i64:$r2, i64:$r3)>;
+def : Pat<(and (not i64:$r3), simm8_imm:$imm8),    (ANDCM_IMM simm8_imm:$imm8, i64:$r3)>;
+def : Pat<(or  i64:$r2, i64:$r3),                  (OR i64:$r2, i64:$r3)>;
+def : Pat<(or  i64:$r3, simm8_imm:$imm8),          (OR_IMM simm8_imm:$imm8, i64:$r3)>;
+def : Pat<(xor i64:$r2, i64:$r3),                  (XOR i64:$r2, i64:$r3)>;
+def : Pat<(xor i64:$r3, simm8_imm:$imm8),          (XOR_IMM simm8_imm:$imm8, i64:$r3)>;
 
 // Variable and constant 64-bit shifts (note SHR / SHR_U take $r2=amt, $r3=val).
-def : Pat<(shl GR:$val, GR:$amt), (SHL GR:$val, GR:$amt)>;
-def : Pat<(IA64shl GR:$val, GR:$amt), (SHL GR:$val, GR:$amt)>;
-def : Pat<(srl GR:$val, GR:$amt), (SHR_U GR:$amt, GR:$val)>;
-def : Pat<(sra GR:$val, GR:$amt), (SHR GR:$amt, GR:$val)>;
+def : Pat<(shl i64:$val, i64:$amt), (SHL i64:$val, i64:$amt)>;
+def : Pat<(IA64shl i64:$val, i64:$amt), (SHL i64:$val, i64:$amt)>;
+def : Pat<(srl i64:$val, i64:$amt), (SHR_U i64:$amt, i64:$val)>;
+def : Pat<(sra i64:$val, i64:$amt), (SHR i64:$amt, i64:$val)>;
 // Use A-unit shladd r = x, c, r0 for constant left shifts by 1..4 so shifts
 // execute on any M/I port (up to 6/cycle) rather than competing for I0 dep.z.
 let AddedComplexity = 5 in
-def : Pat<(shl GR:$val, shladd_count:$c),
-          (SHLADD GR:$val, shladd_count:$c, R0)>;
-def : Pat<(shl GR:$val, uimm6_nz:$c),
-          (DEP_Z GR:$val, uimm6_nz:$c, (sub64_xform uimm6_nz:$c))>;
-def : Pat<(srl GR:$val, uimm6_nz:$c),
-          (EXTR_U GR:$val, uimm6_nz:$c, (sub64_xform uimm6_nz:$c))>;
-def : Pat<(sra GR:$val, uimm6_nz:$c),
-          (EXTR GR:$val, uimm6_nz:$c, (sub64_xform uimm6_nz:$c))>;
-def : Pat<(IA64shrp GR:$r2, GR:$r3, uimm6_timm:$count6),
-          (SHRP GR:$r2, GR:$r3, uimm6_timm:$count6)>;
+def : Pat<(shl i64:$val, shladd_count:$c),
+          (SHLADD i64:$val, shladd_count:$c, (i64 R0))>;
+def : Pat<(shl i64:$val, uimm6_nz:$c),
+          (DEP_Z i64:$val, uimm6_nz:$c, (sub64_xform uimm6_nz:$c))>;
+def : Pat<(srl i64:$val, uimm6_nz:$c),
+          (EXTR_U i64:$val, uimm6_nz:$c, (sub64_xform uimm6_nz:$c))>;
+def : Pat<(sra i64:$val, uimm6_nz:$c),
+          (EXTR i64:$val, uimm6_nz:$c, (sub64_xform uimm6_nz:$c))>;
+def : Pat<(IA64shrp i64:$r2, i64:$r3, uimm6_timm:$count6),
+          (SHRP i64:$r2, i64:$r3, uimm6_timm:$count6)>;
 
 // Sign/zero extension, population count, and bit-counting.
-def : Pat<(sext_inreg GR:$r3, i8),  (SXT1 GR:$r3)>;
-def : Pat<(sext_inreg GR:$r3, i16), (SXT2 GR:$r3)>;
-def : Pat<(sext_inreg GR:$r3, i32), (SXT4 GR:$r3)>;
+def : Pat<(sext_inreg i64:$r3, i8),  (SXT1 i64:$r3)>;
+def : Pat<(sext_inreg i64:$r3, i16), (SXT2 i64:$r3)>;
+def : Pat<(sext_inreg i64:$r3, i32), (SXT4 i64:$r3)>;
 let AddedComplexity = 5 in {
-  def : Pat<(and GR:$r3, 255),        (ZXT1 GR:$r3)>;
-  def : Pat<(and GR:$r3, 65535),      (ZXT2 GR:$r3)>;
+  def : Pat<(and i64:$r3, 255),        (ZXT1 i64:$r3)>;
+  def : Pat<(and i64:$r3, 65535),      (ZXT2 i64:$r3)>;
   // A-unit addp4 r = x, r0 zero-extends bits 31:0 on any M/I port (r0{31:30}=0).
-  def : Pat<(and GR:$r3, 4294967295), (ADDP4 GR:$r3, R0)>;
+  def : Pat<(and i64:$r3, 4294967295), (ADDP4 i64:$r3, (i64 R0))>;
 }
-def : Pat<(ctpop GR:$r3), (POPCNT GR:$r3)>;
+def : Pat<(ctpop i64:$r3), (POPCNT i64:$r3)>;
 // cttz(x) = popcnt((x - 1) & ~x): exact for all 64-bit x including x == 0 (64).
-def : Pat<(cttz GR:$r3),
-          (POPCNT (ANDCM (ADDS -1, GR:$r3), GR:$r3))>;
-def : Pat<(cttz_zero_poison GR:$r3),
-          (POPCNT (ANDCM (ADDS -1, GR:$r3), GR:$r3))>;
+def : Pat<(cttz i64:$r3),
+          (POPCNT (ANDCM (ADDS -1, i64:$r3), i64:$r3))>;
+def : Pat<(cttz_zero_poison i64:$r3),
+          (POPCNT (ANDCM (ADDS -1, i64:$r3), i64:$r3))>;
 // ctlz_zero_poison(x): normalize unsigned 64-bit x in sf1 (exact 64-bit
 // significand, no traps/flags), extract biased exponent (0x1003E - ctlz(x)),
 // and subtract from 0x1003E. Uses legal f64 VT over full 82-bit FR hardware.
-def : Pat<(ctlz_zero_poison GR:$x),
+def : Pat<(ctlz_zero_poison i64:$x),
           (SUB (ADDL 0x1003E, R0),
-               (GETF_EXP (f64 (FMA_S1 (f64 (SETF_SIG GR:$x)), (f64 F1), (f64 F0)))))>;
+               (GETF_EXP (f64 (FMA_S1 (f64 (SETF_SIG i64:$x)), (f64 F1), (f64 F0)))))>;
 
 // Integer loads (IA-64 ld1/ld2/ld4 zero-extend to 64 bits).
-def : Pat<(i64 (load GR:$ptr)),        (LD8 GR:$ptr)>;
-def : Pat<(i64 (extloadi1 GR:$ptr)),   (LD1 GR:$ptr)>;
-def : Pat<(i64 (zextloadi8 GR:$ptr)),  (LD1 GR:$ptr)>;
-def : Pat<(i64 (extloadi8 GR:$ptr)),   (LD1 GR:$ptr)>;
-def : Pat<(i64 (zextloadi16 GR:$ptr)), (LD2 GR:$ptr)>;
-def : Pat<(i64 (extloadi16 GR:$ptr)),  (LD2 GR:$ptr)>;
-def : Pat<(i64 (zextloadi32 GR:$ptr)), (LD4 GR:$ptr)>;
-def : Pat<(i64 (extloadi32 GR:$ptr)),  (LD4 GR:$ptr)>;
-def : Pat<(i64 (sextloadi8 GR:$ptr)),  (SXT1 (LD1 GR:$ptr))>;
-def : Pat<(i64 (sextloadi16 GR:$ptr)), (SXT2 (LD2 GR:$ptr))>;
-def : Pat<(i64 (sextloadi32 GR:$ptr)), (SXT4 (LD4 GR:$ptr))>;
+def : Pat<(i64 (load i64:$ptr)),        (LD8 i64:$ptr)>;
+def : Pat<(i64 (extloadi1 i64:$ptr)),   (LD1 i64:$ptr)>;
+def : Pat<(i64 (zextloadi8 i64:$ptr)),  (LD1 i64:$ptr)>;
+def : Pat<(i64 (extloadi8 i64:$ptr)),   (LD1 i64:$ptr)>;
+def : Pat<(i64 (zextloadi16 i64:$ptr)), (LD2 i64:$ptr)>;
+def : Pat<(i64 (extloadi16 i64:$ptr)),  (LD2 i64:$ptr)>;
+def : Pat<(i64 (zextloadi32 i64:$ptr)), (LD4 i64:$ptr)>;
+def : Pat<(i64 (extloadi32 i64:$ptr)),  (LD4 i64:$ptr)>;
+def : Pat<(i64 (sextloadi8 i64:$ptr)),  (SXT1 (LD1 i64:$ptr))>;
+def : Pat<(i64 (sextloadi16 i64:$ptr)), (SXT2 (LD2 i64:$ptr))>;
+def : Pat<(i64 (sextloadi32 i64:$ptr)), (SXT4 (LD4 i64:$ptr))>;
 
 // Integer stores (FmtM4 takes [$r3] = $r2).
-def : Pat<(store GR:$val, GR:$ptr),         (ST8 GR:$ptr, GR:$val)>;
-def : Pat<(truncstorei8 GR:$val, GR:$ptr),  (ST1 GR:$ptr, GR:$val)>;
-def : Pat<(truncstorei16 GR:$val, GR:$ptr), (ST2 GR:$ptr, GR:$val)>;
-def : Pat<(truncstorei32 GR:$val, GR:$ptr), (ST4 GR:$ptr, GR:$val)>;
+def : Pat<(store i64:$val, i64:$ptr),         (ST8 i64:$ptr, i64:$val)>;
+def : Pat<(truncstorei8 i64:$val, i64:$ptr),  (ST1 i64:$ptr, i64:$val)>;
+def : Pat<(truncstorei16 i64:$val, i64:$ptr), (ST2 i64:$ptr, i64:$val)>;
+def : Pat<(truncstorei32 i64:$val, i64:$ptr), (ST4 i64:$ptr, i64:$val)>;
 
 // Floating-point loads and stores.
-def : Pat<(f32 (load GR:$ptr)),             (LDFS GR:$ptr)>;
-def : Pat<(f64 (load GR:$ptr)),             (LDFD GR:$ptr)>;
-def : Pat<(f80 (load GR:$ptr)),             (LDFE GR:$ptr)>;
-def : Pat<(f64 (extloadf32 GR:$ptr)),       (LDFS GR:$ptr)>;
-def : Pat<(f80 (extloadf32 GR:$ptr)),       (LDFS GR:$ptr)>;
-def : Pat<(f80 (extloadf64 GR:$ptr)),       (LDFD GR:$ptr)>;
-def : Pat<(store (f32 FR:$val), GR:$ptr),   (STFS GR:$ptr, FR:$val)>;
-def : Pat<(store (f64 FR:$val), GR:$ptr),   (STFD GR:$ptr, FR:$val)>;
-def : Pat<(store (f80 FR:$val), GR:$ptr),   (STFE GR:$ptr, FR:$val)>;
+def : Pat<(f32 (load i64:$ptr)),             (LDFS i64:$ptr)>;
+def : Pat<(f64 (load i64:$ptr)),             (LDFD i64:$ptr)>;
+def : Pat<(f80 (load i64:$ptr)),             (LDFE i64:$ptr)>;
+def : Pat<(f64 (extloadf32 i64:$ptr)),       (LDFS i64:$ptr)>;
+def : Pat<(f80 (extloadf32 i64:$ptr)),       (LDFS i64:$ptr)>;
+def : Pat<(f80 (extloadf64 i64:$ptr)),       (LDFD i64:$ptr)>;
+def : Pat<(store (f32 FR:$val), i64:$ptr),   (STFS i64:$ptr, FR:$val)>;
+def : Pat<(store (f64 FR:$val), i64:$ptr),   (STFD i64:$ptr, FR:$val)>;
+def : Pat<(store (f80 FR:$val), i64:$ptr),   (STFE i64:$ptr, FR:$val)>;
+
+//===----------------------------------------------------------------------===//
+// 64-Bit Packed Integer SIMD Patterns (v8i8, v4i16, v2i32 in GR)
+//===----------------------------------------------------------------------===//
+
+// Zero-cost register-class bitcasts between i64, v8i8, v4i16, and v2i32.
+foreach DstVT = [i64, v8i8, v4i16, v2i32] in {
+  foreach SrcVT = [i64, v8i8, v4i16, v2i32] in {
+    if !ne(DstVT, SrcVT) then
+      def : Pat<(DstVT (bitconvert SrcVT:$src)),
+                (DstVT (COPY_TO_REGCLASS SrcVT:$src, GR))>;
+  }
+}
+
+// Aligned 64-bit packed SIMD loads, stores, bitwise ops, and selects.
+foreach VVT = [v8i8, v4i16, v2i32] in {
+  def : Pat<(VVT (load i64:$ptr)),          (LD8 i64:$ptr)>;
+  def : Pat<(store VVT:$val, i64:$ptr),     (ST8 i64:$ptr, VVT:$val)>;
+  def : Pat<(VVT (and VVT:$r2, VVT:$r3)),   (AND VVT:$r2, VVT:$r3)>;
+  def : Pat<(VVT (or  VVT:$r2, VVT:$r3)),   (OR  VVT:$r2, VVT:$r3)>;
+  def : Pat<(VVT (xor VVT:$r2, VVT:$r3)),   (XOR VVT:$r2, VVT:$r3)>;
+  def : Pat<(VVT (select PR_NO0:$p, VVT:$t, VVT:$f)),
+            (PSEUDO_SELECT_GR PR_NO0:$p, VVT:$t, VVT:$f)>;
+}
+
+// Parallel multimedia add/sub/saturating/min/max/mul.
+def : Pat<(v8i8  (add v8i8:$r2,  v8i8:$r3)),      (PADD1     v8i8:$r2,  v8i8:$r3)>;
+def : Pat<(v8i8  (sub v8i8:$r2,  v8i8:$r3)),      (PSUB1     v8i8:$r2,  v8i8:$r3)>;
+def : Pat<(v8i8  (saddsat v8i8:$r2, v8i8:$r3)),   (PADD1_SSS v8i8:$r2,  v8i8:$r3)>;
+def : Pat<(v8i8  (uaddsat v8i8:$r2, v8i8:$r3)),   (PADD1_UUU v8i8:$r2,  v8i8:$r3)>;
+def : Pat<(v8i8  (ssubsat v8i8:$r2, v8i8:$r3)),   (PSUB1_SSS v8i8:$r2,  v8i8:$r3)>;
+def : Pat<(v8i8  (usubsat v8i8:$r2, v8i8:$r3)),   (PSUB1_UUU v8i8:$r2,  v8i8:$r3)>;
+def : Pat<(v8i8  (umin v8i8:$r2, v8i8:$r3)),      (PMIN1_U   v8i8:$r2,  v8i8:$r3)>;
+def : Pat<(v8i8  (umax v8i8:$r2, v8i8:$r3)),      (PMAX1_U   v8i8:$r2,  v8i8:$r3)>;
+
+def : Pat<(v4i16 (add v4i16:$r2, v4i16:$r3)),     (PADD2     v4i16:$r2, v4i16:$r3)>;
+def : Pat<(v4i16 (sub v4i16:$r2, v4i16:$r3)),     (PSUB2     v4i16:$r2, v4i16:$r3)>;
+def : Pat<(v4i16 (saddsat v4i16:$r2, v4i16:$r3)), (PADD2_SSS v4i16:$r2, v4i16:$r3)>;
+def : Pat<(v4i16 (uaddsat v4i16:$r2, v4i16:$r3)), (PADD2_UUU v4i16:$r2, v4i16:$r3)>;
+def : Pat<(v4i16 (ssubsat v4i16:$r2, v4i16:$r3)), (PSUB2_SSS v4i16:$r2, v4i16:$r3)>;
+def : Pat<(v4i16 (usubsat v4i16:$r2, v4i16:$r3)), (PSUB2_UUU v4i16:$r2, v4i16:$r3)>;
+def : Pat<(v4i16 (smin v4i16:$r2, v4i16:$r3)),    (PMIN2     v4i16:$r2, v4i16:$r3)>;
+def : Pat<(v4i16 (smax v4i16:$r2, v4i16:$r3)),    (PMAX2     v4i16:$r2, v4i16:$r3)>;
+def : Pat<(v4i16 (mul  v4i16:$r2, v4i16:$r3)),    (PMPYSHR2_U v4i16:$r2, v4i16:$r3, 0)>;
+
+def : Pat<(v2i32 (add v2i32:$r2, v2i32:$r3)),     (PADD4     v2i32:$r2, v2i32:$r3)>;
+def : Pat<(v2i32 (sub v2i32:$r2, v2i32:$r3)),     (PSUB4     v2i32:$r2, v2i32:$r3)>;
+
+// Direct hardwired-r0 patterns for zero-vector multimedia operands.
+let AddedComplexity = 10 in {
+  def : Pat<(v8i8  (IA64pcmp1_gt  ia64_vzero_v8i8,  v8i8:$r3)),  (PCMP1_GT  (v8i8  R0), v8i8:$r3)>;
+  def : Pat<(v4i16 (IA64pcmp2_gt  ia64_vzero_v4i16, v4i16:$r3)), (PCMP2_GT  (v4i16 R0), v4i16:$r3)>;
+  def : Pat<(v2i32 (IA64pcmp4_gt  ia64_vzero_v2i32, v2i32:$r3)), (PCMP4_GT  (v2i32 R0), v2i32:$r3)>;
+  def : Pat<(v8i8  (IA64unpack1_l ia64_vzero_v8i8,  v8i8:$r3)),  (UNPACK1_L (v8i8  R0), v8i8:$r3)>;
+  def : Pat<(v8i8  (IA64unpack1_h ia64_vzero_v8i8,  v8i8:$r3)),  (UNPACK1_H (v8i8  R0), v8i8:$r3)>;
+  def : Pat<(v4i16 (IA64unpack2_l ia64_vzero_v4i16, v4i16:$r3)), (UNPACK2_L (v4i16 R0), v4i16:$r3)>;
+  def : Pat<(v4i16 (IA64unpack2_h ia64_vzero_v4i16, v4i16:$r3)), (UNPACK2_H (v4i16 R0), v4i16:$r3)>;
+}
+
+// Target multimedia ISD ops (pcmp, unpack, mix, mux, pmpy2, pmpyshr2, pshl/pshr).
+def : Pat<(v8i8  (IA64pcmp1_eq  v8i8:$r2,  v8i8:$r3)),  (PCMP1_EQ  v8i8:$r2,  v8i8:$r3)>;
+def : Pat<(v8i8  (IA64pcmp1_gt  v8i8:$r2,  v8i8:$r3)),  (PCMP1_GT  v8i8:$r2,  v8i8:$r3)>;
+def : Pat<(v4i16 (IA64pcmp2_eq  v4i16:$r2, v4i16:$r3)), (PCMP2_EQ  v4i16:$r2, v4i16:$r3)>;
+def : Pat<(v4i16 (IA64pcmp2_gt  v4i16:$r2, v4i16:$r3)), (PCMP2_GT  v4i16:$r2, v4i16:$r3)>;
+def : Pat<(v2i32 (IA64pcmp4_eq  v2i32:$r2, v2i32:$r3)), (PCMP4_EQ  v2i32:$r2, v2i32:$r3)>;
+def : Pat<(v2i32 (IA64pcmp4_gt  v2i32:$r2, v2i32:$r3)), (PCMP4_GT  v2i32:$r2, v2i32:$r3)>;
+
+def : Pat<(v8i8  (IA64unpack1_l v8i8:$r2,  v8i8:$r3)),  (UNPACK1_L v8i8:$r2,  v8i8:$r3)>;
+def : Pat<(v8i8  (IA64unpack1_h v8i8:$r2,  v8i8:$r3)),  (UNPACK1_H v8i8:$r2,  v8i8:$r3)>;
+def : Pat<(v4i16 (IA64unpack2_l v4i16:$r2, v4i16:$r3)), (UNPACK2_L v4i16:$r2, v4i16:$r3)>;
+def : Pat<(v4i16 (IA64unpack2_h v4i16:$r2, v4i16:$r3)), (UNPACK2_H v4i16:$r2, v4i16:$r3)>;
+def : Pat<(v2i32 (IA64unpack4_l v2i32:$r2, v2i32:$r3)), (UNPACK4_L v2i32:$r2, v2i32:$r3)>;
+def : Pat<(v2i32 (IA64unpack4_h v2i32:$r2, v2i32:$r3)), (UNPACK4_H v2i32:$r2, v2i32:$r3)>;
+
+def : Pat<(v8i8  (IA64mix1_r    v8i8:$r2,  v8i8:$r3)),  (MIX1_R    v8i8:$r2,  v8i8:$r3)>;
+def : Pat<(v8i8  (IA64mix1_l    v8i8:$r2,  v8i8:$r3)),  (MIX1_L    v8i8:$r2,  v8i8:$r3)>;
+def : Pat<(v4i16 (IA64mix2_r    v4i16:$r2, v4i16:$r3)), (MIX2_R    v4i16:$r2, v4i16:$r3)>;
+def : Pat<(v4i16 (IA64mix2_l    v4i16:$r2, v4i16:$r3)), (MIX2_L    v4i16:$r2, v4i16:$r3)>;
+def : Pat<(v2i32 (IA64mix4_r    v2i32:$r2, v2i32:$r3)), (MIX4_R    v2i32:$r2, v2i32:$r3)>;
+def : Pat<(v2i32 (IA64mix4_l    v2i32:$r2, v2i32:$r3)), (MIX4_L    v2i32:$r2, v2i32:$r3)>;
+
+def : Pat<(v8i8  (IA64mux1 v8i8:$r2,  uimm4_timm:$mbt4)), (MUX1 v8i8:$r2,  uimm4_timm:$mbt4)>;
+def : Pat<(v4i16 (IA64mux2 v4i16:$r2, uimm8_timm:$mht8)), (MUX2 v4i16:$r2, uimm8_timm:$mht8)>;
+
+def : Pat<(v2i32 (IA64pmpy2_r v4i16:$r2, v4i16:$r3)),     (PMPY2_R v4i16:$r2, v4i16:$r3)>;
+def : Pat<(v2i32 (IA64pmpy2_l v4i16:$r2, v4i16:$r3)),     (PMPY2_L v4i16:$r2, v4i16:$r3)>;
+def : Pat<(v4i16 (IA64pmpyshr2   v4i16:$r2, v4i16:$r3, pmpyshr_timm:$ct2)),
+          (PMPYSHR2   v4i16:$r2, v4i16:$r3, pmpyshr_timm:$ct2)>;
+def : Pat<(v4i16 (IA64pmpyshr2_u v4i16:$r2, v4i16:$r3, pmpyshr_timm:$ct2)),
+          (PMPYSHR2_U v4i16:$r2, v4i16:$r3, pmpyshr_timm:$ct2)>;
+
+def : Pat<(v4i16 (IA64pshl2_imm   v4i16:$r2, uimm5_timm:$c)), (PSHL2_IMM   v4i16:$r2, uimm5_timm:$c)>;
+def : Pat<(v4i16 (IA64pshr2_imm   v4i16:$r3, uimm5_timm:$c)), (PSHR2_IMM   v4i16:$r3, uimm5_timm:$c)>;
+def : Pat<(v4i16 (IA64pshr2_u_imm v4i16:$r3, uimm5_timm:$c)), (PSHR2_U_IMM v4i16:$r3, uimm5_timm:$c)>;
+def : Pat<(v2i32 (IA64pshl4_imm   v2i32:$r2, uimm5_timm:$c)), (PSHL4_IMM   v2i32:$r2, uimm5_timm:$c)>;
+def : Pat<(v2i32 (IA64pshr4_imm   v2i32:$r3, uimm5_timm:$c)), (PSHR4_IMM   v2i32:$r3, uimm5_timm:$c)>;
+def : Pat<(v2i32 (IA64pshr4_u_imm v2i32:$r3, uimm5_timm:$c)), (PSHR4_U_IMM v2i32:$r3, uimm5_timm:$c)>;
 
 // Floating-point arithmetic (fma/fms/fnma/fmerge).
 def : Pat<(f32 (any_fadd (f32 FR:$a), (f32 FR:$b))), (FMA_S_S0 FR:$a, (f32 F1), FR:$b)>;
@@ -2818,19 +2968,19 @@ def : Pat<(f32 (any_fpround  (f80 FR:$a))), (FMA_S_S0 FR:$a, (f32 F1), (f32 F0))
 def : Pat<(f64 (any_fpround  (f80 FR:$a))), (FMA_D_S0 FR:$a, (f64 F1), (f64 F0))>;
 
 // Integer <-> FP conversions and bitcasts.
-def : Pat<(f32 (any_sint_to_fp GR:$src)),
-          (FMA_S_S0 (f80 (FCVT_XF (f80 (SETF_SIG GR:$src)))), (f32 F1), (f32 F0))>;
-def : Pat<(f64 (any_sint_to_fp GR:$src)),
-          (FMA_D_S0 (f80 (FCVT_XF (f80 (SETF_SIG GR:$src)))), (f64 F1), (f64 F0))>;
-def : Pat<(f80 (any_sint_to_fp GR:$src)),
-          (FCVT_XF (f80 (SETF_SIG GR:$src)))>;
+def : Pat<(f32 (any_sint_to_fp i64:$src)),
+          (FMA_S_S0 (f80 (FCVT_XF (f80 (SETF_SIG i64:$src)))), (f32 F1), (f32 F0))>;
+def : Pat<(f64 (any_sint_to_fp i64:$src)),
+          (FMA_D_S0 (f80 (FCVT_XF (f80 (SETF_SIG i64:$src)))), (f64 F1), (f64 F0))>;
+def : Pat<(f80 (any_sint_to_fp i64:$src)),
+          (FCVT_XF (f80 (SETF_SIG i64:$src)))>;
 
-def : Pat<(f32 (any_uint_to_fp GR:$src)),
-          (FMA_S_S0 (f80 (SETF_SIG GR:$src)), (f32 F1), (f32 F0))>;
-def : Pat<(f64 (any_uint_to_fp GR:$src)),
-          (FMA_D_S0 (f80 (SETF_SIG GR:$src)), (f64 F1), (f64 F0))>;
-def : Pat<(f80 (any_uint_to_fp GR:$src)),
-          (FMA_S0   (f80 (SETF_SIG GR:$src)), (f80 F1), (f80 F0))>;
+def : Pat<(f32 (any_uint_to_fp i64:$src)),
+          (FMA_S_S0 (f80 (SETF_SIG i64:$src)), (f32 F1), (f32 F0))>;
+def : Pat<(f64 (any_uint_to_fp i64:$src)),
+          (FMA_D_S0 (f80 (SETF_SIG i64:$src)), (f64 F1), (f64 F0))>;
+def : Pat<(f80 (any_uint_to_fp i64:$src)),
+          (FMA_S0   (f80 (SETF_SIG i64:$src)), (f80 F1), (f80 F0))>;
 
 def : Pat<(i64 (any_fp_to_sint (f32 FR:$src))), (GETF_SIG (f80 (FCVT_FX_TRUNC_S0 FR:$src)))>;
 def : Pat<(i64 (any_fp_to_sint (f64 FR:$src))), (GETF_SIG (f80 (FCVT_FX_TRUNC_S0 FR:$src)))>;
@@ -2840,38 +2990,38 @@ def : Pat<(i64 (any_fp_to_uint (f32 FR:$src))), (GETF_SIG (f80 (FCVT_FXU_TRUNC_S
 def : Pat<(i64 (any_fp_to_uint (f64 FR:$src))), (GETF_SIG (f80 (FCVT_FXU_TRUNC_S0 FR:$src)))>;
 def : Pat<(i64 (any_fp_to_uint (f80 FR:$src))), (GETF_SIG (f80 (FCVT_FXU_TRUNC_S0 FR:$src)))>;
 
-def : Pat<(f64 (bitconvert GR:$src)),        (SETF_D GR:$src)>;
-def : Pat<(i64 (bitconvert (f64 FR:$src))),  (GETF_D FR:$src)>;
+def : Pat<(f64 (bitconvert i64:$src)),        (SETF_D i64:$src)>;
+def : Pat<(i64 (bitconvert (f64 FR:$src))),   (GETF_D FR:$src)>;
 
 // Target-specific IA-64 intrinsics (IntrinsicsIA64.td).
 // Note: int_ia64_ntcurrentteb is selected in IA64ISelDAGToDAG as a chained
 // PSEUDO_GETREG(1037) so r13 reads are never hoisted across context switches.
 // Note: int_ia64_mulh / int_ia64_umulh are selected in IA64ISelDAGToDAG to
 // native virtual-FR SETF_SIG + XMA_{H,HU} + GETF_SIG with in-FR chaining.
-def : Pat<(int_ia64_popcnt GR:$r3),          (POPCNT GR:$r3)>;
-def : Pat<(int_ia64_mf),                     (MF)>;
-def : Pat<(int_ia64_mfa),                    (MF_A)>;
-def : Pat<(int_ia64_synci),                  (SYNC_I)>;
-def : Pat<(int_ia64_isrlz),                  (SRLZ_I)>;
-def : Pat<(int_ia64_dsrlz),                  (SRLZ_D)>;
-def : Pat<(int_ia64_invala),                 (INVALA)>;
-def : Pat<(int_ia64_fwb),                    (FWB)>;
-def : Pat<(int_ia64_flushrs),                (FLUSHRS)>;
-def : Pat<(int_ia64_loadrs),                 (LOADRS)>;
-def : Pat<(int_ia64_fc GR:$r3),              (FC GR:$r3)>;
-def : Pat<(int_ia64_fci GR:$r3),             (FC_I GR:$r3)>;
-def : Pat<(int_ia64_yield),                  (HINT_M 0)>;
-def : Pat<(int_ia64_thash GR:$r3),           (THASH GR:$r3)>;
-def : Pat<(int_ia64_ttag GR:$r3),            (TTAG GR:$r3)>;
-def : Pat<(int_ia64_tpa GR:$r3),             (TPA GR:$r3)>;
-def : Pat<(int_ia64_tak GR:$r3),             (TAK GR:$r3)>;
-def : Pat<(int_ia64_ptce GR:$r3),            (PTC_E GR:$r3)>;
-def : Pat<(int_ia64_ptcl GR:$r3, GR:$r2),    (PTC_L GR:$r3, GR:$r2)>;
-def : Pat<(int_ia64_ptcg GR:$r3, GR:$r2),    (PTC_G GR:$r3, GR:$r2)>;
-def : Pat<(int_ia64_ptcga GR:$r3, GR:$r2),   (PTC_GA GR:$r3, GR:$r2)>;
-def : Pat<(int_ia64_ptri GR:$r3, GR:$r2),    (PTR_I GR:$r3, GR:$r2)>;
-def : Pat<(int_ia64_ptrd GR:$r3, GR:$r2),    (PTR_D GR:$r3, GR:$r2)>;
-def : Pat<(int_ia64_itcd GR:$r2),            (ITC_D GR:$r2)>;
-def : Pat<(int_ia64_itci GR:$r2),            (ITC_I GR:$r2)>;
-def : Pat<(int_ia64_itrd GR:$r3, GR:$r2),    (ITR_D GR:$r3, GR:$r2)>;
-def : Pat<(int_ia64_itri GR:$r3, GR:$r2),    (ITR_I GR:$r3, GR:$r2)>;
+def : Pat<(int_ia64_popcnt i64:$r3),          (POPCNT i64:$r3)>;
+def : Pat<(int_ia64_mf),                      (MF)>;
+def : Pat<(int_ia64_mfa),                     (MF_A)>;
+def : Pat<(int_ia64_synci),                   (SYNC_I)>;
+def : Pat<(int_ia64_isrlz),                   (SRLZ_I)>;
+def : Pat<(int_ia64_dsrlz),                   (SRLZ_D)>;
+def : Pat<(int_ia64_invala),                  (INVALA)>;
+def : Pat<(int_ia64_fwb),                     (FWB)>;
+def : Pat<(int_ia64_flushrs),                 (FLUSHRS)>;
+def : Pat<(int_ia64_loadrs),                  (LOADRS)>;
+def : Pat<(int_ia64_fc i64:$r3),              (FC i64:$r3)>;
+def : Pat<(int_ia64_fci i64:$r3),             (FC_I i64:$r3)>;
+def : Pat<(int_ia64_yield),                   (HINT_M 0)>;
+def : Pat<(int_ia64_thash i64:$r3),           (THASH i64:$r3)>;
+def : Pat<(int_ia64_ttag i64:$r3),            (TTAG i64:$r3)>;
+def : Pat<(int_ia64_tpa i64:$r3),             (TPA i64:$r3)>;
+def : Pat<(int_ia64_tak i64:$r3),             (TAK i64:$r3)>;
+def : Pat<(int_ia64_ptce i64:$r3),            (PTC_E i64:$r3)>;
+def : Pat<(int_ia64_ptcl i64:$r3, i64:$r2),   (PTC_L i64:$r3, i64:$r2)>;
+def : Pat<(int_ia64_ptcg i64:$r3, i64:$r2),   (PTC_G i64:$r3, i64:$r2)>;
+def : Pat<(int_ia64_ptcga i64:$r3, i64:$r2),  (PTC_GA i64:$r3, i64:$r2)>;
+def : Pat<(int_ia64_ptri i64:$r3, i64:$r2),   (PTR_I i64:$r3, i64:$r2)>;
+def : Pat<(int_ia64_ptrd i64:$r3, i64:$r2),   (PTR_D i64:$r3, i64:$r2)>;
+def : Pat<(int_ia64_itcd i64:$r2),            (ITC_D i64:$r2)>;
+def : Pat<(int_ia64_itci i64:$r2),            (ITC_I i64:$r2)>;
+def : Pat<(int_ia64_itrd i64:$r3, i64:$r2),   (ITR_D i64:$r3, i64:$r2)>;
+def : Pat<(int_ia64_itri i64:$r3, i64:$r2),   (ITR_I i64:$r3, i64:$r2)>;

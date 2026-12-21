@@ -75,10 +75,16 @@ def WriteCmp2     : SchedWrite; // Secondary predicate def (0 uops, 0 resources)
 // Integer I-unit writes.
 def WriteCmpI     : SchedWrite; // I16/I17/I30: tbit, tnat, tf (primary def)
 def WriteShift    : SchedWrite; // I10-I15 (shrp/extr/dep), I29 (sxt/zxt)
-def WriteShiftVar : SchedWrite; // I3-I9 (shl/shr/mux/popcnt/mm), I29 (czx)
-def WriteMul      : SchedWrite; // I1/I2: pmpy2, pmpyshr2 (I0-only on Poulson)
+def WriteShiftVar : SchedWrite; // I5/I7 (shl/shr/shr.u), I9 (popcnt/clz), I29 (czx)
+def WriteMMI      : SchedWrite; // I2-I8: unpack, mix, pack, pmin, pmax, mux, pshl/pshr
+def WriteMul      : SchedWrite; // I1/I2: pmpy2, pmpyshr2 (I0-only on Itanium 2/9300/9500)
 def WriteMovToBr  : SchedWrite; // I21: mov b1 = r2
 def WriteMovFromBr: SchedWrite; // I22: mov r1 = b2
+
+// Consumer-side operand read classes (Table 2-6 of Intel Itanium 9300 SDM):
+// Multimedia consumers observe 3-cycle bypass from ALU/Shift/Load (N+2 on L1D),
+// 2-cycle bypass from Multimedia producers, and 6-cycle bypass from getf.
+def ReadMM        : SchedRead;
 
 // Memory M-unit writes.
 def WriteLoad     : SchedWrite; // M1-M3: integer L1D loads (ld1/2/4/8, ld16)
@@ -149,7 +155,9 @@ let SchedModel = Itanium1Model in {
   def : WriteRes<WriteCmpI,     [It1UnitI]> { let Latency = 1; }
   def : WriteRes<WriteShift,    [It1UnitI]> { let Latency = 1; }
   def : WriteRes<WriteShiftVar, [It1UnitI]> { let Latency = 2; }
+  def : WriteRes<WriteMMI,      [It1UnitI]> { let Latency = 2; }
   def : WriteRes<WriteMul,      [It1UnitI]> { let Latency = 2; }
+  def : ReadAdvance<ReadMM, 0>;
   def : WriteRes<WriteMovToBr,  [It1UnitI]> { let Latency = 1; }
   def : WriteRes<WriteMovFromBr,[It1UnitI]> { let Latency = 2; }
 
@@ -205,20 +213,22 @@ def Itanium2Model : SchedMachineModel {
 let SchedModel = Itanium2Model in {
   let BufferSize = 0 in {
     def It2UnitMLd : ProcResource<2>; // M0, M1: integer loads, FP loads, ALU
-    def It2UnitMSt : ProcResource<2>; // M2, M3: stores, FP loads, ALU
-    def It2UnitI   : ProcResource<2>; // I0, I1: shifts, MM, misc I, ALU
+    def It2UnitMSt : ProcResource<2>; // M2, M3: stores, FP loads, getf/setf, ALU
+    def It2UnitI0  : ProcResource<1>; // I0: pmpy2/pmpyshr2, mux, shifts, MM, ALU
+    def It2UnitI1  : ProcResource<1>; // I1: shifts, MM, ALU
     def It2UnitF   : ProcResource<2>; // F0, F1: 4-cycle FMAC / XMA
     def It2UnitB   : ProcResource<3>; // B0, B1, B2: branch units
   }
 
-  // FP loads can issue to any of the 4 M-ports; A-ops issue to all 6 M+I ports.
+  // Strict containment hierarchy: It2UnitI ⊂ It2UnitA, It2UnitM ⊂ It2UnitA.
+  def It2UnitI   : ProcResGroup<[It2UnitI0, It2UnitI1]>;
   def It2UnitM   : ProcResGroup<[It2UnitMLd, It2UnitMSt]>;
-  def It2UnitA   : ProcResGroup<[It2UnitMLd, It2UnitMSt, It2UnitI]>;
+  def It2UnitA   : ProcResGroup<[It2UnitMLd, It2UnitMSt, It2UnitI0, It2UnitI1]>;
 
-  // Integer ALU & compare (fully bypassed 1-cycle ALU, 2-cycle MM ALU).
+  // Integer ALU & compare (fully bypassed 1-cycle ALU; MM->ALU=3, MM->MM=2).
   def : WriteRes<WriteALU,      [It2UnitA]>   { let Latency = 1; }
   def : WriteRes<WriteShlAdd,   [It2UnitA]>   { let Latency = 1; }
-  def : WriteRes<WriteMMALU,    [It2UnitA]>   { let Latency = 2; }
+  def : WriteRes<WriteMMALU,    [It2UnitA]>   { let Latency = 3; }
   def : WriteRes<WriteCmp,      [It2UnitA]>   { let Latency = 1; }
   def : WriteRes<WriteCmp2,     []>           { let Latency = 1; let NumMicroOps = 0; }
 
@@ -226,9 +236,11 @@ let SchedModel = Itanium2Model in {
   def : WriteRes<WriteCmpI,     [It2UnitI]>   { let Latency = 1; }
   def : WriteRes<WriteShift,    [It2UnitI]>   { let Latency = 1; }
   def : WriteRes<WriteShiftVar, [It2UnitI]>   { let Latency = 2; }
-  def : WriteRes<WriteMul,      [It2UnitI]>   { let Latency = 3; }
+  def : WriteRes<WriteMMI,      [It2UnitI]>   { let Latency = 3; }
+  def : WriteRes<WriteMul,      [It2UnitI0]>  { let Latency = 3; }
   def : WriteRes<WriteMovToBr,  [It2UnitI]>   { let Latency = 1; }
   def : WriteRes<WriteMovFromBr,[It2UnitI]>   { let Latency = 2; }
+  def : ReadAdvance<ReadMM, -2, [WriteALU, WriteShlAdd, WriteShift, WriteLoad, WriteLoadFill]>;
 
   // Memory M-unit (1-cycle L1D int load, 6-cycle L2D FP load, 5-cyc getf, 6-cyc setf).
   def : WriteRes<WriteLoad,     [It2UnitMLd]> { let Latency = 1; }
@@ -283,26 +295,30 @@ let SchedModel = MontecitoModel in {
   let BufferSize = 0 in {
     def MontUnitMLd : ProcResource<2>;
     def MontUnitMSt : ProcResource<2>;
-    def MontUnitI   : ProcResource<2>;
+    def MontUnitI0  : ProcResource<1>;
+    def MontUnitI1  : ProcResource<1>;
     def MontUnitF   : ProcResource<2>;
     def MontUnitB   : ProcResource<3>;
   }
 
+  def MontUnitI   : ProcResGroup<[MontUnitI0, MontUnitI1]>;
   def MontUnitM   : ProcResGroup<[MontUnitMLd, MontUnitMSt]>;
-  def MontUnitA   : ProcResGroup<[MontUnitMLd, MontUnitMSt, MontUnitI]>;
+  def MontUnitA   : ProcResGroup<[MontUnitMLd, MontUnitMSt, MontUnitI0, MontUnitI1]>;
 
   def : WriteRes<WriteALU,      [MontUnitA]>   { let Latency = 1; }
   def : WriteRes<WriteShlAdd,   [MontUnitA]>   { let Latency = 1; }
-  def : WriteRes<WriteMMALU,    [MontUnitA]>   { let Latency = 2; }
+  def : WriteRes<WriteMMALU,    [MontUnitA]>   { let Latency = 3; }
   def : WriteRes<WriteCmp,      [MontUnitA]>   { let Latency = 1; }
   def : WriteRes<WriteCmp2,     []>            { let Latency = 1; let NumMicroOps = 0; }
 
   def : WriteRes<WriteCmpI,     [MontUnitI]>   { let Latency = 1; }
   def : WriteRes<WriteShift,    [MontUnitI]>   { let Latency = 1; }
   def : WriteRes<WriteShiftVar, [MontUnitI]>   { let Latency = 2; }
-  def : WriteRes<WriteMul,      [MontUnitI]>   { let Latency = 3; }
+  def : WriteRes<WriteMMI,      [MontUnitI]>   { let Latency = 3; }
+  def : WriteRes<WriteMul,      [MontUnitI0]>  { let Latency = 3; }
   def : WriteRes<WriteMovToBr,  [MontUnitI]>   { let Latency = 1; }
   def : WriteRes<WriteMovFromBr,[MontUnitI]>   { let Latency = 2; }
+  def : ReadAdvance<ReadMM, -2, [WriteALU, WriteShlAdd, WriteShift, WriteLoad, WriteLoadFill]>;
 
   def : WriteRes<WriteLoad,     [MontUnitMLd]> { let Latency = 1; }
   def : WriteRes<WriteLoadFill, [MontUnitMLd]> { let Latency = 1; }
@@ -343,7 +359,7 @@ def TukwilaModel : SchedMachineModel {
   let IssueWidth = 6;        // 2 bundles (6 syllables) per cycle.
   let MicroOpBufferSize = 0; // Strictly in-order 8-stage EPIC pipeline.
   let LoadLatency = 1;       // 1-cycle L1D integer load.
-  let HighLatency = 7;       // Split 256 KB L2D / FP load latency.
+  let HighLatency = 6;       // 6-cycle L2D FP load / setf latency (9300 SDM Table 2-6).
   let MispredictPenalty = 6;
   let PostRAScheduler = 1;
   let CompleteModel = 1;
@@ -352,40 +368,45 @@ def TukwilaModel : SchedMachineModel {
 
 let SchedModel = TukwilaModel in {
   let BufferSize = 0 in {
-    def TukUnitMLd : ProcResource<2>;
-    def TukUnitMSt : ProcResource<2>;
-    def TukUnitI   : ProcResource<2>;
-    def TukUnitF   : ProcResource<2>;
-    def TukUnitB   : ProcResource<3>;
+    def TukUnitMLd : ProcResource<2>; // M0, M1: integer loads, ldfp*, ALU
+    def TukUnitMSt : ProcResource<2>; // M2, M3: stores, getf/setf (Table 2-5), ALU
+    def TukUnitI0  : ProcResource<1>; // I0: pmpy2/pmpyshr2 (Table 2-4), mux, shifts, MM, ALU
+    def TukUnitI1  : ProcResource<1>; // I1: unpack/mix/shifts, MM, ALU
+    def TukUnitF   : ProcResource<2>; // F0, F1: 4-cycle FMAC / XMA
+    def TukUnitB   : ProcResource<3>; // B0, B1, B2: branch units
   }
 
+  def TukUnitI   : ProcResGroup<[TukUnitI0, TukUnitI1]>;
   def TukUnitM   : ProcResGroup<[TukUnitMLd, TukUnitMSt]>;
-  def TukUnitA   : ProcResGroup<[TukUnitMLd, TukUnitMSt, TukUnitI]>;
+  def TukUnitA   : ProcResGroup<[TukUnitMLd, TukUnitMSt, TukUnitI0, TukUnitI1]>;
 
+  // Table 2-6 bypass latencies: ALU=1, MM->ALU=3, MM->MM=2, ALU/Load->MM=3, getf->MM=6.
   def : WriteRes<WriteALU,      [TukUnitA]>   { let Latency = 1; }
   def : WriteRes<WriteShlAdd,   [TukUnitA]>   { let Latency = 1; }
-  def : WriteRes<WriteMMALU,    [TukUnitA]>   { let Latency = 2; }
+  def : WriteRes<WriteMMALU,    [TukUnitA]>   { let Latency = 3; }
   def : WriteRes<WriteCmp,      [TukUnitA]>   { let Latency = 1; }
   def : WriteRes<WriteCmp2,     []>           { let Latency = 1; let NumMicroOps = 0; }
 
   def : WriteRes<WriteCmpI,     [TukUnitI]>   { let Latency = 1; }
   def : WriteRes<WriteShift,    [TukUnitI]>   { let Latency = 1; }
   def : WriteRes<WriteShiftVar, [TukUnitI]>   { let Latency = 2; }
-  def : WriteRes<WriteMul,      [TukUnitI]>   { let Latency = 3; }
+  def : WriteRes<WriteMMI,      [TukUnitI]>   { let Latency = 3; }
+  def : WriteRes<WriteMul,      [TukUnitI0]>  { let Latency = 3; }
   def : WriteRes<WriteMovToBr,  [TukUnitI]>   { let Latency = 1; }
   def : WriteRes<WriteMovFromBr,[TukUnitI]>   { let Latency = 2; }
+  def : ReadAdvance<ReadMM, -2, [WriteALU, WriteShlAdd, WriteShift, WriteLoad, WriteLoadFill]>;
 
   def : WriteRes<WriteLoad,     [TukUnitMLd]> { let Latency = 1; }
   def : WriteRes<WriteLoadFill, [TukUnitMLd]> { let Latency = 1; }
   def : WriteRes<WriteAdr,      []>           { let Latency = 1; let NumMicroOps = 0; }
   def : WriteRes<WriteStore,    [TukUnitMSt]> { let Latency = 1; }
   def : WriteRes<WriteAtomic,   [TukUnitMLd]> { let Latency = 5; }
-  def : WriteRes<WriteFPLoad,     [TukUnitM]>   { let Latency = 7; }
-  def : WriteRes<WriteFPLoadPair, [TukUnitMLd]> { let Latency = 7; }
-  def : WriteRes<WriteFPLoad2,    []>           { let Latency = 7; let NumMicroOps = 0; }
+  def : WriteRes<WriteFPLoad,     [TukUnitM]>   { let Latency = 6; }
+  def : WriteRes<WriteFPLoadPair, [TukUnitMLd]> { let Latency = 6; }
+  def : WriteRes<WriteFPLoad2,    []>           { let Latency = 6; let NumMicroOps = 0; }
   def : WriteRes<WriteFPStore,  [TukUnitMSt]> { let Latency = 1; }
-  def : WriteRes<WriteGetf,     [TukUnitMLd]> { let Latency = 5; }
-  def : WriteRes<WriteSetf,     [TukUnitM]>   { let Latency = 7; }
+  def : WriteRes<WriteGetf,     [TukUnitMSt]> { let Latency = 5; }
+  def : WriteRes<WriteSetf,     [TukUnitMSt]> { let Latency = 6; }
   def : WriteRes<WriteAlloc,    [TukUnitMLd]> { let Latency = 1; let BeginGroup = 1; }
 
   def : WriteRes<WriteFMAC,     [TukUnitF]>   { let Latency = 4; }
@@ -451,7 +472,9 @@ let SchedModel = PoulsonModel in {
   def : WriteRes<WriteCmpI,     [PoulsonUnitI]>     { let Latency = 1; }
   def : WriteRes<WriteShift,    [PoulsonUnitI]>     { let Latency = 1; }
   def : WriteRes<WriteShiftVar, [PoulsonUnitI]>     { let Latency = 2; }
+  def : WriteRes<WriteMMI,      [PoulsonUnitI]>     { let Latency = 2; }
   def : WriteRes<WriteMul,      [PoulsonUnitI0]>    { let Latency = 4; }
+  def : ReadAdvance<ReadMM, 0>;
   def : WriteRes<WriteMovToBr,  [PoulsonUnitI]>     { let Latency = 1; }
   def : WriteRes<WriteMovFromBr,[PoulsonUnitI]>     { let Latency = 2; }
 

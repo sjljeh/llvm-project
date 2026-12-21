@@ -2274,8 +2274,48 @@ std::optional<unsigned> IA64InstrInfo::getOperandLatency(
       if (DefPos < SCDesc->NumWriteLatencyEntries) {
         const MCWriteLatencyEntry *WLE =
             Subtarget.getWriteLatencyEntry(SCDesc, DefPos);
-        if (WLE && WLE->Cycles >= 0)
-          return static_cast<unsigned>(WLE->Cycles);
+        if (WLE && WLE->Cycles >= 0) {
+          unsigned Latency = static_cast<unsigned>(WLE->Cycles);
+          const MCSchedClassDesc *UseDesc =
+              SM.getSchedClassDesc(UseMI.getDesc().getSchedClass());
+          if (UseDesc && UseDesc->isValid() &&
+              UseDesc->NumReadAdvanceEntries > 0) {
+            unsigned UsePos = 0;
+            for (unsigned I = 0; I < UseIdx; ++I) {
+              const MachineOperand &MO = UseMI.getOperand(I);
+              if (MO.isReg() && MO.readsReg() && !MO.isDef())
+                ++UsePos;
+            }
+            int Advance = Subtarget.getReadAdvanceCycles(
+                UseDesc, UsePos, WLE->WriteResourceID);
+            // Table 2-6 of Intel Itanium 9300 SDM (and Itanium 2/Montecito):
+            // Multimedia -> Multimedia bypass is 2 cycles (vs 3 to ALU), and
+            // getf -> Multimedia is 6 cycles (vs 5 to ALU).
+            if (Advance == 0 && !Subtarget.isItanium1() &&
+                !Subtarget.isPoulson()) {
+              int PredOpIdx = UseMI.findFirstPredOperandIdx();
+              bool UseReadsMM =
+                  PredOpIdx < 0 || UseIdx < static_cast<unsigned>(PredOpIdx);
+              if (UseReadsMM) {
+                // DefMI is a Multimedia producer (WriteMMALU/WriteMMI/WriteMul)
+                // iff its scheduling class also uses ReadMM.
+                if (SCDesc->NumReadAdvanceEntries > 0 && Latency == 3)
+                  Advance = 1; // 3 -> 2 cycles (MM -> MM)
+                else if (Latency == 5 &&
+                         (DefMI.getOpcode() == IA64::GETF_SIG ||
+                          DefMI.getOpcode() == IA64::GETF_EXP ||
+                          DefMI.getOpcode() == IA64::GETF_S ||
+                          DefMI.getOpcode() == IA64::GETF_D))
+                  Advance = -1; // 5 -> 6 cycles (getf -> MM)
+              }
+            }
+            if (Advance > 0 && static_cast<unsigned>(Advance) > Latency)
+              return 0U;
+            Latency =
+                static_cast<unsigned>(static_cast<int>(Latency) - Advance);
+          }
+          return Latency;
+        }
       }
     }
   }

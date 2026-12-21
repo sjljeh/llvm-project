@@ -63,6 +63,8 @@ protected:
 
 void IA64CodeGenPassBuilder::addIRPasses(PassManagerWrapper &PMW) {
   addFunctionPass(AtomicExpandPass(getTM()), PMW);
+  if (getOptLevel() != CodeGenOptLevel::None)
+    addFunctionPass(IA64SIMDOptPass(), PMW);
   Base::addIRPasses(PMW);
 }
 

@@ -530,6 +530,9 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
     : TargetLowering(TM, STI), Subtarget(STI) {
   // Architectural register classes.
   addRegisterClass(MVT::i64, &IA64::GRRegClass);
+  addRegisterClass(MVT::v8i8, &IA64::GRRegClass);
+  addRegisterClass(MVT::v4i16, &IA64::GRRegClass);
+  addRegisterClass(MVT::v2i32, &IA64::GRRegClass);
   addRegisterClass(MVT::f32, &IA64::FRRegClass);
   addRegisterClass(MVT::f64, &IA64::FRRegClass);
   if (STI.isTargetELF())
@@ -570,7 +573,8 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::UDIVREM, MVT::i64, Custom);
   setTargetDAGCombine({ISD::MUL, ISD::SDIV, ISD::UDIV, ISD::SREM, ISD::UREM,
                        ISD::SDIVREM, ISD::UDIVREM, ISD::INTRINSIC_VOID,
-                       ISD::BRCOND, ISD::BR_CC});
+                       ISD::BRCOND, ISD::BR_CC, ISD::ZERO_EXTEND,
+                       ISD::SIGN_EXTEND, ISD::VECREDUCE_ADD});
 
   setOperationAction(ISD::CTPOP, MVT::i64, Legal);
   setOperationAction(ISD::BSWAP, MVT::i64, Legal);
@@ -665,7 +669,8 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setTruncStoreAction(MVT::f80, MVT::f64, Expand);
 
   // Post-increment loads (imm9 / reg) and stores (imm9), keyed by MemVT.
-  for (MVT VT : {MVT::i8, MVT::i16, MVT::i32, MVT::i64, MVT::f32, MVT::f64}) {
+  for (MVT VT : {MVT::i8, MVT::i16, MVT::i32, MVT::i64, MVT::v8i8, MVT::v4i16,
+                 MVT::v2i32, MVT::f32, MVT::f64}) {
     setIndexedLoadAction(ISD::POST_INC, VT, Legal);
     setIndexedStoreAction(ISD::POST_INC, VT, Legal);
   }
@@ -673,6 +678,74 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
     setIndexedLoadAction(ISD::POST_INC, MVT::f80, Legal);
     setIndexedStoreAction(ISD::POST_INC, MVT::f80, Legal);
   }
+
+  // 64-bit packed integer SIMD operations on GR (v8i8, v4i16, v2i32).
+  for (MVT VVT : {MVT::v8i8, MVT::v4i16, MVT::v2i32}) {
+    // Expand unsupported vector operations safely by default.
+    for (unsigned Opc :
+         {ISD::SDIV, ISD::UDIV, ISD::SREM, ISD::UREM, ISD::SDIVREM,
+          ISD::UDIVREM, ISD::MULHS, ISD::MULHU, ISD::SMUL_LOHI, ISD::UMUL_LOHI,
+          ISD::SMULO, ISD::UMULO, ISD::SADDO, ISD::UADDO, ISD::SSUBO,
+          ISD::USUBO, ISD::ROTL, ISD::ROTR, ISD::FSHL, ISD::FSHR, ISD::BSWAP,
+          ISD::BITREVERSE, ISD::CTPOP, ISD::CTLZ, ISD::CTTZ,
+          ISD::CTLZ_ZERO_POISON, ISD::CTTZ_ZERO_POISON, ISD::ABS, ISD::SMIN,
+          ISD::SMAX, ISD::UMIN, ISD::UMAX, ISD::SADDSAT, ISD::UADDSAT,
+          ISD::SSUBSAT, ISD::USUBSAT, ISD::AVGFLOORU, ISD::AVGFLOORS,
+          ISD::AVGCEILU, ISD::AVGCEILS, ISD::SHL, ISD::SRL, ISD::SRA,
+          ISD::SETCC, ISD::VSELECT, ISD::SELECT_CC, ISD::SIGN_EXTEND_INREG,
+          ISD::SIGN_EXTEND, ISD::ZERO_EXTEND, ISD::ANY_EXTEND, ISD::TRUNCATE,
+          ISD::SINT_TO_FP, ISD::UINT_TO_FP, ISD::FP_TO_SINT, ISD::FP_TO_UINT,
+          ISD::SCALAR_TO_VECTOR, ISD::CONCAT_VECTORS, ISD::EXTRACT_SUBVECTOR,
+          ISD::VECREDUCE_ADD, ISD::VECREDUCE_MUL, ISD::VECREDUCE_AND,
+          ISD::VECREDUCE_OR, ISD::VECREDUCE_XOR, ISD::VECREDUCE_SMAX,
+          ISD::VECREDUCE_SMIN, ISD::VECREDUCE_UMAX, ISD::VECREDUCE_UMIN,
+          ISD::ATOMIC_LOAD, ISD::ATOMIC_STORE})
+      setOperationAction(Opc, VVT, Expand);
+
+    // Expand all extending vector loads and truncating vector stores.
+    for (unsigned ExtType : {ISD::EXTLOAD, ISD::ZEXTLOAD, ISD::SEXTLOAD})
+      for (MVT MemVT : MVT::integer_fixedlen_vector_valuetypes())
+        setLoadExtAction(ExtType, VVT, MemVT, Expand);
+    for (MVT MemVT : MVT::integer_fixedlen_vector_valuetypes())
+      setTruncStoreAction(VVT, MemVT, Expand);
+
+    // Hardware-backed 64-bit packed integer SIMD operations.
+    setOperationAction(ISD::ADD, VVT, Legal);
+    setOperationAction(ISD::SUB, VVT, Legal);
+    setOperationAction(ISD::AND, VVT, Legal);
+    setOperationAction(ISD::OR, VVT, Legal);
+    setOperationAction(ISD::XOR, VVT, Legal);
+    setOperationAction(ISD::BITCAST, VVT, Legal);
+    setOperationAction(ISD::LOAD, VVT, Legal);
+    setOperationAction(ISD::STORE, VVT, Legal);
+    setOperationAction(ISD::SELECT, VVT, Legal);
+
+    setOperationAction(ISD::BUILD_VECTOR, VVT, Custom);
+    setOperationAction(ISD::SPLAT_VECTOR, VVT, Custom);
+    setOperationAction(ISD::EXTRACT_VECTOR_ELT, VVT, Custom);
+    setOperationAction(ISD::INSERT_VECTOR_ELT, VVT, Custom);
+    setOperationAction(ISD::VECTOR_SHUFFLE, VVT, Custom);
+  }
+  setOperationAction(ISD::MUL, MVT::v8i8, Expand);
+  setOperationAction(ISD::MUL, MVT::v4i16, Legal);
+  setOperationAction(ISD::MUL, MVT::v2i32, Custom);
+  setOperationAction({ISD::UMIN, ISD::UMAX, ISD::SADDSAT, ISD::UADDSAT,
+                      ISD::SSUBSAT, ISD::USUBSAT},
+                     MVT::v8i8, Legal);
+  setOperationAction({ISD::SMIN, ISD::SMAX, ISD::SADDSAT, ISD::UADDSAT,
+                      ISD::SSUBSAT, ISD::USUBSAT},
+                     MVT::v4i16, Legal);
+  setOperationAction({ISD::SHL, ISD::SRL, ISD::SRA}, MVT::v4i16, Custom);
+  setOperationAction({ISD::SHL, ISD::SRL, ISD::SRA}, MVT::v2i32, Custom);
+  setOperationAction({ISD::ZERO_EXTEND_VECTOR_INREG,
+                      ISD::SIGN_EXTEND_VECTOR_INREG,
+                      ISD::ANY_EXTEND_VECTOR_INREG},
+                     MVT::v4i16, Custom);
+  setOperationAction({ISD::ZERO_EXTEND_VECTOR_INREG,
+                      ISD::SIGN_EXTEND_VECTOR_INREG,
+                      ISD::ANY_EXTEND_VECTOR_INREG},
+                     MVT::v2i32, Custom);
+  setOperationAction(ISD::VECREDUCE_ADD, MVT::v2i32, Custom);
 
   // Floating-point operations.
   SmallVector<MVT, 3> FPVTs = {MVT::f32, MVT::f64};
@@ -914,6 +987,66 @@ const char *IA64TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "IA64ISD::WINEH_PARENT_BSP";
   case IA64ISD::LOAD_BB_IMGREL:
     return "IA64ISD::LOAD_BB_IMGREL";
+  case IA64ISD::PCMP1_EQ:
+    return "IA64ISD::PCMP1_EQ";
+  case IA64ISD::PCMP1_GT:
+    return "IA64ISD::PCMP1_GT";
+  case IA64ISD::PCMP2_EQ:
+    return "IA64ISD::PCMP2_EQ";
+  case IA64ISD::PCMP2_GT:
+    return "IA64ISD::PCMP2_GT";
+  case IA64ISD::PCMP4_EQ:
+    return "IA64ISD::PCMP4_EQ";
+  case IA64ISD::PCMP4_GT:
+    return "IA64ISD::PCMP4_GT";
+  case IA64ISD::UNPACK1_L:
+    return "IA64ISD::UNPACK1_L";
+  case IA64ISD::UNPACK1_H:
+    return "IA64ISD::UNPACK1_H";
+  case IA64ISD::UNPACK2_L:
+    return "IA64ISD::UNPACK2_L";
+  case IA64ISD::UNPACK2_H:
+    return "IA64ISD::UNPACK2_H";
+  case IA64ISD::UNPACK4_L:
+    return "IA64ISD::UNPACK4_L";
+  case IA64ISD::UNPACK4_H:
+    return "IA64ISD::UNPACK4_H";
+  case IA64ISD::MIX1_R:
+    return "IA64ISD::MIX1_R";
+  case IA64ISD::MIX1_L:
+    return "IA64ISD::MIX1_L";
+  case IA64ISD::MIX2_R:
+    return "IA64ISD::MIX2_R";
+  case IA64ISD::MIX2_L:
+    return "IA64ISD::MIX2_L";
+  case IA64ISD::MIX4_R:
+    return "IA64ISD::MIX4_R";
+  case IA64ISD::MIX4_L:
+    return "IA64ISD::MIX4_L";
+  case IA64ISD::MUX1:
+    return "IA64ISD::MUX1";
+  case IA64ISD::MUX2:
+    return "IA64ISD::MUX2";
+  case IA64ISD::PMPY2_R:
+    return "IA64ISD::PMPY2_R";
+  case IA64ISD::PMPY2_L:
+    return "IA64ISD::PMPY2_L";
+  case IA64ISD::PMPYSHR2:
+    return "IA64ISD::PMPYSHR2";
+  case IA64ISD::PMPYSHR2_U:
+    return "IA64ISD::PMPYSHR2_U";
+  case IA64ISD::PSHL2_IMM:
+    return "IA64ISD::PSHL2_IMM";
+  case IA64ISD::PSHR2_IMM:
+    return "IA64ISD::PSHR2_IMM";
+  case IA64ISD::PSHR2_U_IMM:
+    return "IA64ISD::PSHR2_U_IMM";
+  case IA64ISD::PSHL4_IMM:
+    return "IA64ISD::PSHL4_IMM";
+  case IA64ISD::PSHR4_IMM:
+    return "IA64ISD::PSHR4_IMM";
+  case IA64ISD::PSHR4_U_IMM:
+    return "IA64ISD::PSHR4_U_IMM";
   }
   return nullptr;
 }
@@ -972,11 +1105,15 @@ bool IA64TargetLowering::getPostIndexedAddressParts(
 
   if (!isTypeLegal(ValVT) || isa<FrameIndexSDNode>(Ptr))
     return false;
-  bool LegalMem = (ValVT == MVT::i64)
-                      ? (MemVT == MVT::i8 || MemVT == MVT::i16 ||
-                         MemVT == MVT::i32 || MemVT == MVT::i64)
-                      : (MemVT == MVT::f32 || MemVT == MVT::f64 ||
-                         (Subtarget.isTargetELF() && MemVT == MVT::f80));
+  bool IsPackedIntVec =
+      (ValVT == MVT::v8i8 || ValVT == MVT::v4i16 || ValVT == MVT::v2i32);
+  bool LegalMem =
+      (ValVT == MVT::i64)
+          ? (MemVT == MVT::i8 || MemVT == MVT::i16 || MemVT == MVT::i32 ||
+             MemVT == MVT::i64)
+          : (IsPackedIntVec ? (MemVT == ValVT)
+                            : (MemVT == MVT::f32 || MemVT == MVT::f64 ||
+                               (Subtarget.isTargetELF() && MemVT == MVT::f80)));
   if (!LegalMem)
     return false;
 
@@ -1690,7 +1827,10 @@ SDValue IA64TargetLowering::LowerFormalArguments(
         LoadVal = DAG.getLoad(VA.getLocVT(), DL, Chain, FIN,
                               MachinePointerInfo::getFixedStack(MF, FI));
         LoadChain = LoadVal.getValue(1);
-        LoadVal = DAG.getNode(ISD::TRUNCATE, DL, VA.getValVT(), LoadVal);
+        if (VA.getLocInfo() == CCValAssign::BCvt)
+          LoadVal = DAG.getNode(ISD::BITCAST, DL, VA.getValVT(), LoadVal);
+        else
+          LoadVal = DAG.getNode(ISD::TRUNCATE, DL, VA.getValVT(), LoadVal);
       } else {
         LoadVal = DAG.getLoad(VA.getValVT(), DL, Chain, FIN,
                               MachinePointerInfo::getFixedStack(MF, FI));
@@ -2160,8 +2300,12 @@ SDValue IA64TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
     Chain = Val.getValue(1);
     InGlue = Val.getValue(2);
 
-    if (VA.getValVT() != VA.getLocVT())
-      Val = DAG.getNode(ISD::TRUNCATE, DL, VA.getValVT(), Val);
+    if (VA.getValVT() != VA.getLocVT()) {
+      if (VA.getLocInfo() == CCValAssign::BCvt)
+        Val = DAG.getNode(ISD::BITCAST, DL, VA.getValVT(), Val);
+      else
+        Val = DAG.getNode(ISD::TRUNCATE, DL, VA.getValVT(), Val);
+    }
     InVals.push_back(Val);
   }
 
@@ -2199,6 +2343,9 @@ SDValue IA64TargetLowering::LowerReturn(
       break;
     case CCValAssign::AExt:
       Val = DAG.getNode(ISD::ANY_EXTEND, DL, VA.getLocVT(), Val);
+      break;
+    case CCValAssign::BCvt:
+      Val = DAG.getNode(ISD::BITCAST, DL, VA.getLocVT(), Val);
       break;
     default:
       llvm_unreachable("Unsupported IA-64 return LocInfo");
@@ -2327,6 +2474,528 @@ static SDValue synthesizeMulByPosConst(SDValue X, uint64_t M, unsigned MaxOps,
   }
 
   return SDValue();
+}
+
+//===----------------------------------------------------------------------===//
+// 64-Bit Packed Integer SIMD Lowering (v8i8, v4i16, v2i32 on GR)
+//===----------------------------------------------------------------------===//
+
+static bool isPackedIntVectorVT(EVT VT) {
+  return VT == MVT::v8i8 || VT == MVT::v4i16 || VT == MVT::v2i32;
+}
+
+static SDValue makeZeroPackedVec(MVT VT, const SDLoc &DL, SelectionDAG &DAG) {
+  return DAG.getBitcast(VT, DAG.getConstant(0, DL, MVT::i64));
+}
+
+static SDValue emitSplatPackedVec(MVT VT, SDValue Scalar, const SDLoc &DL,
+                                  SelectionDAG &DAG) {
+  if (auto *CN = dyn_cast<ConstantSDNode>(Scalar)) {
+    unsigned NumElts = VT.getVectorNumElements();
+    unsigned EltBits = 64U / NumElts;
+    uint64_t EltMask = (EltBits == 64) ? ~0ULL : ((1ULL << EltBits) - 1ULL);
+    uint64_t Lane = CN->getZExtValue() & EltMask;
+    uint64_t Packed = 0;
+    for (unsigned I = 0; I < NumElts; ++I)
+      Packed |= Lane << (I * EltBits);
+    return DAG.getBitcast(VT, DAG.getConstant(Packed, DL, MVT::i64));
+  }
+  if (Scalar.getValueType() != MVT::i64)
+    Scalar = DAG.getNode(ISD::ANY_EXTEND, DL, MVT::i64, Scalar);
+  SDValue InVec = DAG.getBitcast(VT, Scalar);
+  if (VT == MVT::v8i8)
+    return DAG.getNode(IA64ISD::MUX1, DL, MVT::v8i8, InVec,
+                       DAG.getTargetConstant(0x0, DL, MVT::i64)); // @brcst
+  if (VT == MVT::v4i16)
+    return DAG.getNode(IA64ISD::MUX2, DL, MVT::v4i16, InVec,
+                       DAG.getTargetConstant(0x0, DL, MVT::i64));
+  return DAG.getNode(IA64ISD::MIX4_R, DL, MVT::v2i32, InVec, InVec);
+}
+
+SDValue IA64TargetLowering::lowerBUILD_VECTOR(SDValue Op,
+                                              SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  MVT VT = Op.getSimpleValueType();
+  unsigned NumElts = VT.getVectorNumElements();
+  unsigned EltBits = 64U / NumElts;
+  uint64_t EltMask = (EltBits == 64) ? ~0ULL : ((1ULL << EltBits) - 1ULL);
+
+  bool AllConstOrUndef = true;
+  uint64_t PackedConst = 0;
+  SDValue SplatVal;
+  bool IsSplat = true;
+
+  for (unsigned I = 0; I < NumElts; ++I) {
+    SDValue E = Op.getOperand(I);
+    if (E.isUndef())
+      continue;
+    if (auto *CN = dyn_cast<ConstantSDNode>(E)) {
+      PackedConst |= (CN->getZExtValue() & EltMask) << (I * EltBits);
+    } else {
+      AllConstOrUndef = false;
+    }
+    if (!SplatVal)
+      SplatVal = E;
+    else if (SplatVal != E)
+      IsSplat = false;
+  }
+
+  if (AllConstOrUndef)
+    return DAG.getBitcast(VT, DAG.getConstant(PackedConst, DL, MVT::i64));
+
+  if (IsSplat && SplatVal)
+    return emitSplatPackedVec(VT, SplatVal, DL, DAG);
+
+  auto getEltAsVec = [&](unsigned Idx, MVT TargetVT) -> SDValue {
+    SDValue E = Op.getOperand(Idx);
+    if (E.isUndef())
+      return makeZeroPackedVec(TargetVT, DL, DAG);
+    if (E.getValueType() != MVT::i64)
+      E = DAG.getNode(ISD::ANY_EXTEND, DL, MVT::i64, E);
+    return DAG.getBitcast(TargetVT, E);
+  };
+
+  if (VT == MVT::v2i32) {
+    SDValue E0 = getEltAsVec(0, MVT::v2i32);
+    SDValue E1 = getEltAsVec(1, MVT::v2i32);
+    return DAG.getNode(IA64ISD::MIX4_R, DL, MVT::v2i32, E1, E0);
+  }
+  if (VT == MVT::v4i16) {
+    SDValue P01 = DAG.getNode(IA64ISD::MIX2_R, DL, MVT::v4i16,
+                              getEltAsVec(1, MVT::v4i16),
+                              getEltAsVec(0, MVT::v4i16));
+    SDValue P23 = DAG.getNode(IA64ISD::MIX2_R, DL, MVT::v4i16,
+                              getEltAsVec(3, MVT::v4i16),
+                              getEltAsVec(2, MVT::v4i16));
+    SDValue Packed = DAG.getNode(IA64ISD::MIX4_R, DL, MVT::v2i32,
+                                 DAG.getBitcast(MVT::v2i32, P23),
+                                 DAG.getBitcast(MVT::v2i32, P01));
+    return DAG.getBitcast(MVT::v4i16, Packed);
+  }
+  // MVT::v8i8: 3-level binary mix tree (mix1.r -> mix2.r -> mix4.r).
+  SDValue P01 = DAG.getNode(IA64ISD::MIX1_R, DL, MVT::v8i8,
+                            getEltAsVec(1, MVT::v8i8),
+                            getEltAsVec(0, MVT::v8i8));
+  SDValue P23 = DAG.getNode(IA64ISD::MIX1_R, DL, MVT::v8i8,
+                            getEltAsVec(3, MVT::v8i8),
+                            getEltAsVec(2, MVT::v8i8));
+  SDValue P45 = DAG.getNode(IA64ISD::MIX1_R, DL, MVT::v8i8,
+                            getEltAsVec(5, MVT::v8i8),
+                            getEltAsVec(4, MVT::v8i8));
+  SDValue P67 = DAG.getNode(IA64ISD::MIX1_R, DL, MVT::v8i8,
+                            getEltAsVec(7, MVT::v8i8),
+                            getEltAsVec(6, MVT::v8i8));
+  SDValue Q03 = DAG.getNode(IA64ISD::MIX2_R, DL, MVT::v4i16,
+                            DAG.getBitcast(MVT::v4i16, P23),
+                            DAG.getBitcast(MVT::v4i16, P01));
+  SDValue Q47 = DAG.getNode(IA64ISD::MIX2_R, DL, MVT::v4i16,
+                            DAG.getBitcast(MVT::v4i16, P67),
+                            DAG.getBitcast(MVT::v4i16, P45));
+  SDValue Packed = DAG.getNode(IA64ISD::MIX4_R, DL, MVT::v2i32,
+                               DAG.getBitcast(MVT::v2i32, Q47),
+                               DAG.getBitcast(MVT::v2i32, Q03));
+  return DAG.getBitcast(MVT::v8i8, Packed);
+}
+
+SDValue IA64TargetLowering::lowerSPLAT_VECTOR(SDValue Op,
+                                              SelectionDAG &DAG) const {
+  return emitSplatPackedVec(Op.getSimpleValueType(), Op.getOperand(0),
+                            SDLoc(Op), DAG);
+}
+
+SDValue IA64TargetLowering::lowerEXTRACT_VECTOR_ELT(SDValue Op,
+                                                    SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  SDValue Vec = Op.getOperand(0);
+  SDValue Idx = Op.getOperand(1);
+  MVT VecVT = Vec.getSimpleValueType();
+  MVT ResVT = Op.getSimpleValueType();
+  unsigned NumElts = VecVT.getVectorNumElements();
+  unsigned EltBits = 64U / NumElts;
+
+  SDValue Bits = DAG.getBitcast(MVT::i64, Vec);
+  SDValue Shifted;
+  if (auto *CN = dyn_cast<ConstantSDNode>(Idx)) {
+    unsigned Lane = static_cast<unsigned>(CN->getZExtValue()) & (NumElts - 1U);
+    unsigned Shift = Lane * EltBits;
+    Shifted = (Shift == 0)
+                  ? Bits
+                  : DAG.getNode(ISD::SRL, DL, MVT::i64, Bits,
+                                DAG.getConstant(Shift, DL, MVT::i64));
+  } else {
+    unsigned ShiftLog2 = llvm::Log2_32(EltBits);
+    SDValue ShiftAmt = DAG.getNode(ISD::SHL, DL, MVT::i64, Idx,
+                                   DAG.getConstant(ShiftLog2, DL, MVT::i64));
+    Shifted = DAG.getNode(ISD::SRL, DL, MVT::i64, Bits, ShiftAmt);
+  }
+  if (ResVT != MVT::i64)
+    return DAG.getNode(ISD::TRUNCATE, DL, ResVT, Shifted);
+  return Shifted;
+}
+
+SDValue IA64TargetLowering::lowerINSERT_VECTOR_ELT(SDValue Op,
+                                                   SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  SDValue Vec = Op.getOperand(0);
+  SDValue Val = Op.getOperand(1);
+  SDValue Idx = Op.getOperand(2);
+  MVT VT = Op.getSimpleValueType();
+  unsigned NumElts = VT.getVectorNumElements();
+  unsigned EltBits = 64U / NumElts;
+  uint64_t EltMask = (1ULL << EltBits) - 1ULL;
+
+  if (Val.getValueType() != MVT::i64)
+    Val = DAG.getNode(ISD::ANY_EXTEND, DL, MVT::i64, Val);
+  SDValue Bits = DAG.getBitcast(MVT::i64, Vec);
+  SDValue MaskedVal = DAG.getNode(ISD::AND, DL, MVT::i64, Val,
+                                  DAG.getConstant(EltMask, DL, MVT::i64));
+
+  SDValue Res;
+  if (auto *CN = dyn_cast<ConstantSDNode>(Idx)) {
+    unsigned Lane = static_cast<unsigned>(CN->getZExtValue()) & (NumElts - 1U);
+    unsigned Shift = Lane * EltBits;
+    SDValue Cleared =
+        DAG.getNode(ISD::AND, DL, MVT::i64, Bits,
+                    DAG.getConstant(~(EltMask << Shift), DL, MVT::i64));
+    SDValue Shifted =
+        (Shift == 0)
+            ? MaskedVal
+            : DAG.getNode(ISD::SHL, DL, MVT::i64, MaskedVal,
+                          DAG.getConstant(Shift, DL, MVT::i64));
+    Res = DAG.getNode(ISD::OR, DL, MVT::i64, Cleared, Shifted);
+  } else {
+    unsigned ShiftLog2 = llvm::Log2_32(EltBits);
+    SDValue Shift = DAG.getNode(ISD::SHL, DL, MVT::i64, Idx,
+                                DAG.getConstant(ShiftLog2, DL, MVT::i64));
+    SDValue LaneMask =
+        DAG.getNode(ISD::SHL, DL, MVT::i64,
+                    DAG.getConstant(EltMask, DL, MVT::i64), Shift);
+    SDValue InvMask = DAG.getNode(ISD::XOR, DL, MVT::i64, LaneMask,
+                                  DAG.getConstant(~0ULL, DL, MVT::i64));
+    SDValue Cleared = DAG.getNode(ISD::AND, DL, MVT::i64, Bits, InvMask);
+    SDValue Shifted = DAG.getNode(ISD::SHL, DL, MVT::i64, MaskedVal, Shift);
+    Res = DAG.getNode(ISD::OR, DL, MVT::i64, Cleared, Shifted);
+  }
+  return DAG.getBitcast(VT, Res);
+}
+
+SDValue IA64TargetLowering::lowerVECTOR_SHUFFLE(SDValue Op,
+                                                SelectionDAG &DAG) const {
+  auto *SVN = cast<ShuffleVectorSDNode>(Op);
+  SDLoc DL(Op);
+  MVT VT = Op.getSimpleValueType();
+  SDValue N0 = Op.getOperand(0);
+  SDValue N1 = Op.getOperand(1);
+  ArrayRef<int> Mask = SVN->getMask();
+  int NumElts = static_cast<int>(VT.getVectorNumElements());
+
+  auto matchMask = [&](ArrayRef<int> Pattern, bool SwapOps) -> bool {
+    for (int I = 0; I < NumElts; ++I) {
+      if (Mask[I] < 0)
+        continue;
+      int Expected = Pattern[I];
+      if (SwapOps)
+        Expected = (Expected < NumElts) ? (Expected + NumElts)
+                                        : (Expected - NumElts);
+      if (Mask[I] != Expected)
+        return false;
+    }
+    return true;
+  };
+
+  // Single-source check.
+  bool OnlyN0 = true;
+  bool OnlyN1 = true;
+  for (int M : Mask) {
+    if (M < 0)
+      continue;
+    if (M >= NumElts)
+      OnlyN0 = false;
+    else
+      OnlyN1 = false;
+  }
+
+  if (VT == MVT::v4i16) {
+    // Any unary v4i16 permutation is a single hardware `mux2`.
+    if (OnlyN0 || OnlyN1) {
+      SDValue Src = OnlyN0 ? N0 : N1;
+      unsigned Mht8 = 0;
+      for (int I = 0; I < 4; ++I) {
+        int Lane = (Mask[I] < 0) ? 0 : (Mask[I] & 3);
+        Mht8 |= static_cast<unsigned>(Lane) << (2 * I);
+      }
+      return DAG.getNode(IA64ISD::MUX2, DL, MVT::v4i16, Src,
+                         DAG.getTargetConstant(Mht8, DL, MVT::i64));
+    }
+    // Binary v4i16 unpack2 / mix2 patterns (note r2=hi/odd, r3=lo/even).
+    static const int Unpack2L[4] = {0, 4, 1, 5};
+    static const int Unpack2H[4] = {2, 6, 3, 7};
+    static const int Mix2R[4] = {0, 4, 2, 6};
+    static const int Mix2L[4] = {1, 5, 3, 7};
+    if (matchMask(Unpack2L, false))
+      return DAG.getNode(IA64ISD::UNPACK2_L, DL, MVT::v4i16, N1, N0);
+    if (matchMask(Unpack2L, true))
+      return DAG.getNode(IA64ISD::UNPACK2_L, DL, MVT::v4i16, N0, N1);
+    if (matchMask(Unpack2H, false))
+      return DAG.getNode(IA64ISD::UNPACK2_H, DL, MVT::v4i16, N1, N0);
+    if (matchMask(Unpack2H, true))
+      return DAG.getNode(IA64ISD::UNPACK2_H, DL, MVT::v4i16, N0, N1);
+    if (matchMask(Mix2R, false))
+      return DAG.getNode(IA64ISD::MIX2_R, DL, MVT::v4i16, N1, N0);
+    if (matchMask(Mix2R, true))
+      return DAG.getNode(IA64ISD::MIX2_R, DL, MVT::v4i16, N0, N1);
+    if (matchMask(Mix2L, false))
+      return DAG.getNode(IA64ISD::MIX2_L, DL, MVT::v4i16, N1, N0);
+    if (matchMask(Mix2L, true))
+      return DAG.getNode(IA64ISD::MIX2_L, DL, MVT::v4i16, N0, N1);
+  } else if (VT == MVT::v2i32) {
+    int M0 = Mask[0] < 0 ? 0 : Mask[0];
+    int M1 = Mask[1] < 0 ? 0 : Mask[1];
+    SDValue S0 = (M0 < 2) ? N0 : N1;
+    SDValue S1 = (M1 < 2) ? N0 : N1;
+    int L0 = M0 & 1;
+    int L1 = M1 & 1;
+    if (L0 == 0 && L1 == 0)
+      return DAG.getNode(IA64ISD::MIX4_R, DL, MVT::v2i32, S1, S0);
+    if (L0 == 1 && L1 == 1)
+      return DAG.getNode(IA64ISD::MIX4_L, DL, MVT::v2i32, S1, S0);
+  } else if (VT == MVT::v8i8) {
+    if (OnlyN0 || OnlyN1) {
+      SDValue Src = OnlyN0 ? N0 : N1;
+      auto matchUnary = [&](ArrayRef<int> Pat) {
+        for (int I = 0; I < 8; ++I)
+          if (Mask[I] >= 0 && (Mask[I] & 7) != Pat[I])
+            return false;
+        return true;
+      };
+      static const int Brcst[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+      static const int Rev[8] = {7, 6, 5, 4, 3, 2, 1, 0};
+      if (matchUnary(Brcst))
+        return DAG.getNode(IA64ISD::MUX1, DL, MVT::v8i8, Src,
+                           DAG.getTargetConstant(0x0, DL, MVT::i64));
+      if (matchUnary(Rev))
+        return DAG.getNode(IA64ISD::MUX1, DL, MVT::v8i8, Src,
+                           DAG.getTargetConstant(0xB, DL, MVT::i64));
+    }
+    static const int Unpack1L[8] = {0, 8, 1, 9, 2, 10, 3, 11};
+    static const int Unpack1H[8] = {4, 12, 5, 13, 6, 14, 7, 15};
+    static const int Mix1R[8] = {0, 8, 2, 10, 4, 12, 6, 14};
+    static const int Mix1L[8] = {1, 9, 3, 11, 5, 13, 7, 15};
+    if (matchMask(Unpack1L, false))
+      return DAG.getNode(IA64ISD::UNPACK1_L, DL, MVT::v8i8, N1, N0);
+    if (matchMask(Unpack1L, true))
+      return DAG.getNode(IA64ISD::UNPACK1_L, DL, MVT::v8i8, N0, N1);
+    if (matchMask(Unpack1H, false))
+      return DAG.getNode(IA64ISD::UNPACK1_H, DL, MVT::v8i8, N1, N0);
+    if (matchMask(Unpack1H, true))
+      return DAG.getNode(IA64ISD::UNPACK1_H, DL, MVT::v8i8, N0, N1);
+    if (matchMask(Mix1R, false))
+      return DAG.getNode(IA64ISD::MIX1_R, DL, MVT::v8i8, N1, N0);
+    if (matchMask(Mix1R, true))
+      return DAG.getNode(IA64ISD::MIX1_R, DL, MVT::v8i8, N0, N1);
+    if (matchMask(Mix1L, false))
+      return DAG.getNode(IA64ISD::MIX1_L, DL, MVT::v8i8, N1, N0);
+    if (matchMask(Mix1L, true))
+      return DAG.getNode(IA64ISD::MIX1_L, DL, MVT::v8i8, N0, N1);
+  }
+
+  // Generic fallback: extract lanes and rebuild with hardware mix tree.
+  SmallVector<SDValue, 8> Elts;
+  Elts.reserve(NumElts);
+  for (int I = 0; I < NumElts; ++I) {
+    int M = Mask[I];
+    if (M < 0) {
+      Elts.push_back(DAG.getUNDEF(MVT::i64));
+      continue;
+    }
+    SDValue Src = (M < NumElts) ? N0 : N1;
+    int Lane = (M < NumElts) ? M : (M - NumElts);
+    Elts.push_back(DAG.getNode(ISD::EXTRACT_VECTOR_ELT, DL, MVT::i64, Src,
+                               DAG.getConstant(Lane, DL, MVT::i64)));
+  }
+  return DAG.getBuildVector(VT, DL, Elts);
+}
+
+SDValue IA64TargetLowering::lowerVectorExtendInReg(SDValue Op,
+                                                   SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  MVT DstVT = Op.getSimpleValueType();
+  SDValue Src = Op.getOperand(0);
+  MVT SrcVT = Src.getSimpleValueType();
+  bool IsSExt = (Op.getOpcode() == ISD::SIGN_EXTEND_VECTOR_INREG);
+
+  if (SrcVT == MVT::v8i8 && DstVT == MVT::v4i16) {
+    SDValue Zero = makeZeroPackedVec(MVT::v8i8, DL, DAG);
+    SDValue Hi = IsSExt ? DAG.getNode(IA64ISD::PCMP1_GT, DL, MVT::v8i8, Zero, Src)
+                        : Zero;
+    SDValue Unp = DAG.getNode(IA64ISD::UNPACK1_L, DL, MVT::v8i8, Hi, Src);
+    return DAG.getBitcast(MVT::v4i16, Unp);
+  }
+  if (SrcVT == MVT::v4i16 && DstVT == MVT::v2i32) {
+    SDValue Zero = makeZeroPackedVec(MVT::v4i16, DL, DAG);
+    SDValue Hi = IsSExt ? DAG.getNode(IA64ISD::PCMP2_GT, DL, MVT::v4i16, Zero, Src)
+                        : Zero;
+    SDValue Unp = DAG.getNode(IA64ISD::UNPACK2_L, DL, MVT::v4i16, Hi, Src);
+    return DAG.getBitcast(MVT::v2i32, Unp);
+  }
+  if (SrcVT == MVT::v8i8 && DstVT == MVT::v2i32) {
+    SDValue Zero8 = makeZeroPackedVec(MVT::v8i8, DL, DAG);
+    SDValue Hi8 =
+        IsSExt ? DAG.getNode(IA64ISD::PCMP1_GT, DL, MVT::v8i8, Zero8, Src)
+               : Zero8;
+    SDValue Mid = DAG.getBitcast(
+        MVT::v4i16, DAG.getNode(IA64ISD::UNPACK1_L, DL, MVT::v8i8, Hi8, Src));
+    SDValue Zero16 = makeZeroPackedVec(MVT::v4i16, DL, DAG);
+    SDValue Hi16 =
+        IsSExt ? DAG.getNode(IA64ISD::PCMP2_GT, DL, MVT::v4i16, Zero16, Mid)
+               : Zero16;
+    SDValue Unp = DAG.getNode(IA64ISD::UNPACK2_L, DL, MVT::v4i16, Hi16, Mid);
+    return DAG.getBitcast(MVT::v2i32, Unp);
+  }
+  return SDValue();
+}
+
+SDValue IA64TargetLowering::lowerVectorMUL(SDValue Op,
+                                           SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  MVT VT = Op.getSimpleValueType();
+  if (VT != MVT::v2i32)
+    return SDValue();
+
+  SDValue LHS = Op.getOperand(0);
+  SDValue RHS = Op.getOperand(1);
+
+  // In a v2i32 GR, lane 0 sits in bits [31:0] (low16 = halfword 0) and lane 1
+  // sits in bits [63:32] (low16 = halfword 2). Whenever every 32-bit lane of
+  // both operands fits in signed int16_t (>= 17 sign bits), a single hardware
+  // `pmpy2.r` computes both 32-bit products directly with zero shuffles.
+  auto isSigned16SafeV2I32 = [&](SDValue V) -> bool {
+    if (DAG.ComputeNumSignBits(V) >= 17)
+      return true;
+    if (V.getOpcode() == IA64ISD::PSHR4_IMM) {
+      if (auto *CN = dyn_cast<ConstantSDNode>(V.getOperand(1)))
+        if (CN->getZExtValue() >= 16)
+          return true;
+    }
+    if (V.getOpcode() == IA64ISD::PSHR4_U_IMM) {
+      if (auto *CN = dyn_cast<ConstantSDNode>(V.getOperand(1)))
+        if (CN->getZExtValue() >= 17)
+          return true;
+    }
+    if (V.getOpcode() == ISD::AND) {
+      for (unsigned OpI = 0; OpI < 2; ++OpI) {
+        SDValue Mask = V.getOperand(OpI);
+        if (Mask.getOpcode() == ISD::BITCAST) {
+          if (auto *CN = dyn_cast<ConstantSDNode>(Mask.getOperand(0))) {
+            uint64_t M = CN->getZExtValue();
+            if (((M & 0xFFFF8000ULL) == 0) &&
+                (((M >> 32) & 0xFFFF8000ULL) == 0))
+              return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+  if (isSigned16SafeV2I32(LHS) && isSigned16SafeV2I32(RHS)) {
+    return DAG.getNode(IA64ISD::PMPY2_R, DL, MVT::v2i32,
+                       DAG.getBitcast(MVT::v4i16, LHS),
+                       DAG.getBitcast(MVT::v4i16, RHS));
+  }
+
+  // General 32x32 -> 32 v2i32 multiply: scalarize two i64 multiplies + mix4.r.
+  SDValue LBits = DAG.getBitcast(MVT::i64, LHS);
+  SDValue RBits = DAG.getBitcast(MVT::i64, RHS);
+  SDValue LHi =
+      DAG.getNode(ISD::SRL, DL, MVT::i64, LBits, DAG.getConstant(32, DL, MVT::i64));
+  SDValue RHi =
+      DAG.getNode(ISD::SRL, DL, MVT::i64, RBits, DAG.getConstant(32, DL, MVT::i64));
+  SDValue P0 = DAG.getNode(ISD::MUL, DL, MVT::i64, LBits, RBits);
+  SDValue P1 = DAG.getNode(ISD::MUL, DL, MVT::i64, LHi, RHi);
+  return DAG.getNode(IA64ISD::MIX4_R, DL, MVT::v2i32,
+                     DAG.getBitcast(MVT::v2i32, P1),
+                     DAG.getBitcast(MVT::v2i32, P0));
+}
+
+SDValue IA64TargetLowering::lowerVectorShift(SDValue Op,
+                                             SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  MVT VT = Op.getSimpleValueType();
+  if (VT != MVT::v4i16 && VT != MVT::v2i32)
+    return SDValue();
+
+  SDValue Val = Op.getOperand(0);
+  SDValue Amt = Op.getOperand(1);
+  unsigned EltBits = VT.getScalarSizeInBits();
+  unsigned NumElts = VT.getVectorNumElements();
+  uint64_t EltMask = (1ULL << EltBits) - 1ULL;
+
+  // Match splat constant shift amount (SPLAT_VECTOR, BUILD_VECTOR, or
+  // BITCAST(i64 const)).
+  std::optional<uint64_t> SplatAmt;
+  if (Amt.getOpcode() == ISD::SPLAT_VECTOR) {
+    if (auto *CN = dyn_cast<ConstantSDNode>(Amt.getOperand(0)))
+      SplatAmt = CN->getZExtValue() & EltMask;
+  } else if (auto *BV = dyn_cast<BuildVectorSDNode>(Amt)) {
+    APInt SplatVal, SplatUndef;
+    unsigned SplatBitSize = 0;
+    bool HasAnyUndefs = false;
+    if (BV->isConstantSplat(SplatVal, SplatUndef, SplatBitSize, HasAnyUndefs,
+                            EltBits))
+      SplatAmt = SplatVal.getZExtValue() & EltMask;
+  } else if (Amt.getOpcode() == ISD::BITCAST) {
+    if (auto *CN = dyn_cast<ConstantSDNode>(Amt.getOperand(0))) {
+      uint64_t Raw = CN->getZExtValue();
+      uint64_t Lane0 = Raw & EltMask;
+      bool AllEq = true;
+      for (unsigned I = 1; I < NumElts; ++I) {
+        if (((Raw >> (I * EltBits)) & EltMask) != Lane0) {
+          AllEq = false;
+          break;
+        }
+      }
+      if (AllEq)
+        SplatAmt = Lane0;
+    }
+  }
+  if (!SplatAmt || *SplatAmt >= EltBits)
+    return SDValue();
+  if (*SplatAmt == 0)
+    return Val;
+
+  unsigned TargetOpc = 0;
+  switch (Op.getOpcode()) {
+  case ISD::SHL:
+    TargetOpc = (VT == MVT::v4i16) ? IA64ISD::PSHL2_IMM : IA64ISD::PSHL4_IMM;
+    break;
+  case ISD::SRL:
+    TargetOpc =
+        (VT == MVT::v4i16) ? IA64ISD::PSHR2_U_IMM : IA64ISD::PSHR4_U_IMM;
+    break;
+  case ISD::SRA:
+    TargetOpc = (VT == MVT::v4i16) ? IA64ISD::PSHR2_IMM : IA64ISD::PSHR4_IMM;
+    break;
+  default:
+    return SDValue();
+  }
+  return DAG.getNode(TargetOpc, DL, VT, Val,
+                     DAG.getTargetConstant(*SplatAmt, DL, MVT::i64));
+}
+
+SDValue IA64TargetLowering::lowerVECREDUCE_ADD(SDValue Op,
+                                               SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  SDValue Src = Op.getOperand(0);
+  EVT ResVT = Op.getValueType();
+  if (Src.getValueType() != MVT::v2i32)
+    return SDValue();
+  SDValue Bits = DAG.getBitcast(MVT::i64, Src);
+  SDValue Hi =
+      DAG.getNode(ISD::SRL, DL, MVT::i64, Bits, DAG.getConstant(32, DL, MVT::i64));
+  SDValue Sum = DAG.getNode(ISD::ADD, DL, MVT::i64, Bits, Hi);
+  if (ResVT != MVT::i64)
+    return DAG.getNode(ISD::TRUNCATE, DL, ResVT, Sum);
+  return Sum;
 }
 
 static SDValue lowerMulConstant(SDValue Op, SelectionDAG &DAG) {
@@ -2847,10 +3516,34 @@ SDValue IA64TargetLowering::LowerOperation(SDValue Op,
   SDLoc DL(Op);
   switch (Op.getOpcode()) {
   case ISD::MUL: {
+    if (Op.getValueType() == MVT::v2i32)
+      return lowerVectorMUL(Op, DAG);
     if (SDValue Res = lowerMulConstant(Op, DAG))
       return Res;
     return Op;
   }
+  case ISD::BUILD_VECTOR:
+    return lowerBUILD_VECTOR(Op, DAG);
+  case ISD::SPLAT_VECTOR:
+    return lowerSPLAT_VECTOR(Op, DAG);
+  case ISD::EXTRACT_VECTOR_ELT:
+    return lowerEXTRACT_VECTOR_ELT(Op, DAG);
+  case ISD::INSERT_VECTOR_ELT:
+    return lowerINSERT_VECTOR_ELT(Op, DAG);
+  case ISD::VECTOR_SHUFFLE:
+    return lowerVECTOR_SHUFFLE(Op, DAG);
+  case ISD::ZERO_EXTEND_VECTOR_INREG:
+  case ISD::SIGN_EXTEND_VECTOR_INREG:
+  case ISD::ANY_EXTEND_VECTOR_INREG:
+    return lowerVectorExtendInReg(Op, DAG);
+  case ISD::SHL:
+  case ISD::SRL:
+  case ISD::SRA:
+    if (Op.getValueType().isVector())
+      return lowerVectorShift(Op, DAG);
+    return SDValue();
+  case ISD::VECREDUCE_ADD:
+    return lowerVECREDUCE_ADD(Op, DAG);
   case ISD::SDIV:
   case ISD::UDIV:
   case ISD::SREM:
@@ -3359,6 +4052,192 @@ static SDValue combineLoopDecrementBranch(SDNode *N,
 SDValue IA64TargetLowering::PerformDAGCombine(SDNode *N,
                                               DAGCombinerInfo &DCI) const {
   unsigned Opc = N->getOpcode();
+  // 64-bit packed integer SIMD pre-legalize DAG combines:
+  //   1. zext/sext v8i8 -> v8i16 (and 4-element slices of v8i8 -> v4i16) into
+  //      hardware unpack1.l / unpack1.h (+ shared pcmp1.gt for sext).
+  //   2. Widening narrow-16 vector multiply (v2i32 even/odd slices or v4i32)
+  //      into hardware pmpy2.r / pmpy2.l.
+  //   3. Multi-register v4i32/v8i32 vecreduce_add into padd4 tree.
+  if (DCI.isBeforeLegalize()) {
+    SelectionDAG &DAG = DCI.DAG;
+    SDLoc DL(N);
+    auto emitUnpack1FromV8I8 = [&](SDValue SrcV8, bool IsHighHalf,
+                                   bool IsSExt) -> SDValue {
+      SDValue Zero = makeZeroPackedVec(MVT::v8i8, DL, DAG);
+      SDValue Hi =
+          IsSExt ? DAG.getNode(IA64ISD::PCMP1_GT, DL, MVT::v8i8, Zero, SrcV8)
+                 : Zero;
+      unsigned UnpOpc =
+          IsHighHalf ? IA64ISD::UNPACK1_H : IA64ISD::UNPACK1_L;
+      return DAG.getBitcast(MVT::v4i16,
+                            DAG.getNode(UnpOpc, DL, MVT::v8i8, Hi, SrcV8));
+    };
+
+    if (Opc == ISD::ZERO_EXTEND || Opc == ISD::SIGN_EXTEND) {
+      bool IsSExt = (Opc == ISD::SIGN_EXTEND);
+      EVT DstVT = N->getValueType(0);
+      SDValue Src = N->getOperand(0);
+      EVT SrcVT = Src.getValueType();
+      if (DstVT == MVT::v8i16 && SrcVT == MVT::v8i8) {
+        SDValue Lo = emitUnpack1FromV8I8(Src, /*IsHighHalf=*/false, IsSExt);
+        SDValue Hi = emitUnpack1FromV8I8(Src, /*IsHighHalf=*/true, IsSExt);
+        return DAG.getNode(ISD::CONCAT_VECTORS, DL, MVT::v8i16, Lo, Hi);
+      }
+      if (DstVT == MVT::v4i16 && SrcVT == MVT::v4i8 &&
+          Src.getOpcode() == ISD::EXTRACT_SUBVECTOR &&
+          Src.getOperand(0).getValueType() == MVT::v8i8) {
+        uint64_t Idx = Src.getConstantOperandVal(1);
+        if (Idx == 0 || Idx == 4)
+          return emitUnpack1FromV8I8(Src.getOperand(0), Idx == 4, IsSExt);
+      }
+    }
+
+    if (Opc == ISD::MUL) {
+      EVT VT = N->getValueType(0);
+      SDValue LHS = N->getOperand(0);
+      SDValue RHS = N->getOperand(1);
+
+      // Recognize a v2i32 operand extended from even (<0,2>) or odd (<1,3>)
+      // signed-16-safe lanes of a v4i16 vector -> single pmpy2.r / pmpy2.l.
+      auto matchPmpy2Slice = [&](SDValue V, SDValue &BaseV4I16,
+                                 bool &IsOdd) -> bool {
+        if (V.getOpcode() != ISD::SIGN_EXTEND &&
+            V.getOpcode() != ISD::ZERO_EXTEND)
+          return false;
+        bool IsZExt = (V.getOpcode() == ISD::ZERO_EXTEND);
+        SDValue Narrow = V.getOperand(0);
+        EVT NarrowVT = Narrow.getValueType();
+        // Accept sext v2i16->v2i32, or zext v2i16->v2i32 when bit 15 is 0
+        // (e.g., produced by unpack1.{l,h}(r0, v8i8)).
+        if (NarrowVT != MVT::v2i16)
+          return false;
+        // Match shuffle/extract of lanes <0,2> (even) or <1,3> (odd) from v4i16.
+        // In SelectionDAG, shufflevector <4 x i16> <0, 2> becomes
+        // extract_subvector(vector_shuffle(v4i16, undef, <0, 2, u, u>), 0) or
+        // build_vector(extract(v4i16, 0), extract(v4i16, 2)).
+        SDValue Src4;
+        int L0 = -1, L1 = -1;
+        if (Narrow.getOpcode() == ISD::EXTRACT_SUBVECTOR &&
+            Narrow.getOperand(0).getValueType() == MVT::v4i16) {
+          uint64_t BaseIdx = Narrow.getConstantOperandVal(1);
+          SDValue Sub = Narrow.getOperand(0);
+          if (auto *SVN = dyn_cast<ShuffleVectorSDNode>(Sub)) {
+            Src4 = SVN->getOperand(0);
+            L0 = SVN->getMaskElt(BaseIdx);
+            L1 = SVN->getMaskElt(BaseIdx + 1);
+          }
+        } else if (Narrow.getOpcode() == ISD::BUILD_VECTOR) {
+          SDValue E0 = Narrow.getOperand(0);
+          SDValue E1 = Narrow.getOperand(1);
+          if (E0.getOpcode() == ISD::EXTRACT_VECTOR_ELT &&
+              E1.getOpcode() == ISD::EXTRACT_VECTOR_ELT &&
+              E0.getOperand(0) == E1.getOperand(0) &&
+              E0.getOperand(0).getValueType() == MVT::v4i16 &&
+              isa<ConstantSDNode>(E0.getOperand(1)) &&
+              isa<ConstantSDNode>(E1.getOperand(1))) {
+            Src4 = E0.getOperand(0);
+            L0 = static_cast<int>(E0.getConstantOperandVal(1));
+            L1 = static_cast<int>(E1.getConstantOperandVal(1));
+          }
+        }
+        if (!Src4)
+          return false;
+        if (L0 == 0 && L1 == 2)
+          IsOdd = false;
+        else if (L0 == 1 && L1 == 3)
+          IsOdd = true;
+        else
+          return false;
+
+        if (IsZExt) {
+          // Verify every 16-bit lane of Src4 fits in signed int16_t ([0..32767]).
+          bool SafeZExt = false;
+          if (Src4.getOpcode() == ISD::ZERO_EXTEND &&
+              Src4.getOperand(0).getValueType() == MVT::v4i8)
+            SafeZExt = true;
+          else if (Src4.getOpcode() == ISD::BITCAST &&
+                   (Src4.getOperand(0).getOpcode() == IA64ISD::UNPACK1_L ||
+                    Src4.getOperand(0).getOpcode() == IA64ISD::UNPACK1_H)) {
+            SDValue HiArg = Src4.getOperand(0).getOperand(0);
+            if (HiArg.getOpcode() == ISD::BITCAST &&
+                isNullConstant(HiArg.getOperand(0)))
+              SafeZExt = true;
+          } else if (DAG.MaskedValueIsZero(
+                         Src4, APInt(16, 0x8000))) {
+            SafeZExt = true;
+          }
+          if (!SafeZExt)
+            return false;
+        }
+        BaseV4I16 = Src4;
+        return true;
+      };
+
+      if (VT == MVT::v2i32) {
+        SDValue A4, B4;
+        bool OddA = false, OddB = false;
+        if (matchPmpy2Slice(LHS, A4, OddA) && matchPmpy2Slice(RHS, B4, OddB) &&
+            OddA == OddB) {
+          return DAG.getNode(OddA ? IA64ISD::PMPY2_L : IA64ISD::PMPY2_R, DL,
+                             MVT::v2i32, A4, B4);
+        }
+      }
+
+      // General ordered v4i32 widening multiply from signed-16-safe v4i16/v4i8:
+      // pmpy2.r + pmpy2.l + mix4.r + mix4.l.
+      auto getSafeSignedV4I16 = [&](SDValue V) -> SDValue {
+        if (V.getOpcode() == ISD::SIGN_EXTEND &&
+            V.getOperand(0).getValueType() == MVT::v4i16)
+          return V.getOperand(0);
+        if ((V.getOpcode() == ISD::SIGN_EXTEND ||
+             V.getOpcode() == ISD::ZERO_EXTEND) &&
+            V.getOperand(0).getValueType() == MVT::v4i8) {
+          return DAG.getNode(V.getOpcode(), DL, MVT::v4i16, V.getOperand(0));
+        }
+        if (V.getOpcode() == ISD::ZERO_EXTEND &&
+            V.getOperand(0).getValueType() == MVT::v4i16 &&
+            DAG.MaskedValueIsZero(V.getOperand(0), APInt(16, 0x8000)))
+          return V.getOperand(0);
+        return SDValue();
+      };
+      if (VT == MVT::v4i32) {
+        SDValue A4 = getSafeSignedV4I16(LHS);
+        SDValue B4 = getSafeSignedV4I16(RHS);
+        if (A4 && B4) {
+          SDValue Pr = DAG.getNode(IA64ISD::PMPY2_R, DL, MVT::v2i32, A4, B4);
+          SDValue Pl = DAG.getNode(IA64ISD::PMPY2_L, DL, MVT::v2i32, A4, B4);
+          SDValue Lo = DAG.getNode(IA64ISD::MIX4_R, DL, MVT::v2i32, Pl, Pr);
+          SDValue Hi = DAG.getNode(IA64ISD::MIX4_L, DL, MVT::v2i32, Pl, Pr);
+          return DAG.getNode(ISD::CONCAT_VECTORS, DL, MVT::v4i32, Lo, Hi);
+        }
+      }
+    }
+
+    if (Opc == ISD::VECREDUCE_ADD) {
+      SDValue Src = N->getOperand(0);
+      EVT SrcVT = Src.getValueType();
+      EVT ResVT = N->getValueType(0);
+      if (SrcVT == MVT::v2i32 && (ResVT == MVT::i32 || ResVT == MVT::i64)) {
+        SDValue Bits = DAG.getBitcast(MVT::i64, Src);
+        SDValue Hi = DAG.getNode(ISD::SRL, DL, MVT::i64, Bits,
+                                 DAG.getConstant(32, DL, MVT::i64));
+        SDValue Sum = DAG.getNode(ISD::ADD, DL, MVT::i64, Bits, Hi);
+        return (ResVT == MVT::i64) ? Sum
+                                   : DAG.getNode(ISD::TRUNCATE, DL, ResVT, Sum);
+      }
+      if (SrcVT == MVT::v4i32 || SrcVT == MVT::v8i32) {
+        unsigned HalfN = SrcVT.getVectorNumElements() / 2;
+        EVT HalfVT = EVT::getVectorVT(*DAG.getContext(), MVT::i32, HalfN);
+        SDValue Lo = DAG.getNode(ISD::EXTRACT_SUBVECTOR, DL, HalfVT, Src,
+                                 DAG.getVectorIdxConstant(0, DL));
+        SDValue Hi = DAG.getNode(ISD::EXTRACT_SUBVECTOR, DL, HalfVT, Src,
+                                 DAG.getVectorIdxConstant(HalfN, DL));
+        SDValue Sum = DAG.getNode(ISD::ADD, DL, HalfVT, Lo, Hi);
+        return DAG.getNode(ISD::VECREDUCE_ADD, DL, ResVT, Sum);
+      }
+    }
+  }
+
   if (Opc == IA64ISD::SHL) {
     if (auto *CN = dyn_cast<ConstantSDNode>(N->getOperand(1))) {
       uint64_t Shift = CN->getZExtValue();
@@ -3537,6 +4416,21 @@ IA64TargetLowering::expandUnalignedLoad(LoadSDNode *LD,
   EVT MemVT = LD->getMemoryVT();
   const DataLayout &DLData = DAG.getDataLayout();
   const Function &F = DAG.getMachineFunction().getFunction();
+
+  // Unaligned 64-bit packed integer SIMD loads (v8i8/v4i16/v2i32) delegate to
+  // the exact same unaligned i64 load expansion + zero-cost GR bitcast.
+  if (isPackedIntVectorVT(ValVT) && MemVT == ValVT && !LD->isIndexed() &&
+      LD->getExtensionType() == ISD::NON_EXTLOAD &&
+      LD->getAlign() < Align(8)) {
+    SDLoc DL(LD);
+    SDValue I64LD = DAG.getLoad(MVT::i64, DL, LD->getChain(), LD->getBasePtr(),
+                                LD->getPointerInfo(), LD->getAlign(),
+                                LD->getMemOperand()->getFlags(),
+                                LD->getAAInfo());
+    auto [Val, Chain] =
+        expandUnalignedLoad(cast<LoadSDNode>(I64LD.getNode()), DAG);
+    return {DAG.getBitcast(ValVT, Val), Chain};
+  }
 
   // Branchless, alignment-fault-free, page-fault-safe aligned-pair ld8 for
   // little-endian, non-volatile, non-atomic, unindexed unaligned i64 loads

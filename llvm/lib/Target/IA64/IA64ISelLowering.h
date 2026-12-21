@@ -136,6 +136,38 @@ enum NodeType : unsigned {
   /// Materialize 32-bit unsigned image-relative RVA (@imagerel(BlockAddress))
   /// into a 64-bit GR on Windows IA-64 COFF.
   LOAD_BB_IMGREL,
+
+  /// 64-bit packed integer SIMD multimedia operations (GR-resident).
+  PCMP1_EQ,
+  PCMP1_GT,
+  PCMP2_EQ,
+  PCMP2_GT,
+  PCMP4_EQ,
+  PCMP4_GT,
+  UNPACK1_L,
+  UNPACK1_H,
+  UNPACK2_L,
+  UNPACK2_H,
+  UNPACK4_L,
+  UNPACK4_H,
+  MIX1_R,
+  MIX1_L,
+  MIX2_R,
+  MIX2_L,
+  MIX4_R,
+  MIX4_L,
+  MUX1,
+  MUX2,
+  PMPY2_R,
+  PMPY2_L,
+  PMPYSHR2,
+  PMPYSHR2_U,
+  PSHL2_IMM,
+  PSHR2_IMM,
+  PSHR2_U_IMM,
+  PSHL4_IMM,
+  PSHR4_IMM,
+  PSHR4_U_IMM,
 };
 
 } // end namespace IA64ISD
@@ -293,6 +325,15 @@ private:
   SDValue lowerVAARG(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerDYNAMIC_STACKALLOC(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerGlobalTLSAddress(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerBUILD_VECTOR(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerSPLAT_VECTOR(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerEXTRACT_VECTOR_ELT(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerINSERT_VECTOR_ELT(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerVECTOR_SHUFFLE(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerVectorExtendInReg(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerVectorMUL(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerVectorShift(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerVECREDUCE_ADD(SDValue Op, SelectionDAG &DAG) const;
 };
 
 } // end namespace llvm

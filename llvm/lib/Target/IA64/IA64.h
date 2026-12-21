@@ -97,6 +97,11 @@ bool expandIA64EarlyPseudo(MachineInstr &MI, const IA64Subtarget &STI,
 // New Pass Manager (NPM) CodeGen Passes
 //===----------------------------------------------------------------------===//
 
+class IA64SIMDOptPass : public OptionalPassInfoMixin<IA64SIMDOptPass> {
+public:
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM);
+};
+
 class IA64DAGToDAGISelPass : public SelectionDAGISelPass {
 public:
   IA64DAGToDAGISelPass(IA64TargetMachine &TM,
@@ -175,6 +180,7 @@ public:
 FunctionPass *
 createIA64ISelDag(IA64TargetMachine &TM,
                   CodeGenOptLevel OptLevel = CodeGenOptLevel::Default);
+FunctionPass *createIA64SIMDOptPass();
 FunctionPass *createIA64OptExtPass();
 FunctionPass *createIA64PostIncFoldPass();
 FunctionPass *createIA64PrepareIfCvtPass();
@@ -183,6 +189,7 @@ FunctionPass *createIA64ExpandPseudoPass();
 FunctionPass *createIA64VLIWBundlerSchedulerPass();
 
 void initializeIA64AsmPrinterPass(PassRegistry &);
+void initializeIA64SIMDOptLegacyPassPass(PassRegistry &);
 void initializeIA64DAGToDAGISelLegacyPass(PassRegistry &);
 void initializeIA64OptExtLegacyPass(PassRegistry &);
 void initializeIA64PostIncFoldLegacyPass(PassRegistry &);

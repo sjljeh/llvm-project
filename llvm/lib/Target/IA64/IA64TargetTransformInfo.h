@@ -155,13 +155,30 @@ public:
   int getInliningLastCallToStaticBonus() const override { return 150; }
 
   unsigned getNumberOfRegisters(unsigned ClassID) const override {
-    // Expose 0 vector registers and a conservative 48-register scalar sweet
-    // spot inside IA-64's 128-entry GR/FR files to preserve RSE compactness.
-    return ClassID == 1 ? 0 : 48;
+    // Packed 64-bit integer SIMD (v8i8/v4i16/v2i32) lives directly in GR.
+    // Expose a conservative 48-register budget inside IA-64's 128-entry GR/FR
+    // files to preserve RSE compactness and rotating-register headroom.
+    return 48;
   }
 
   TypeSize getRegisterBitWidth(TTI::RegisterKind K) const override {
-    return TypeSize::getFixed(K == TTI::RGK_Scalar ? 64 : 0);
+    if (K == TTI::RGK_Scalar || K == TTI::RGK_FixedWidthVector)
+      return TypeSize::getFixed(64);
+    return TypeSize::getScalable(0);
+  }
+
+  unsigned getMinVectorRegisterBitWidth() const override { return 64; }
+
+  bool shouldMaximizeVectorBandwidth(TTI::VectorKind K,
+                                     Type *ElementTy) const override {
+    if (K == TTI::VectorKind::Scalable)
+      return false;
+    // Maximize fixed-width integer SIMD bandwidth (e.g. VF=8 for i8 -> i32
+    // widening dot products using ld8 + unpack1 + pmpy2 + padd4) while keeping
+    // FP loops scalar for ldfp8 + dual FMAC.
+    if (ElementTy && !ElementTy->isIntegerTy())
+      return false;
+    return true;
   }
 
   unsigned getInlineCallPenalty(const Function *F, const CallBase &Call,
@@ -390,6 +407,7 @@ public:
 
     bool HasCall = false;
     bool HasFP = false;
+    bool HasIntVector = false;
     bool HasExpensive = false;
     unsigned InstCount = 0;
     for (const BasicBlock *BB : L->blocks()) {
@@ -399,6 +417,8 @@ public:
         ++InstCount;
         if (I.getType()->isFPOrFPVectorTy())
           HasFP = true;
+        else if (I.getType()->isVectorTy())
+          HasIntVector = true;
         if (I.isVolatile() || isInlineExpensiveOp(I, nullptr))
           HasExpensive = true;
         else if (isa<CallBase>(&I) && !isa<IntrinsicInst>(&I))
@@ -408,7 +428,9 @@ public:
 
     UP.Threshold = HasFP ? 80 : 48;
     UP.FullUnrollMaxCount = 8;
-    if (HasExpensive) {
+    if (HasExpensive || HasIntVector) {
+      // Do not partial/runtime-unroll already-vectorized integer SIMD loops;
+      // keeping VF=8 un-unrolled preserves rotating-GR headroom for br.ctop SWP.
       UP.Runtime = false;
       UP.Partial = false;
       UP.UnrollRemainder = false;
@@ -446,6 +468,125 @@ public:
     return 2 * TTI::TCC_Basic;
   }
 
+  static bool isSigned16SafeValue(const Value *V) {
+    if (!V)
+      return false;
+    if (const auto *CI = dyn_cast<ConstantInt>(V))
+      return CI->getBitWidth() <= 64 && isInt<16>(CI->getSExtValue());
+    if (const auto *CV = dyn_cast<Constant>(V)) {
+      if (const auto *Splat = dyn_cast_or_null<ConstantInt>(CV->getSplatValue()))
+        return Splat->getBitWidth() <= 64 && isInt<16>(Splat->getSExtValue());
+    }
+    if (const auto *SExt = dyn_cast<SExtInst>(V)) {
+      Type *SrcElt = SExt->getSrcTy()->getScalarType();
+      return SrcElt->isIntegerTy() && SrcElt->getIntegerBitWidth() <= 16;
+    }
+    if (const auto *ZExt = dyn_cast<ZExtInst>(V)) {
+      Type *SrcElt = ZExt->getSrcTy()->getScalarType();
+      return SrcElt->isIntegerTy() && SrcElt->getIntegerBitWidth() <= 15;
+    }
+    if (const auto *BO = dyn_cast<BinaryOperator>(V)) {
+      if (BO->getOpcode() == Instruction::And) {
+        if (const auto *C = dyn_cast<ConstantInt>(BO->getOperand(1)))
+          return C->getValue().ule(0x7FFF);
+      }
+      if (BO->getOpcode() == Instruction::AShr) {
+        if (const auto *C = dyn_cast<ConstantInt>(BO->getOperand(1))) {
+          unsigned BW = BO->getType()->getScalarSizeInBits();
+          return BW > 16 && C->getValue().uge(BW - 16);
+        }
+      }
+      if (BO->getOpcode() == Instruction::LShr) {
+        if (const auto *C = dyn_cast<ConstantInt>(BO->getOperand(1))) {
+          unsigned BW = BO->getType()->getScalarSizeInBits();
+          return BW > 15 && C->getValue().uge(BW - 15);
+        }
+      }
+    }
+    return false;
+  }
+
+  static bool onlyFeedsWideningPmpy2(const Instruction *I) {
+    if (!I || I->use_empty())
+      return false;
+    for (const User *U : I->users()) {
+      const auto *Mul = dyn_cast<BinaryOperator>(U);
+      if (!Mul || Mul->getOpcode() != Instruction::Mul)
+        return false;
+      if (!Mul->getType()->getScalarType()->isIntegerTy(32))
+        return false;
+      const Value *Other =
+          (Mul->getOperand(0) == I) ? Mul->getOperand(1) : Mul->getOperand(0);
+      if (!isSigned16SafeValue(Other))
+        return false;
+    }
+    return true;
+  }
+
+  InstructionCost getMemoryOpCost(
+      unsigned Opcode, Type *Src, Align Alignment, unsigned AddressSpace,
+      TTI::TargetCostKind CostKind,
+      TTI::OperandValueInfo OpInfo = {TTI::OK_AnyValue, TTI::OP_None},
+      const Instruction *I = nullptr) const override {
+    if (auto *VTy = dyn_cast<FixedVectorType>(Src)) {
+      Type *EltTy = VTy->getElementType();
+      unsigned NumElts = VTy->getNumElements();
+      if (EltTy->isFloatingPointTy()) {
+        // FP vectors are not legal on IA-64; model scalarized memory ops so
+        // FP loops remain scalar (enabling ldfp8 + dual FMAC).
+        return NumElts * 2;
+      }
+      if (EltTy->isIntegerTy()) {
+        unsigned EltBits = EltTy->getIntegerBitWidth();
+        unsigned TotalBits = EltBits * NumElts;
+        if ((EltBits == 8 || EltBits == 16 || EltBits == 32) &&
+            TotalBits >= 64 && (TotalBits % 64) == 0) {
+          unsigned NumRegs = TotalBits / 64;
+          if (Alignment >= Align(8))
+            return NumRegs;
+          if (Opcode == Instruction::Load)
+            return 2 * NumRegs; // Versioned aligned ld8 fast path + pair fallback.
+          // Unaligned sub-64-bit stores must scalarize on IA-64.
+          unsigned StepBytes = std::max<unsigned>(1U, Alignment.value());
+          unsigned OpsPerReg = std::max<unsigned>(1U, 8U / StepBytes);
+          return NumRegs * OpsPerReg;
+        }
+      }
+    }
+    return BaseT::getMemoryOpCost(Opcode, Src, Alignment, AddressSpace,
+                                  CostKind, OpInfo, I);
+  }
+
+  bool shouldExpandReduction(const IntrinsicInst *II) const override {
+    if (II->getIntrinsicID() == Intrinsic::vector_reduce_add) {
+      if (auto *VTy = dyn_cast<FixedVectorType>(II->getArgOperand(0)->getType())) {
+        unsigned N = VTy->getNumElements();
+        if (VTy->getElementType()->isIntegerTy(32) &&
+            (N == 2 || N == 4 || N == 8))
+          return false;
+      }
+    }
+    return BaseT::shouldExpandReduction(II);
+  }
+
+  InstructionCost
+  getArithmeticReductionCost(unsigned Opcode, VectorType *Ty,
+                             std::optional<FastMathFlags> FMF,
+                             TTI::TargetCostKind CostKind) const override {
+    if (Opcode == Instruction::Add) {
+      if (auto *VTy = dyn_cast<FixedVectorType>(Ty)) {
+        Type *EltTy = VTy->getElementType();
+        unsigned NumElts = VTy->getNumElements();
+        if (EltTy->isIntegerTy(32) && NumElts >= 2 && isPowerOf2_32(NumElts)) {
+          // Binary tree of padd4 down to v2i32 + extr.u + add.
+          unsigned NumRegs = NumElts / 2;
+          return (NumRegs - 1) + 2;
+        }
+      }
+    }
+    return BaseT::getArithmeticReductionCost(Opcode, Ty, FMF, CostKind);
+  }
+
   InstructionCost getArithmeticInstrCost(
       unsigned Opcode, Type *Ty, TTI::TargetCostKind CostKind,
       TTI::OperandValueInfo Op1Info = {TTI::OK_AnyValue, TTI::OP_None},
@@ -453,6 +594,60 @@ public:
       ArrayRef<const Value *> Args = {}, const Instruction *CtxI = nullptr,
       const TargetLibraryInfo *TLibInfo = nullptr,
       ArrayRef<const Value *> Scalars = {}) const override {
+    if (auto *VTy = dyn_cast<FixedVectorType>(Ty)) {
+      Type *EltTy = VTy->getElementType();
+      unsigned NumElts = VTy->getNumElements();
+      if (EltTy->isFloatingPointTy()) {
+        // Penalize FP vector ops so FP loops stay scalar for ldfp8 + FMAC.
+        return NumElts * 4;
+      }
+      if (EltTy->isIntegerTy()) {
+        unsigned EltBits = EltTy->getIntegerBitWidth();
+        unsigned TotalBits = EltBits * NumElts;
+        unsigned NumRegs = std::max(1U, (TotalBits + 63U) / 64U);
+        if (EltBits == 8 || EltBits == 16 || EltBits == 32) {
+          switch (Opcode) {
+          case Instruction::Add:
+          case Instruction::Sub:
+          case Instruction::And:
+          case Instruction::Or:
+          case Instruction::Xor:
+            if (TotalBits >= 64 && (TotalBits % 64) == 0)
+              return NumRegs;
+            break;
+          case Instruction::Shl:
+          case Instruction::LShr:
+          case Instruction::AShr:
+            if ((EltBits == 16 || EltBits == 32) && Op2Info.isConstant() &&
+                TotalBits >= 64 && (TotalBits % 64) == 0)
+              return NumRegs;
+            break;
+          case Instruction::Mul:
+            if (EltBits == 16 && TotalBits >= 64 && (TotalBits % 64) == 0)
+              return 2 * NumRegs; // pmpyshr2.u on single I0 port.
+            if (EltBits == 32 && NumElts >= 2 && (NumElts % 2) == 0) {
+              const Value *Op0 = nullptr;
+              const Value *Op1 = nullptr;
+              if (Args.size() == 2) {
+                Op0 = Args[0];
+                Op1 = Args[1];
+              } else if (CtxI && CtxI->getOpcode() == Instruction::Mul &&
+                         CtxI->getNumOperands() >= 2) {
+                Op0 = CtxI->getOperand(0);
+                Op1 = CtxI->getOperand(1);
+              }
+              if (isSigned16SafeValue(Op0) && isSigned16SafeValue(Op1))
+                return 2 * (NumElts / 2); // 1 pmpy2.r/l per 2 lanes on I0.
+              // Full 32x32 vector multiply must scalarize through xma.l.
+              return 14 * (NumElts / 2);
+            }
+            break;
+          default:
+            break;
+          }
+        }
+      }
+    }
     if (!Ty->isVectorTy()) {
       switch (Opcode) {
       case Instruction::SDiv:
@@ -484,6 +679,40 @@ public:
   getCastInstrCost(unsigned Opcode, Type *Dst, Type *Src,
                    TTI::CastContextHint CCH, TTI::TargetCostKind CostKind,
                    const Instruction *I = nullptr) const override {
+    if (auto *DstV = dyn_cast<FixedVectorType>(Dst)) {
+      if (auto *SrcV = dyn_cast<FixedVectorType>(Src)) {
+        Type *DstElt = DstV->getElementType();
+        Type *SrcElt = SrcV->getElementType();
+        unsigned NumElts = DstV->getNumElements();
+        if (DstElt->isIntegerTy() && SrcElt->isIntegerTy() &&
+            (Opcode == Instruction::ZExt || Opcode == Instruction::SExt)) {
+          unsigned SrcBits = SrcElt->getIntegerBitWidth();
+          unsigned DstBits = DstElt->getIntegerBitWidth();
+          bool IsSExt = (Opcode == Instruction::SExt);
+          if (SrcBits == 8 && DstBits == 16 && NumElts >= 4) {
+            unsigned Unpacks = (NumElts + 3) / 4; // unpack1.l / unpack1.h
+            unsigned CmpOps = IsSExt ? ((NumElts + 7) / 8) : 0; // pcmp1.gt
+            return CmpOps + Unpacks;
+          }
+          if (SrcBits == 16 && DstBits == 32 && NumElts >= 2) {
+            if (IsSExt && onlyFeedsWideningPmpy2(I))
+              return 0; // Consumed directly by pmpy2.r / pmpy2.l.
+            unsigned Unpacks = (NumElts + 1) / 2; // unpack2.l / unpack2.h
+            unsigned CmpOps = IsSExt ? ((NumElts + 3) / 4) : 0; // pcmp2.gt
+            return CmpOps + Unpacks;
+          }
+          if (SrcBits == 8 && DstBits == 32 && NumElts >= 4) {
+            unsigned Unpacks1 = (NumElts + 3) / 4;
+            unsigned Cmp1 = IsSExt ? ((NumElts + 7) / 8) : 0;
+            if (onlyFeedsWideningPmpy2(I))
+              return Cmp1 + Unpacks1; // Only i8->i16 unpack; pmpy2 handles i16->i32.
+            unsigned Unpacks2 = (NumElts + 1) / 2;
+            unsigned Cmp2 = IsSExt ? ((NumElts + 3) / 4) : 0;
+            return Cmp1 + Unpacks1 + Cmp2 + Unpacks2;
+          }
+        }
+      }
+    }
     if (!Dst->isVectorTy() && !Src->isVectorTy() &&
         Dst->isFloatingPointTy() != Src->isFloatingPointTy()) {
       Type *FPTy = Dst->isFloatingPointTy() ? Dst : Src;
@@ -504,6 +733,38 @@ public:
   getIntrinsicInstrCost(const IntrinsicCostAttributes &ICA,
                         TTI::TargetCostKind CostKind) const override {
     Type *RetTy = ICA.getReturnType();
+    if (auto *VTy = dyn_cast<FixedVectorType>(RetTy)) {
+      Type *EltTy = VTy->getElementType();
+      unsigned NumElts = VTy->getNumElements();
+      if (EltTy->isIntegerTy()) {
+        unsigned EltBits = EltTy->getIntegerBitWidth();
+        unsigned TotalBits = EltBits * NumElts;
+        if (TotalBits >= 64 && (TotalBits % 64) == 0) {
+          unsigned NumRegs = TotalBits / 64;
+          switch (ICA.getID()) {
+          case Intrinsic::sadd_sat:
+          case Intrinsic::uadd_sat:
+          case Intrinsic::ssub_sat:
+          case Intrinsic::usub_sat:
+            if (EltBits == 8 || EltBits == 16)
+              return NumRegs;
+            break;
+          case Intrinsic::umin:
+          case Intrinsic::umax:
+            if (EltBits == 8)
+              return NumRegs;
+            break;
+          case Intrinsic::smin:
+          case Intrinsic::smax:
+            if (EltBits == 16)
+              return NumRegs;
+            break;
+          default:
+            break;
+          }
+        }
+      }
+    }
     if (!RetTy->isVectorTy()) {
       switch (ICA.getID()) {
       case Intrinsic::sqrt:

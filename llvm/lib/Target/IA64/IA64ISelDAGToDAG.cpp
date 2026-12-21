@@ -1287,6 +1287,10 @@ bool IA64DAGToDAGISel::selectIndexedLoad(LoadSDNode *LD) {
     default:
       return false;
     }
+  } else if ((ValVT == MVT::v8i8 || ValVT == MVT::v4i16 ||
+              ValVT == MVT::v2i32) &&
+             MemVT == ValVT) {
+    LoadOpc = IsImm9 ? IA64::LD8_IMM : IA64::LD8_REG;
   } else if (ValVT.isFloatingPoint()) {
     switch (MemVT.getSimpleVT().SimpleTy) {
     case MVT::f32:
@@ -1348,6 +1352,10 @@ bool IA64DAGToDAGISel::selectIndexedStore(StoreSDNode *ST) {
     default:
       return false;
     }
+  } else if ((ValVT == MVT::v8i8 || ValVT == MVT::v4i16 ||
+              ValVT == MVT::v2i32) &&
+             MemVT == ValVT && !ST->isTruncatingStore()) {
+    StoreOpc = IA64::ST8_IMM;
   } else if (ValVT.isFloatingPoint() && !ST->isTruncatingStore()) {
     switch (MemVT.getSimpleVT().SimpleTy) {
     case MVT::f32:
@@ -3877,12 +3885,16 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
             CurDAG->getMachineNode(IA64::MF, DL, MVT::Other, getP0(), Chain),
             0);
 
-      // Ordered volatile/acquire integer loads use ld{1,2,4,8}.acq.
-      if (ValVT == MVT::i64) {
+      // Ordered volatile/acquire integer & 64-bit packed SIMD loads use ld{1,2,4,8}.acq.
+      if (ValVT == MVT::i64 || ValVT == MVT::v8i8 || ValVT == MVT::v4i16 ||
+          ValVT == MVT::v2i32) {
         ISD::LoadExtType ExtType = LD->getExtensionType();
         unsigned LoadOpc = 0;
         unsigned SExtOpc = 0;
-        if (MemVT == MVT::i1 && ExtType == ISD::EXTLOAD) {
+        if (ValVT != MVT::i64) {
+          if (MemVT == ValVT)
+            LoadOpc = IA64::LD8_ACQ;
+        } else if (MemVT == MVT::i1 && ExtType == ISD::EXTLOAD) {
           LoadOpc = IA64::LD1_ACQ;
         } else if (MemVT == MVT::i8) {
           LoadOpc = IA64::LD1_ACQ;
@@ -3899,7 +3911,7 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
         if (LoadOpc != 0) {
           SDValue Ops[] = {LD->getBasePtr(), getP0(), Chain};
           SDNode *LoadNode = CurDAG->getMachineNode(
-              LoadOpc, DL, CurDAG->getVTList(MVT::i64, MVT::Other), Ops);
+              LoadOpc, DL, CurDAG->getVTList(ValVT, MVT::Other), Ops);
           CurDAG->setNodeMemRefs(cast<MachineSDNode>(LoadNode),
                                  {LD->getMemOperand()});
           SDValue Val(LoadNode, 0);
@@ -3966,11 +3978,14 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
       EVT ValVT = ST->getValue().getValueType();
       EVT MemVT = ST->getMemoryVT();
 
-      // Ordered volatile/release integer stores use st{1,2,4,8}.rel, with a
-      // trailing mf on SeqCst to prevent StoreLoad reordering against ld.acq.
-      if (ValVT == MVT::i64) {
+      // Ordered volatile/release integer & 64-bit packed SIMD stores use st{1,2,4,8}.rel.
+      if (ValVT == MVT::i64 || ValVT == MVT::v8i8 || ValVT == MVT::v4i16 ||
+          ValVT == MVT::v2i32) {
         unsigned StoreOpc = 0;
-        if (MemVT == MVT::i8)
+        if (ValVT != MVT::i64) {
+          if (MemVT == ValVT && !ST->isTruncatingStore())
+            StoreOpc = IA64::ST8_REL;
+        } else if (MemVT == MVT::i8)
           StoreOpc = IA64::ST1_REL;
         else if (MemVT == MVT::i16)
           StoreOpc = IA64::ST2_REL;

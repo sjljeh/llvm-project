@@ -548,7 +548,7 @@ class FmtA9<bit za, bit zb, bits<4> x4, bits<2> x2b, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
   let IsA9MMALU = 1;
-  let SchedRW = [WriteMMALU];
+  let SchedRW = [WriteMMALU, ReadMM, ReadMM];
 }
 
 // Format A10: Parallel Multimedia Shift and Add (pshladd2/pshradd2, op=8,
@@ -571,7 +571,7 @@ class FmtA10<bits<4> x4, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
   let IsA9MMALU = 1;
-  let SchedRW = [WriteMMALU];
+  let SchedRW = [WriteMMALU, ReadMM, ReadMM];
 }
 
 //===----------------------------------------------------------------------===//
@@ -1423,7 +1423,7 @@ class FmtI1<bits<2> x2b, string asmstr>
   let Inst{12-6}  = r1;
   let SlotClass = 3; // SlotI0Only
   let Itinerary = IIC_I0;
-  let SchedRW = [WriteMul];
+  let SchedRW = [WriteMul, ReadMM, ReadMM];
 }
 
 // Format I3: mux1 (op=7, za=0, x2a=3, zb=0, ve=0, x2c=2, x2b=2).
@@ -1447,7 +1447,7 @@ class FmtI3<string asmstr>
   let Inst{12-6}  = r1;
   let SlotClass = 3; // SlotI0Only
   let Itinerary = IIC_I0;
-  let SchedRW = [WriteShiftVar];
+  let SchedRW = [WriteMMI, ReadMM];
 }
 
 // Format I4: mux2 (op=7, za=0, x2a=3, zb=1, ve=0, x2c=2, x2b=2).
@@ -1470,7 +1470,7 @@ class FmtI4<string asmstr>
   let Inst{12-6}  = r1;
   let SlotClass = 3; // SlotI0Only
   let Itinerary = IIC_I0;
-  let SchedRW = [WriteShiftVar];
+  let SchedRW = [WriteMMI, ReadMM];
 }
 
 // Format I6: Multimedia Shift Right Fixed (pshr2/pshr4{.u} imm5, op=7,
@@ -1495,7 +1495,7 @@ class FmtI6<bit za, bit zb, bits<2> x2b, string asmstr>
   let Inst{18-14} = count5;
   let Inst{13}    = 0b0;
   let Inst{12-6}  = r1;
-  let SchedRW = [WriteShiftVar];
+  let SchedRW = [WriteMMI, ReadMM];
 }
 
 // Format I8: Multimedia Shift Left Fixed (pshl2/pshl4 imm5, op=7, x2a=3,
@@ -1518,7 +1518,7 @@ class FmtI8<bit za, bit zb, string asmstr>
   let Inst{24-20} = count5;
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
-  let SchedRW = [WriteShiftVar];
+  let SchedRW = [WriteMMI, ReadMM];
 }
 
 // Format I9: Bit Strings (popcnt: x2c=2, clz: x2c=3; op=7, za=0, x2a=1, zb=1,
