@@ -2751,7 +2751,7 @@ namespace {
 /// Emit an alloca (or GlobalValue depending on target)
 /// for the specified parameter and set up LocalDeclMap.
 void CodeGenFunction::EmitParmDecl(const VarDecl &D, ParamValue Arg,
-                                   unsigned ArgNo) {
+                                   unsigned ArgNo, Address HomeAddr) {
   bool NoDebugInfo = false;
   // FIXME: Why isn't ImplicitParamDecl a ParmVarDecl?
   assert((isa<ParmVarDecl>(D) || isa<ImplicitParamDecl>(D)) &&
@@ -2801,6 +2801,10 @@ void CodeGenFunction::EmitParmDecl(const VarDecl &D, ParamValue Arg,
     ABIArgInfo ArgInfo = CurFnInfo->arguments()[ArgNo - 1].info;
     if (ArgInfo.isIndirect())
       UseIndirectDebugAddress = !ArgInfo.getIndirectByVal();
+    if (!UseIndirectDebugAddress && HomeAddr.isValid() && getDebugInfo() &&
+        CGM.getCodeGenOpts().hasReducedDebugInfo() && !CurFuncIsThunk &&
+        !NoDebugInfo)
+      UseIndirectDebugAddress = true;
     if (UseIndirectDebugAddress) {
       auto PtrTy = getContext().getPointerType(Ty);
       AllocaPtr = CreateMemTempWithoutCast(
@@ -2841,6 +2845,20 @@ void CodeGenFunction::EmitParmDecl(const VarDecl &D, ParamValue Arg,
     if (getLangOpts().OpenMP && OpenMPLocalAddr.isValid()) {
       DeclPtr = OpenMPLocalAddr;
       AllocaPtr = DeclPtr;
+    } else if (HomeAddr.isValid()) {
+      DeclPtr = HomeAddr;
+      auto *V = HomeAddr.emitRawPointer(*this);
+      AllocaPtr = RawAddress(V, HomeAddr.getElementType(),
+                             HomeAddr.getAlignment());
+      if (getDebugInfo() && CGM.getCodeGenOpts().hasReducedDebugInfo() &&
+          !CurFuncIsThunk && !NoDebugInfo) {
+        UseIndirectDebugAddress = true;
+        auto PtrTy = getContext().getPointerType(Ty);
+        AllocaPtr = CreateMemTempWithoutCast(
+            PtrTy, getContext().getTypeAlignInChars(PtrTy),
+            D.getName() + ".va_home.dbg");
+        EmitStoreOfScalar(V, AllocaPtr, /* Volatile */ false, PtrTy);
+      }
     } else {
       // Otherwise, create a casted temporary to hold the value.
       DeclPtr = CreateMemTemp(Ty, getContext().getDeclAlign(&D),

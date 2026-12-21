@@ -3633,6 +3633,165 @@ struct CopyBackSwiftError final : EHScopeStack::Cleanup {
     CGF.Builder.CreateStore(errorValue, Arg);
   }
 };
+
+static void collectUnderlyingParmVarDecls(
+    const Expr *E, const llvm::SmallPtrSetImpl<const ParmVarDecl *> &Params,
+    llvm::SmallPtrSetImpl<const ParmVarDecl *> &AddrTaken) {
+  SmallVector<const Expr *, 8> Worklist;
+  if (E)
+    Worklist.push_back(E);
+  while (!Worklist.empty()) {
+    const Expr *Cur = Worklist.pop_back_val();
+    while (Cur) {
+      Cur = Cur->IgnoreParens();
+      if (const auto *DRE = dyn_cast<DeclRefExpr>(Cur)) {
+        if (const auto *PVD = dyn_cast<ParmVarDecl>(DRE->getDecl()))
+          if (Params.contains(PVD))
+            AddrTaken.insert(PVD);
+        break;
+      }
+      if (const auto *CE = dyn_cast<CastExpr>(Cur)) {
+        if (CE->getCastKind() == CK_LValueToRValue)
+          break;
+        Cur = CE->getSubExpr();
+        continue;
+      }
+      if (const auto *ME = dyn_cast<MemberExpr>(Cur)) {
+        if (ME->isArrow())
+          break;
+        Cur = ME->getBase();
+        continue;
+      }
+      if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(Cur)) {
+        Cur = ASE->getBase();
+        continue;
+      }
+      if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(Cur)) {
+        Cur = MTE->getSubExpr();
+        continue;
+      }
+      if (const auto *ECE = dyn_cast<ExprWithCleanups>(Cur)) {
+        Cur = ECE->getSubExpr();
+        continue;
+      }
+      if (const auto *BO = dyn_cast<BinaryOperator>(Cur)) {
+        if (BO->getOpcode() == BO_Comma) {
+          Cur = BO->getRHS();
+          continue;
+        }
+        break;
+      }
+      if (const auto *CO = dyn_cast<AbstractConditionalOperator>(Cur)) {
+        if (const Expr *T = CO->getTrueExpr())
+          Worklist.push_back(T);
+        if (const Expr *F = CO->getFalseExpr())
+          Worklist.push_back(F);
+        break;
+      }
+      break;
+    }
+  }
+}
+
+/// Find the earliest index in \p Args of a fixed ParmVarDecl whose address is
+/// taken (or bound to a reference) in \p D. Returns Args.size() if none.
+static unsigned findFirstAddressTakenParam(const Decl *D,
+                                           const FunctionArgList &Args) {
+  const Stmt *Body = D ? D->getBody() : nullptr;
+  if (!Body)
+    return Args.size();
+
+  llvm::SmallPtrSet<const ParmVarDecl *, 8> ParamSet;
+  for (const VarDecl *VD : Args)
+    if (const auto *PVD = dyn_cast<ParmVarDecl>(VD))
+      ParamSet.insert(PVD);
+  if (ParamSet.empty())
+    return Args.size();
+
+  llvm::SmallPtrSet<const ParmVarDecl *, 8> AddrTaken;
+  SmallVector<const Stmt *, 32> Worklist;
+  Worklist.push_back(Body);
+  if (const auto *CD = dyn_cast<CXXConstructorDecl>(D)) {
+    for (const CXXCtorInitializer *Init : CD->inits())
+      if (const Expr *E = Init->getInit())
+        Worklist.push_back(E);
+  }
+
+  while (!Worklist.empty()) {
+    const Stmt *S = Worklist.pop_back_val();
+    if (!S)
+      continue;
+
+    if (const auto *UO = dyn_cast<UnaryOperator>(S)) {
+      if (UO->getOpcode() == UO_AddrOf)
+        collectUnderlyingParmVarDecls(UO->getSubExpr(), ParamSet, AddrTaken);
+    } else if (const auto *CE = dyn_cast<CallExpr>(S)) {
+      if (CE->getBuiltinCallee() == Builtin::BI__builtin_addressof &&
+          CE->getNumArgs() >= 1) {
+        collectUnderlyingParmVarDecls(CE->getArg(0), ParamSet, AddrTaken);
+      }
+      if (const FunctionDecl *Callee = CE->getDirectCallee()) {
+        unsigned N = std::min(CE->getNumArgs(), Callee->getNumParams());
+        for (unsigned I = 0; I < N; ++I) {
+          if (Callee->getParamDecl(I)->getType()->isReferenceType())
+            collectUnderlyingParmVarDecls(CE->getArg(I), ParamSet, AddrTaken);
+        }
+      } else if (const Expr *CalleeExpr = CE->getCallee()) {
+        QualType CTy = CalleeExpr->getType();
+        if (CTy->isPointerType())
+          CTy = CTy->getPointeeType();
+        if (const auto *FPT = CTy->getAs<FunctionProtoType>()) {
+          unsigned N = std::min(CE->getNumArgs(), FPT->getNumParams());
+          for (unsigned I = 0; I < N; ++I) {
+            if (FPT->getParamType(I)->isReferenceType())
+              collectUnderlyingParmVarDecls(CE->getArg(I), ParamSet, AddrTaken);
+          }
+        }
+      }
+    } else if (const auto *CCE = dyn_cast<CXXConstructExpr>(S)) {
+      const CXXConstructorDecl *Ctor = CCE->getConstructor();
+      unsigned N = std::min(CCE->getNumArgs(), Ctor->getNumParams());
+      for (unsigned I = 0; I < N; ++I) {
+        if (Ctor->getParamDecl(I)->getType()->isReferenceType())
+          collectUnderlyingParmVarDecls(CCE->getArg(I), ParamSet, AddrTaken);
+      }
+    } else if (const auto *DS = dyn_cast<DeclStmt>(S)) {
+      for (const Decl *SubD : DS->decls()) {
+        if (const auto *VD = dyn_cast<VarDecl>(SubD)) {
+          if (VD->getType()->isReferenceType() && VD->hasInit())
+            collectUnderlyingParmVarDecls(VD->getInit(), ParamSet, AddrTaken);
+        }
+      }
+    } else if (const auto *LE = dyn_cast<LambdaExpr>(S)) {
+      for (const LambdaCapture &Cap : LE->captures()) {
+        if (Cap.capturesVariable() && Cap.getCaptureKind() == LCK_ByRef) {
+          if (const auto *PVD = dyn_cast<ParmVarDecl>(Cap.getCapturedVar()))
+            if (ParamSet.contains(PVD))
+              AddrTaken.insert(PVD);
+        }
+      }
+      // Don't descend into the lambda body (its captures are handled above).
+      for (const Expr *Init : LE->capture_inits())
+        if (Init)
+          Worklist.push_back(Init);
+      continue;
+    }
+
+    for (const Stmt *Child : S->children())
+      if (Child)
+        Worklist.push_back(Child);
+  }
+
+  if (AddrTaken.empty())
+    return Args.size();
+
+  for (unsigned I = 0, E = Args.size(); I != E; ++I) {
+    if (const auto *PVD = dyn_cast<ParmVarDecl>(Args[I]))
+      if (AddrTaken.contains(PVD))
+        return I;
+  }
+  return Args.size();
+}
 } // namespace
 
 void CodeGenFunction::EmitFunctionProlog(const CGFunctionInfo &FI,
@@ -3673,6 +3832,172 @@ void CodeGenFunction::EmitFunctionProlog(const CGFunctionInfo &FI,
     auto AI = Fn->getArg(IRFunctionArgs.getSRetArgNo());
     AI->setName("agg.result");
     AI->addAttr(llvm::Attribute::NoAlias);
+  }
+
+  // On Windows MSVC x86/x86-64, legacy and CRT <vadefs.h> headers implement
+  // `va_start(ap, v)` as `(va_list)&v + _SLOTSIZEOF(v)` without calling
+  // `__builtin_va_start`/`__va_start`. When a variadic function takes the
+  // address of a fixed parameter, bind that parameter (and any subsequent
+  // fixed parameters) directly to their incoming argument-frame slots relative
+  // to `@llvm.vastart` so that:
+  //  1. Win64 spills unnamed register varargs into the caller's home space and
+  //     homes fixed register parameters contiguously right before them.
+  //  2. Optimizers do not treat pointer arithmetic past `&param` into varargs
+  //     as out-of-bounds UB on a fixed-size local alloca or byval object.
+  SmallVector<Address, 8> VarArgHomeAddrs(Args.size(), Address::invalid());
+  const llvm::Triple &Triple = getTarget().getTriple();
+  bool IsWinMSVCX86 = Triple.isWindowsMSVCEnvironment() &&
+                      (Triple.getArch() == llvm::Triple::x86 ||
+                       Triple.getArch() == llvm::Triple::x86_64);
+  if (IsWinMSVCX86 && FI.isVariadic() && !CurFuncIsThunk &&
+      !IRFunctionArgs.hasInallocaArg() && !Args.empty()) {
+    bool Is64Bit = Triple.getArch() == llvm::Triple::x86_64;
+    unsigned CC = FI.getCallingConvention();
+    bool EligibleCC =
+        Is64Bit ? (CC == llvm::CallingConv::C || CC == llvm::CallingConv::Win64)
+                : (CC == llvm::CallingConv::C);
+    if (EligibleCC) {
+      unsigned FirstAddrTaken = findFirstAddressTakenParam(CurCodeDecl, Args);
+      if (FirstAddrTaken < Args.size()) {
+        // Compute negative byte offsets from the first vararg slot, walking
+        // backwards from the last fixed parameter.
+        uint64_t SlotAlign = Is64Bit ? 8 : 4;
+        SmallVector<std::optional<int64_t>, 8> Offsets(Args.size(),
+                                                       std::nullopt);
+        int64_t NegOffset = 0;
+        bool AnyEligible = false;
+        const llvm::DataLayout &DL = CGM.getDataLayout();
+
+        // Ensure no trailing hidden IR arguments exist after the last explicit
+        // parameter.
+        auto [LastFirst, LastNum] = IRFunctionArgs.getIRArgs(Args.size() - 1);
+        bool NoTrailingIRArgs = (LastFirst + LastNum == Fn->arg_size()) ||
+                                FI.arguments().back().info.isIgnore();
+
+        if (NoTrailingIRArgs) {
+          for (int I = static_cast<int>(Args.size()) - 1;
+               I >= static_cast<int>(FirstAddrTaken); --I) {
+            const VarDecl *Arg = Args[I];
+            const ABIArgInfo &ArgI = FI.arguments()[I].info;
+            if (FI.getExtParameterInfo(I).getABI() != ParameterABI::Ordinary ||
+                IRFunctionArgs.hasPaddingArg(I))
+              break;
+            auto [FirstIR, NumIR] = IRFunctionArgs.getIRArgs(I);
+            if (IRFunctionArgs.hasSRetArg() &&
+                IRFunctionArgs.getSRetArgNo() >= FirstIR && NumIR > 0)
+              break;
+
+            if (ArgI.isIgnore())
+              continue;
+
+            bool IsPromoted = isa<ParmVarDecl>(Arg) &&
+                              cast<ParmVarDecl>(Arg)->isKNRPromoted();
+            QualType ArgTy = Arg->getType();
+            bool CanHomeCommon =
+                !IsPromoted && !ArgTy.getQualifiers().hasObjCLifetime() &&
+                getContext().getTargetAddressSpace(ArgTy.getAddressSpace()) ==
+                    0;
+
+            if (Is64Bit) {
+              if (NumIR != 1)
+                break;
+              NegOffset -= 8;
+              if (CanHomeCommon && (ArgI.isDirect() || ArgI.isExtend()) &&
+                  ArgI.getDirectOffset() == 0) {
+                llvm::Type *MemTy = ConvertTypeForMem(ArgTy);
+                if (DL.getTypeAllocSize(MemTy) <= 8) {
+                  Offsets[I] = NegOffset;
+                  AnyEligible = true;
+                }
+              }
+            } else {
+              if (ArgI.isIndirect() && ArgI.getIndirectByVal()) {
+                if (NumIR != 1 || ArgI.getIndirectAlign().getQuantity() > 4)
+                  break;
+                uint64_t ByValSize =
+                    DL.getTypeAllocSize(ConvertTypeForMem(ArgTy));
+                uint64_t SlotSize =
+                    llvm::alignTo(std::max<uint64_t>(4, ByValSize), 4);
+                NegOffset -= static_cast<int64_t>(SlotSize);
+                if (CanHomeCommon && !ArgI.getIndirectRealign() &&
+                    !ArgI.isIndirectAliased() &&
+                    !Arg->hasAttr<CUDAGridConstantAttr>()) {
+                  Offsets[I] = NegOffset;
+                  AnyEligible = true;
+                }
+              } else if ((ArgI.isDirect() || ArgI.isExtend()) && NumIR == 1 &&
+                         ArgI.getDirectOffset() == 0) {
+                llvm::Type *IRTy = Fn->getArg(FirstIR)->getType();
+                uint64_t SlotSize = 0;
+                if (IRTy->isPointerTy() || IRTy->isHalfTy() ||
+                    IRTy->isFloatTy() ||
+                    (IRTy->isIntegerTy() && IRTy->getIntegerBitWidth() <= 32))
+                  SlotSize = 4;
+                else if (IRTy->isDoubleTy() || IRTy->isIntegerTy(64))
+                  SlotSize = 8;
+                else
+                  break;
+                NegOffset -= static_cast<int64_t>(SlotSize);
+                if (CanHomeCommon) {
+                  Offsets[I] = NegOffset;
+                  AnyEligible = true;
+                }
+              } else if (ArgI.isExpand() && NumIR > 0) {
+                uint64_t SlotSize = 0;
+                bool ValidExpand = true;
+                for (unsigned K = 0; K < NumIR; ++K) {
+                  llvm::Type *IRTy = Fn->getArg(FirstIR + K)->getType();
+                  if (IRTy->isPointerTy() || IRTy->isHalfTy() ||
+                      IRTy->isFloatTy() ||
+                      (IRTy->isIntegerTy() && IRTy->getIntegerBitWidth() <= 32))
+                    SlotSize += 4;
+                  else if (IRTy->isDoubleTy() || IRTy->isIntegerTy(64))
+                    SlotSize += 8;
+                  else {
+                    ValidExpand = false;
+                    break;
+                  }
+                }
+                if (!ValidExpand)
+                  break;
+                NegOffset -= static_cast<int64_t>(SlotSize);
+                uint64_t MemSize = llvm::alignTo(
+                    DL.getTypeAllocSize(ConvertTypeForMem(ArgTy)), 4);
+                if (CanHomeCommon && SlotSize == MemSize) {
+                  Offsets[I] = NegOffset;
+                  AnyEligible = true;
+                }
+              } else {
+                break;
+              }
+            }
+          }
+        }
+
+        if (AnyEligible) {
+          RawAddress VAHome =
+              CreateTempAlloca(VoidPtrTy, getPointerAlign(), "va_home");
+          Builder.CreateCall(
+              CGM.getIntrinsic(llvm::Intrinsic::vastart, {VoidPtrTy}),
+              {VAHome.getPointer()});
+          llvm::Value *VAPtr = Builder.CreateLoad(VAHome, "va_home.ptr");
+          for (unsigned I = FirstAddrTaken, E = Args.size(); I != E; ++I) {
+            if (!Offsets[I])
+              continue;
+            const VarDecl *Arg = Args[I];
+            QualType ArgTy = Arg->getType();
+            llvm::Type *MemTy = ConvertTypeForMem(ArgTy);
+            llvm::Value *SlotPtr = Builder.CreateGEP(
+                Int8Ty, VAPtr, llvm::ConstantInt::getSigned(IntPtrTy, *Offsets[I]),
+                Arg->getName() + ".va_home");
+            CharUnits HomeAlign =
+                std::min(getContext().getDeclAlign(Arg),
+                         CharUnits::fromQuantity(SlotAlign));
+            VarArgHomeAddrs[I] = Address(SlotPtr, MemTy, HomeAlign);
+          }
+        }
+      }
+    }
   }
 
   // Track if we received the parameter as a pointer (indirect, byval, or
@@ -3725,6 +4050,10 @@ void CodeGenFunction::EmitFunctionProlog(const CGFunctionInfo &FI,
       Address ParamAddr = makeNaturalAddressForPointer(
           Fn->getArg(FirstIRArg), Ty, ArgI.getIndirectAlign(), false, nullptr,
           nullptr, KnownNonNull);
+      if (VarArgHomeAddrs[ArgNo].isValid() && ArgI.isIndirect() &&
+          ArgI.getIndirectByVal() && !ArgI.getIndirectRealign() &&
+          !ArgI.isIndirectAliased() && !Arg->hasAttr<CUDAGridConstantAttr>())
+        ParamAddr = VarArgHomeAddrs[ArgNo];
 
       if (ArgI.isIndirect() && ArgI.getIndirectByVal() &&
           Arg->hasAttr<CUDAGridConstantAttr>()) {
@@ -3924,8 +4253,11 @@ void CodeGenFunction::EmitFunctionProlog(const CGFunctionInfo &FI,
 
       llvm::StructType *STy =
           dyn_cast<llvm::StructType>(ArgI.getCoerceToType());
-      Address Alloca = CreateMemTempWithoutCast(
-          Ty, getContext().getDeclAlign(Arg), Arg->getName());
+      Address Alloca =
+          VarArgHomeAddrs[ArgNo].isValid()
+              ? VarArgHomeAddrs[ArgNo]
+              : Address(CreateMemTempWithoutCast(
+                    Ty, getContext().getDeclAlign(Arg), Arg->getName()));
 
       // Pointer to store into.
       Address Ptr = emitAddressAtOffset(*this, Alloca, ArgI);
@@ -4057,7 +4389,10 @@ void CodeGenFunction::EmitFunctionProlog(const CGFunctionInfo &FI,
       // we need to create a temporary and reconstruct it from the
       // arguments.
       Address Alloca =
-          CreateMemTempWithoutCast(Ty, getContext().getDeclAlign(Arg));
+          VarArgHomeAddrs[ArgNo].isValid()
+              ? VarArgHomeAddrs[ArgNo]
+              : Address(CreateMemTempWithoutCast(
+                    Ty, getContext().getDeclAlign(Arg)));
       LValue LV = MakeAddrLValue(Alloca, Ty);
       ArgVals.push_back(ParamValue::forIndirect(Alloca));
 
@@ -4106,10 +4441,10 @@ void CodeGenFunction::EmitFunctionProlog(const CGFunctionInfo &FI,
 
   if (getTarget().getCXXABI().areArgsDestroyedLeftToRightInCallee()) {
     for (int I = Args.size() - 1; I >= 0; --I)
-      EmitParmDecl(*Args[I], ArgVals[I], I + 1);
+      EmitParmDecl(*Args[I], ArgVals[I], I + 1, VarArgHomeAddrs[I]);
   } else {
     for (unsigned I = 0, E = Args.size(); I != E; ++I)
-      EmitParmDecl(*Args[I], ArgVals[I], I + 1);
+      EmitParmDecl(*Args[I], ArgVals[I], I + 1, VarArgHomeAddrs[I]);
   }
 }
 
