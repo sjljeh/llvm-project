@@ -466,6 +466,7 @@ bool COFFMasmParser::parseDirectiveSegment(StringRef Directive, SMLoc Loc) {
   }
   getStreamer().pushSection();
   CurrentSegments.emplace_back(SegmentName, PreviousCodeMode);
+  cast<MCMasmParser>(getParser()).pushSegment(SegmentName, Kind.isText());
   getStreamer().switchSection(Section);
   return false;
 }
@@ -496,6 +497,7 @@ bool COFFMasmParser::parseDirectiveSegmentEnd(StringRef Directive, SMLoc Loc) {
       getParser().getTargetParser().setCodeMode(PreviousCodeMode))
     return Error(Loc, "unsupported code mode in ENDS directive");
   CurrentSegments.pop_back();
+  cast<MCMasmParser>(getParser()).popSegment();
   if (!getStreamer().popSection())
     llvm_unreachable("missing section saved by SEGMENT directive");
   return false;
@@ -575,6 +577,8 @@ bool COFFMasmParser::parseDirectiveModel(StringRef Directive, SMLoc Loc) {
   }
   auto &MasmP = cast<MCMasmParser>(getParser());
   MasmP.setMemoryModel(Model, Interface);
+  if (Model == 7)
+    MasmP.setFlatModelAssumptions();
   if (Interface != 0)
     MasmP.setDefaultCallingConv(CC);
   return IgnoreDirective(Directive, Loc);
@@ -2045,11 +2049,21 @@ bool COFFMasmParser::parseDirectiveAssume(StringRef Directive, SMLoc Loc) {
       getTok().getIdentifier().equals_insensitive("nothing")) {
     Lex();
     MasmP.clearAssumedRegTypes();
+    MasmP.clearAssumedSegments();
     return IgnoreDirective(Directive, Loc);
   }
 
+  auto IsSegRegName = [](StringRef S) {
+    return S.equals_insensitive("cs") || S.equals_insensitive("ds") ||
+           S.equals_insensitive("es") || S.equals_insensitive("ss") ||
+           S.equals_insensitive("fs") || S.equals_insensitive("gs");
+  };
+
   while (!getLexer().is(AsmToken::EndOfStatement) &&
          !getLexer().is(AsmToken::Eof)) {
+    StringRef RegTokName = getTok().is(AsmToken::Identifier)
+                               ? getTok().getIdentifier()
+                               : StringRef();
     MCRegister Reg;
     SMLoc RegStart, RegEnd;
     bool IsReg = getParser()
@@ -2075,7 +2089,19 @@ bool COFFMasmParser::parseDirectiveAssume(StringRef Directive, SMLoc Loc) {
       continue;
     }
 
-    if (getTok().is(AsmToken::Identifier)) {
+    if (IsSegRegName(RegTokName)) {
+      StringRef SegTok;
+      if (!getParser().parseIdentifier(SegTok)) {
+        if (SegTok.equals_insensitive("nothing") ||
+            SegTok.equals_insensitive("error")) {
+          MasmP.setAssumedSegment(RegTokName, "");
+        } else if (SegTok.equals_insensitive("flat")) {
+          MasmP.setAssumedSegment(RegTokName, "flat");
+        } else {
+          MasmP.setAssumedSegment(RegTokName, SegTok);
+        }
+      }
+    } else if (getTok().is(AsmToken::Identifier)) {
       StringRef TypeTok = getTok().getIdentifier();
       Lex();
       if (TypeTok.equals_insensitive("nothing") ||

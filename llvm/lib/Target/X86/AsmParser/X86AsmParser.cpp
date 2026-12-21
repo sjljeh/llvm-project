@@ -3250,9 +3250,30 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
   if (!Disp)
     Disp = ImmDisp;
 
+  // In MASM, a bare code label (defined with ':'/'::', PROC, EXTERN :PROC/
+  // :NEAR/:FAR, or LABEL NEAR/FAR — including forward references) without PTR,
+  // brackets, segment override, or base/index register evaluates to its
+  // immediate address, except in LEA and branch/loop targets.
+  bool IsMasmCodeLabelImm = false;
+  if (Parser.isParsingMasm() && SM.isMemExpr() && !RegNo && !PtrInOperand &&
+      !SM.isBracketUsed() && !SM.getBaseReg() && !SM.getIndexReg() &&
+      !SM.getSymSubtrahend() && !SM.isAbsSym() && !SM.getElementSize() &&
+      !Name.equals_insensitive("lea")) {
+    bool IsBranchOrLoop = Name.equals_insensitive("call") ||
+                          Name.starts_with_insensitive("j") ||
+                          Name.starts_with_insensitive("loop");
+    if (!IsBranchOrLoop) {
+      if (auto *SymRef = dyn_cast_or_null<MCSymbolRefExpr>(SM.getSym());
+          SymRef && SymRef->getSpecifier() == 0) {
+        IsMasmCodeLabelImm = cast<MCMasmParser>(Parser).isCodeLabel(
+            SM.getSymName(), &SymRef->getSymbol());
+      }
+    }
+  }
+
   // RegNo != 0 specifies a valid segment register,
   // and we are parsing a segment override
-  if (!SM.isMemExpr() && !RegNo &&
+  if ((!SM.isMemExpr() || IsMasmCodeLabelImm) && !RegNo &&
       !(PtrInOperand && SM.getSymSubtrahend() && !SM.isOffsetOperator()) &&
       !(Parser.isParsingMasm() && Name.equals_insensitive("lea") &&
         SM.isOffsetOperator())) {
@@ -3269,8 +3290,9 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
     }
 
     auto ImmOp = X86Operand::CreateImm(Disp, Start, End);
-    if (Parser.isParsingMasm() && is64BitMode() && SM.isOffsetOperator() &&
-        !SM.isAbsSym() && !SM.getSymSubtrahend() && !isa<MCConstantExpr>(Disp))
+    if (Parser.isParsingMasm() && is64BitMode() &&
+        (SM.isOffsetOperator() || IsMasmCodeLabelImm) && !SM.isAbsSym() &&
+        !SM.getSymSubtrahend() && !isa<MCConstantExpr>(Disp))
       ImmOp->setIs64BitSymOffset();
     Operands.push_back(std::move(ImmOp));
     return false;
@@ -3355,12 +3377,12 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
       } else if (!BaseReg && !IndexReg && Disp &&
                  Disp->getKind() == MCExpr::SymbolRef) {
         if (is64BitMode()) {
-          if (SM.getSize() == 8) {
+          if (SM.getSize() == 8 || SM.getSize() == 6) {
             MaybeDirectBranchDest = false;
             DefaultBaseReg = X86::RIP;
           }
         } else {
-          if (SM.getSize() == 4 || SM.getSize() == 2)
+          if (SM.getSize() == 6 || SM.getSize() == 4 || SM.getSize() == 2)
             MaybeDirectBranchDest = false;
         }
       }
@@ -3372,6 +3394,50 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
           Start, "`OFFSET` operator cannot be used in an unconditional branch");
     if (PtrInOperand || SM.isBracketUsed())
       MaybeDirectBranchDest = false;
+  }
+
+  // In MASM (non-64-bit), apply implicit segment overrides based on active
+  // ASSUME segment bindings (e.g. CS: / 0x2E when accessing a symbol in a
+  // CODE segment while DS is ASSUMEd to NOTHING).
+  if (Parser.isParsingMasm() && !is64BitMode() && !RegNo &&
+      !Name.equals_insensitive("lea")) {
+    bool IsDirectBranchTarget =
+        (IsUnconditionalBranch && MaybeDirectBranchDest) ||
+        (!IsUnconditionalBranch &&
+         (Name.starts_with_insensitive("j") ||
+          Name.starts_with_insensitive("loop")));
+    auto *SymRef = dyn_cast_or_null<MCSymbolRefExpr>(SM.getSym());
+    bool IsNonPlainSpecifier = SymRef && SymRef->getSpecifier() != 0;
+    bool HasPlainSym = SymRef && !SM.getSymSubtrahend() && !SM.isAbsSym() &&
+                       !IsNonPlainSpecifier;
+    auto &MasmP = cast<MCMasmParser>(Parser);
+    if (!IsDirectBranchTarget && HasPlainSym &&
+        MasmP.hasExplicitSegmentAssumptions()) {
+      const MCSymbol *Sym = &SymRef->getSymbol();
+      std::string TargetSeg = MasmP.getSymbolSegment(Sym);
+      if (TargetSeg.empty() && !Sym->isDefined() &&
+          !MasmP.isExternalSymbolOutsideSegment(Sym))
+        TargetSeg = MasmP.getCurrentSegmentName().str();
+      if (!TargetSeg.empty()) {
+        bool UsesSS = BaseReg == X86::BP || BaseReg == X86::SP ||
+                      BaseReg == X86::EBP || BaseReg == X86::ESP ||
+                      IndexReg == X86::BP;
+        StringRef DefaultSegName = UsesSS ? "ss" : "ds";
+        StringRef DefaultAssumed = MasmP.getAssumedSegment(DefaultSegName);
+        if (DefaultAssumed != "flat" && DefaultAssumed != TargetSeg) {
+          static const std::pair<const char *, MCRegister> SearchOrder[] = {
+              {"ds", X86::DS}, {"es", X86::ES}, {"ss", X86::SS},
+              {"cs", X86::CS}, {"fs", X86::FS}, {"gs", X86::GS},
+          };
+          for (const auto &[SegRegName, SegMCReg] : SearchOrder) {
+            if (MasmP.getAssumedSegment(SegRegName) == TargetSeg) {
+              RegNo = SegMCReg;
+              break;
+            }
+          }
+        }
+      }
+    }
   }
 
   // MASM (ml.exe) elides redundant default segment override prefixes:
@@ -4268,7 +4334,8 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
     static_cast<X86Operand &>(*Operands[0]).setTokenValue(Repl);
   }
 
-  if ((Name == "mov" || Name == "movw" || Name == "movl") &&
+  if (!isParsingIntelSyntax() &&
+      (Name == "mov" || Name == "movw" || Name == "movl") &&
       (Operands.size() == 3)) {
     X86Operand &Op1 = (X86Operand &)*Operands[1];
     X86Operand &Op2 = (X86Operand &)*Operands[2];
@@ -5320,17 +5387,26 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
   FeatureBitset MissingFeatures;
   StringRef Base = (static_cast<X86Operand &>(*Operands[0])).getToken();
 
-  // If unsized push has immediate operand we should default the default pointer
-  // size for the size.
-  if (Mnemonic == "push" && Operands.size() == 2) {
+  // If unsized push has an immediate operand, or unsized push/pop has a
+  // segment register operand, default to the current mode's pointer width so
+  // Intel matching doesn't select the 16-bit PUSH*16/POP*16 encodings in
+  // 32-bit or 64-bit mode.
+  if ((Mnemonic == "push" || Mnemonic == "pop") && Operands.size() == 2) {
     auto *X86Op = static_cast<X86Operand *>(Operands[1].get());
-    if (X86Op->isImm()) {
-      const auto *CE = dyn_cast<MCConstantExpr>(X86Op->getImm());
-      unsigned Size = getPointerWidth();
-      // Symbolic immediates also need an explicit default width so relaxation
-      // can select an encoding with a representable relocation.
-      if (!CE || isIntN(Size, CE->getValue()) ||
-          isUIntN(Size, CE->getValue())) {
+    bool IsSegReg = X86Op->isReg() &&
+                    getX86MCRegisterClass(X86::SEGMENT_REGRegClassID)
+                        .contains(X86Op->getReg());
+    if ((Mnemonic == "push" && X86Op->isImm()) || IsSegReg) {
+      bool DoMatch = true;
+      if (X86Op->isImm()) {
+        const auto *CE = dyn_cast<MCConstantExpr>(X86Op->getImm());
+        unsigned Size = getPointerWidth();
+        // Symbolic immediates also need an explicit default width so relaxation
+        // can select an encoding with a representable relocation.
+        DoMatch = !CE || isIntN(Size, CE->getValue()) ||
+                  isUIntN(Size, CE->getValue());
+      }
+      if (DoMatch) {
         SmallString<16> Tmp;
         Tmp += Base;
         Tmp += (is64BitMode())
@@ -5341,6 +5417,8 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
         Match.push_back(MatchInstruction(Operands, Inst, ErrorInfo,
                                          MissingFeatures, MatchingInlineAsm,
                                          false /*isParsingIntelSyntax()*/));
+        if (Match.back() == Match_MissingFeature)
+          ErrorInfoMissingFeatures = MissingFeatures;
         Op.setTokenValue(Base);
       }
     }
@@ -5351,14 +5429,32 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
   // encodings (0xE8 rel16, 0xC3/0xC2, 0xCB/0xCA) instead of the 32-bit
   // Not64BitMode definitions that emit a spurious 0x66 prefix.
   if (Match.empty() && is16BitMode() && !Code16GCC) {
+    // In 16-bit MASM mode, indirect 'call'/'jmp' through a 32-bit memory
+    // operand (dword ptr or DD variable) is a 16:16 far call/jmp (FF /3,
+    // FF /5), not a 32-bit near call/jmp (66 FF /2, 66 FF /4).
+    if (getParser().isParsingMasm() &&
+        (Mnemonic == "call" || Mnemonic == "jmp") && Operands.size() == 2) {
+      auto *X86Op = static_cast<X86Operand *>(Operands[1].get());
+      if (X86Op->isMem() && !X86Op->isAbsMem() && X86Op->Mem.Size == 32) {
+        Op.setTokenValue(Mnemonic == "call" ? "lcall" : "ljmp");
+        unsigned M = MatchInstruction(Operands, Inst, ErrorInfo,
+                                      MissingFeatures, MatchingInlineAsm,
+                                      true /*isParsingIntelSyntax()*/);
+        Op.setTokenValue(Base);
+        if (M == Match_Success)
+          Match.push_back(M);
+      }
+    }
     StringRef Att16Mnemonic;
-    if (Mnemonic == "ret" || Mnemonic == "retn")
-      Att16Mnemonic = "retw";
-    else if (Mnemonic == "retf")
-      Att16Mnemonic = "lretw";
-    else if (Mnemonic == "call" && Operands.size() == 2 &&
-             static_cast<X86Operand *>(Operands[1].get())->isAbsMem())
-      Att16Mnemonic = "callw";
+    if (Match.empty()) {
+      if (Mnemonic == "ret" || Mnemonic == "retn")
+        Att16Mnemonic = "retw";
+      else if (Mnemonic == "retf")
+        Att16Mnemonic = "lretw";
+      else if (Mnemonic == "call" && Operands.size() == 2 &&
+               static_cast<X86Operand *>(Operands[1].get())->isAbsMem())
+        Att16Mnemonic = "callw";
+    }
     if (!Att16Mnemonic.empty()) {
       Op.setTokenValue(Att16Mnemonic);
       unsigned M = MatchInstruction(Operands, Inst, ErrorInfo, MissingFeatures,

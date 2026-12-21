@@ -191,6 +191,27 @@ public:
   virtual void clearAssumedRegTypes() = 0;
   virtual StringRef getAssumedRegType(MCRegister Reg) const = 0;
 
+  /// Track ASSUME segment register bindings (keyed by lowercase segment
+  /// register name: "cs", "ds", "es", "ss", "fs", "gs"; value is lowercase
+  /// segment name, "flat", or "" for NOTHING).
+  virtual void setAssumedSegment(StringRef SegRegName, StringRef SegName) = 0;
+  virtual void setFlatModelAssumptions() = 0;
+  virtual void clearAssumedSegments() = 0;
+  virtual StringRef getAssumedSegment(StringRef SegRegName) const = 0;
+  virtual bool hasExplicitSegmentAssumptions() const = 0;
+
+  /// Track active MASM SEGMENT nesting and per-symbol segment membership.
+  virtual void pushSegment(StringRef SegName, bool IsCode) = 0;
+  virtual void popSegment() = 0;
+  virtual StringRef getCurrentSegmentName() const = 0;
+  virtual std::string getSymbolSegment(const MCSymbol *Sym) const = 0;
+  virtual bool isExternalSymbolOutsideSegment(const MCSymbol *Sym) const = 0;
+
+  /// Return true if Name/Sym refers to an untyped code label (colon-defined
+  /// label, PROC, EXTERN :PROC/:NEAR/:FAR, or LABEL NEAR/FAR), including
+  /// forward references, rather than a typed data variable.
+  virtual bool isCodeLabel(StringRef Name, const MCSymbol *Sym) const = 0;
+
   /// Register / query procedure prototypes (PROTO / PROC) for INVOKE.
   virtual void registerPrototype(const MasmProtoInfo &Proto,
                                  bool RegisterExternDef) = 0;
