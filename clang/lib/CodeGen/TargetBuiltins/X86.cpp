@@ -4632,6 +4632,7 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
         llvm::InlineAsm::get(FTy, Asm, Constraints, /*hasSideEffects=*/true);
     return Builder.CreateCall(IA, Ops);
   }
+  case X86::BI__stosb:
   case X86::BI__stosw:
   case X86::BI__stosd:
   case X86::BI__stosq: {
@@ -4641,7 +4642,9 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
         ResultTy,
         {Ops[1]->getType(), Ops[0]->getType(), Ops[2]->getType()}, false);
     StringRef Asm;
-    if (BuiltinID == X86::BI__stosw)
+    if (BuiltinID == X86::BI__stosb)
+      Asm = "rep stosb";
+    else if (BuiltinID == X86::BI__stosw)
       Asm = "rep stosw";
     else if (BuiltinID == X86::BI__stosd)
       Asm = "rep stos$(l$|d$)";
@@ -4658,11 +4661,6 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     Function *F =
         CGM.getIntrinsic(Intrinsic::addressofreturnaddress, AllocaInt8PtrTy);
     return Builder.CreateCall(F);
-  }
-  case X86::BI__stosb: {
-    // We treat __stosb as a volatile memset - it may not generate "rep stosb"
-    // instruction, but it will create a memset that won't be optimized away.
-    return Builder.CreateMemSet(Ops[0], Ops[1], Ops[2], Align(1), true);
   }
   case X86::BI__ud2:
     // llvm.trap makes a ud2a instruction on x86.
