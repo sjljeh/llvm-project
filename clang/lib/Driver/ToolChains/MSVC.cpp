@@ -1015,11 +1015,11 @@ VersionTuple MSVCToolChain::computeMSVCVersion(const Driver *D,
   if (MSVT.empty() &&
       Args.hasFlag(options::OPT_fms_extensions, options::OPT_fno_ms_extensions,
                    IsWindowsMSVC)) {
-    // -fms-compatibility-version=19.33 is default, aka 2022, 17.3
+    // -fms-compatibility-version=19.52 is default, aka 2026, 18.2
     // NOTE: when changing this value, also update
     // clang/docs/CommandGuide/clang.md and clang/docs/UsersManual.md
     // accordingly.
-    MSVT = VersionTuple(19, 33);
+    MSVT = VersionTuple(19, 52);
   }
   return MSVT;
 }
