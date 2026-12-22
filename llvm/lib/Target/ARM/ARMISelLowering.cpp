@@ -3417,15 +3417,16 @@ ARMTargetLowering::LowerGlobalTLSAddressDarwin(SDValue Op,
   return DAG.getCopyFromReg(Chain, DL, ARM::R0, MVT::i32, Chain.getValue(1));
 }
 
-SDValue
-ARMTargetLowering::LowerGlobalTLSAddressWindows(SDValue Op,
-                                                SelectionDAG &DAG) const {
+std::pair<SDValue, SDValue> ARMTargetLowering::LowerGlobalTLSAddressWindows(
+    SDValue Chain, const GlobalValue *GV, SDLoc DL, SelectionDAG &DAG,
+    bool IsVolatile) const {
   assert(getTargetMachine().getTargetTriple().isOSWindows() &&
          "Windows specific TLS lowering");
 
-  SDValue Chain = DAG.getEntryNode();
   EVT PtrVT = getPointerTy(DAG.getDataLayout());
-  SDLoc DL(Op);
+  Align PtrAlign(DAG.getDataLayout().getPointerSize());
+  MachineMemOperand::Flags MMOFlags =
+      IsVolatile ? MachineMemOperand::MOVolatile : MachineMemOperand::MONone;
 
   // Load the current TEB (thread environment block)
   SDValue Ops[] = {Chain,
@@ -3445,33 +3446,37 @@ ARMTargetLowering::LowerGlobalTLSAddressWindows(SDValue Op,
   // A pointer to the TLS array is located at offset 0x2c from the TEB.
   SDValue TLSArray =
       DAG.getNode(ISD::ADD, DL, PtrVT, TEB, DAG.getIntPtrConstant(0x2c, DL));
-  TLSArray = DAG.getLoad(PtrVT, DL, Chain, TLSArray, MachinePointerInfo());
+  TLSArray = DAG.getLoad(PtrVT, DL, Chain, TLSArray, MachinePointerInfo(),
+                         PtrAlign, MMOFlags);
+  if (IsVolatile)
+    Chain = TLSArray.getValue(1);
 
   // The pointer to the thread's TLS data area is at the TLS Index scaled by 4
   // offset into the TLSArray.
-
   // Load the TLS index from the C runtime
+  SDValue IdxChain = IsVolatile ? DAG.getEntryNode() : Chain;
   SDValue TLSIndex =
       DAG.getTargetExternalSymbol("_tls_index", PtrVT, ARMII::MO_NO_FLAG);
   TLSIndex = DAG.getNode(ARMISD::Wrapper, DL, PtrVT, TLSIndex);
-  TLSIndex = DAG.getLoad(PtrVT, DL, Chain, TLSIndex, MachinePointerInfo());
+  TLSIndex = DAG.getLoad(PtrVT, DL, IdxChain, TLSIndex, MachinePointerInfo());
 
   SDValue Slot = DAG.getNode(ISD::SHL, DL, PtrVT, TLSIndex,
-                              DAG.getConstant(2, DL, MVT::i32));
+                             DAG.getConstant(2, DL, MVT::i32));
   SDValue TLS = DAG.getLoad(PtrVT, DL, Chain,
                             DAG.getNode(ISD::ADD, DL, PtrVT, TLSArray, Slot),
-                            MachinePointerInfo());
+                            MachinePointerInfo(), PtrAlign, MMOFlags);
+  if (IsVolatile)
+    Chain = TLS.getValue(1);
 
   // Get the offset of the start of the .tls section (section base)
-  const auto *GA = cast<GlobalAddressSDNode>(Op);
-  auto *CPV = ARMConstantPoolConstant::Create(GA->getGlobal(), ARMCP::SECREL);
+  auto *CPV = ARMConstantPoolConstant::Create(GV, ARMCP::SECREL);
   SDValue Offset = DAG.getLoad(
-      PtrVT, DL, Chain,
+      PtrVT, DL, IdxChain,
       DAG.getNode(ARMISD::Wrapper, DL, MVT::i32,
                   DAG.getTargetConstantPool(CPV, PtrVT, Align(4))),
       MachinePointerInfo::getConstantPool(DAG.getMachineFunction()));
 
-  return DAG.getNode(ISD::ADD, DL, PtrVT, TLS, Offset);
+  return {DAG.getNode(ISD::ADD, DL, PtrVT, TLS, Offset), Chain};
 }
 
 std::pair<SDValue, SDValue> ARMTargetLowering::LowerFiberSafeTLSAddress(
@@ -3479,50 +3484,7 @@ std::pair<SDValue, SDValue> ARMTargetLowering::LowerFiberSafeTLSAddress(
   if (!getTargetMachine().getTargetTriple().isOSWindows() ||
       DAG.getTarget().useEmulatedTLS())
     return {SDValue(), Chain};
-
-  EVT PtrVT = getPointerTy(DAG.getDataLayout());
-  Align PtrAlign(DAG.getDataLayout().getPointerSize());
-
-  SDValue Ops[] = {Chain,
-                   DAG.getTargetConstant(Intrinsic::arm_mrc, DL, MVT::i32),
-                   DAG.getTargetConstant(15, DL, MVT::i32),
-                   DAG.getTargetConstant(0, DL, MVT::i32),
-                   DAG.getTargetConstant(13, DL, MVT::i32),
-                   DAG.getTargetConstant(0, DL, MVT::i32),
-                   DAG.getTargetConstant(2, DL, MVT::i32)};
-  SDValue CurrentTEB = DAG.getNode(ISD::INTRINSIC_W_CHAIN, DL,
-                                   DAG.getVTList(MVT::i32, MVT::Other), Ops);
-  SDValue TEB = CurrentTEB.getValue(0);
-  Chain = CurrentTEB.getValue(1);
-
-  SDValue TLSArray =
-      DAG.getNode(ISD::ADD, DL, PtrVT, TEB, DAG.getIntPtrConstant(0x2c, DL));
-  TLSArray = DAG.getLoad(PtrVT, DL, Chain, TLSArray, MachinePointerInfo(),
-                         PtrAlign, MachineMemOperand::MOVolatile);
-  Chain = TLSArray.getValue(1);
-
-  SDValue EntryChain = DAG.getEntryNode();
-  SDValue TLSIndex =
-      DAG.getTargetExternalSymbol("_tls_index", PtrVT, ARMII::MO_NO_FLAG);
-  TLSIndex = DAG.getNode(ARMISD::Wrapper, DL, PtrVT, TLSIndex);
-  TLSIndex = DAG.getLoad(PtrVT, DL, EntryChain, TLSIndex, MachinePointerInfo());
-
-  SDValue Slot = DAG.getNode(ISD::SHL, DL, PtrVT, TLSIndex,
-                             DAG.getConstant(2, DL, MVT::i32));
-  SDValue TLS = DAG.getLoad(PtrVT, DL, Chain,
-                            DAG.getNode(ISD::ADD, DL, PtrVT, TLSArray, Slot),
-                            MachinePointerInfo(), PtrAlign,
-                            MachineMemOperand::MOVolatile);
-  Chain = TLS.getValue(1);
-
-  auto *CPV = ARMConstantPoolConstant::Create(GV, ARMCP::SECREL);
-  SDValue Offset = DAG.getLoad(
-      PtrVT, DL, EntryChain,
-      DAG.getNode(ARMISD::Wrapper, DL, MVT::i32,
-                  DAG.getTargetConstantPool(CPV, PtrVT, Align(4))),
-      MachinePointerInfo::getConstantPool(DAG.getMachineFunction()));
-
-  return {DAG.getNode(ISD::ADD, DL, PtrVT, TLS, Offset), Chain};
+  return LowerGlobalTLSAddressWindows(Chain, GV, DL, DAG, /*IsVolatile=*/true);
 }
 
 // Lower ISD::GlobalTLSAddress using the "general dynamic" model
@@ -3627,7 +3589,9 @@ ARMTargetLowering::LowerGlobalTLSAddress(SDValue Op, SelectionDAG &DAG) const {
     return LowerGlobalTLSAddressDarwin(Op, DAG);
 
   if (TT.isOSWindows())
-    return LowerGlobalTLSAddressWindows(Op, DAG);
+    return LowerGlobalTLSAddressWindows(DAG.getEntryNode(), GA->getGlobal(),
+                                        SDLoc(Op), DAG, /*IsVolatile=*/false)
+        .first;
 
   // TODO: implement the "local dynamic" model
   assert(TT.isOSBinFormatELF() && "Only ELF implemented here");

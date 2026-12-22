@@ -234,6 +234,9 @@ public:
   // Whether this file was compiled with /hotpatch.
   bool hotPatchable = false;
 
+  // Symbols marked as suppressed CFG targets via /GUARDSYM:<sym>,S in .drectve.
+  std::vector<StringRef> guardSuppressedSyms;
+
   // Whether the object was already merged into the final PDB.
   bool mergedIntoPDB = false;
 

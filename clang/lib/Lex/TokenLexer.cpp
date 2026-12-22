@@ -460,9 +460,9 @@ void TokenLexer::ExpandFunctionArguments() {
     // output buffer.
     IdentifierInfo *II = CurTok.getIdentifierInfo();
     int ArgNo = II ? Macro->getParameterNum(II) : -1;
-    if (ArgNo == -1 && PP.getLangOpts().MSVCCompat &&
+    if (CurTok.hasUDSuffix() && ArgNo == -1 && PP.getLangOpts().MSVCCompat &&
         !PP.getLangOpts().MSVCConformingPreprocessor &&
-        PP.getLangOpts().CPlusPlus11 && CurTok.hasUDSuffix()) {
+        PP.getLangOpts().CPlusPlus11) {
       SmallString<64> SpellingBuf;
       StringRef LiteralPart, SuffixPart;
       if (splitMSVCMacroUDSuffix(CurTok, PP, SpellingBuf, LiteralPart,
@@ -809,38 +809,50 @@ bool TokenLexer::Lex(Token &Tok) {
   // In MSVC traditional preprocessor mode (-fms-compatibility without
   // /Zc:preprocessor), a string or character literal with a ud-suffix inside
   // macro expansion still expands the suffix when it names an active macro.
-  if (!DisableMacroExpansion && !IsReinject && PP.getLangOpts().MSVCCompat &&
+  if (Tok.hasUDSuffix() && !Tok.isExpandDisabled() && !DisableMacroExpansion &&
+      !IsReinject && PP.getLangOpts().MSVCCompat &&
       !PP.getLangOpts().MSVCConformingPreprocessor &&
-      PP.getLangOpts().CPlusPlus11 && Tok.hasUDSuffix()) {
+      PP.getLangOpts().CPlusPlus11) {
     SmallString<64> SpellingBuf;
     StringRef LiteralPart, SuffixPart;
     if (splitMSVCMacroUDSuffix(Tok, PP, SpellingBuf, LiteralPart, SuffixPart)) {
       IdentifierInfo *SuffixII = PP.getIdentifierInfo(SuffixPart);
+      if (SuffixII->isOutOfDate())
+        PP.getExternalSource()->updateOutOfDateIdentifier(*SuffixII);
       MacroDefinition MD = PP.getMacroDefinition(SuffixII);
       MacroInfo *SuffixMI = MD.getMacroInfo();
-      if (SuffixMI && SuffixMI->isEnabled() &&
-          (!SuffixMI->isFunctionLike() ||
-           PP.isNextPPTokenOneOf(tok::l_paren))) {
-        SourceLocation TokLoc = Tok.getLocation();
-        tok::TokenKind OrigKind = Tok.getKind();
-        bool OrigSOL = Tok.isAtStartOfLine();
-        bool OrigSpace = Tok.hasLeadingSpace();
+      if (SuffixMI) {
+        if (!SuffixMI->isEnabled()) {
+          // Blue-paint the token so outer macro rescans will not re-expand
+          // the self-recursive ud-suffix macro after it is re-enabled.
+          Tok.setFlag(Token::DisableExpand);
+        } else if (!SuffixMI->isFunctionLike() ||
+                   PP.isNextPPTokenOneOf(tok::l_paren)) {
+          SourceLocation TokLoc = Tok.getLocation();
+          SourceLocation SuffixLoc =
+              TokLoc.isValid()
+                  ? PP.AdvanceToTokenCharacter(TokLoc, LiteralPart.size())
+                  : TokLoc;
+          tok::TokenKind OrigKind = Tok.getKind();
+          bool OrigSOL = Tok.isAtStartOfLine();
+          bool OrigSpace = Tok.hasLeadingSpace();
 
-        Tok.startToken();
-        Tok.setKind(OrigKind);
-        Tok.setFlagValue(Token::StartOfLine, OrigSOL);
-        Tok.setFlagValue(Token::LeadingSpace, OrigSpace);
-        PP.CreateString(LiteralPart, Tok, TokLoc, TokLoc);
+          Tok.startToken();
+          Tok.setKind(OrigKind);
+          Tok.setFlagValue(Token::StartOfLine, OrigSOL);
+          Tok.setFlagValue(Token::LeadingSpace, OrigSpace);
+          PP.CreateString(LiteralPart, Tok, TokLoc, TokLoc);
 
-        auto IdentTok = std::make_unique<Token[]>(1);
-        IdentTok[0].startToken();
-        IdentTok[0].setKind(tok::raw_identifier);
-        PP.CreateString(SuffixPart, IdentTok[0], TokLoc, TokLoc);
-        IdentTok[0].setIdentifierInfo(SuffixII);
-        IdentTok[0].setKind(SuffixII->getTokenID());
-        PP.EnterTokenStream(std::move(IdentTok), 1,
-                            TokenStreamMode::AllowMacroExpansion);
-        return true;
+          auto IdentTok = std::make_unique<Token[]>(1);
+          IdentTok[0].startToken();
+          IdentTok[0].setKind(tok::raw_identifier);
+          PP.CreateString(SuffixPart, IdentTok[0], SuffixLoc, SuffixLoc);
+          IdentTok[0].setIdentifierInfo(SuffixII);
+          IdentTok[0].setKind(SuffixII->getTokenID());
+          PP.EnterTokenStream(std::move(IdentTok), 1,
+                              TokenStreamMode::AllowMacroExpansion);
+          return true;
+        }
       }
     }
   }

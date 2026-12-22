@@ -101,7 +101,7 @@
 # CHECK-PDB2YAML:      NumberOfRelocations: 0
 # CHECK-PDB2YAML:      NumberOfLinenumbers: 0
 # CHECK-PDB2YAML:      Characteristics: 1073741888
-# CHECK-PDB2YAML:    - Name:            INITDATA
+# CHECK-PDB2YAML:    - Name:            INITDATA{{$}}
 # CHECK-PDB2YAML:      VirtualSize:     11584
 
 ---

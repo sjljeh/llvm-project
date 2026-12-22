@@ -66,6 +66,11 @@ static cl::opt<bool> EnableIA64AlignVersioning(
     "ia64-align-versioning", cl::init(true), cl::Hidden,
     cl::desc("Enable IA-64 stride-8 SIMD loop alignment versioning"));
 
+static cl::opt<unsigned> IA64AlignVersionMaxInsts(
+    "ia64-align-version-max-insts", cl::init(64), cl::Hidden,
+    cl::desc("Maximum non-debug instructions in a loop body to version for "
+             "IA-64 8-byte alignment"));
+
 namespace {
 
 static bool isPacked64IntVecTy(Type *Ty) {
@@ -203,7 +208,7 @@ struct MulAddReductionCandidate {
   unsigned NumElts = 0;
 };
 
-static bool lowerWideningMulAddReductions(Loop *L) {
+static bool lowerWideningMulAddReductions(Loop *L, ScalarEvolution &SE) {
   BasicBlock *Header = L->getHeader();
   BasicBlock *Latch = L->getLoopLatch();
   BasicBlock *Preheader = L->getLoopPreheader();
@@ -395,10 +400,11 @@ static bool lowerWideningMulAddReductions(Loop *L) {
     // 4. Emit exit LCSSA PHIs (if original used LCSSA) and tree-reduce to i32.
     SmallVector<Value *, 4> ExitVals;
     if (C.LCSSAPhi) {
+      BasicBlock *LCSSAIncomingBB = C.LCSSAPhi->getIncomingBlock(0);
       IRBuilder<> ExitPhiBuilder(C.LCSSAPhi);
       for (unsigned K = 0; K < NumAccs; ++K) {
         PHINode *EP = ExitPhiBuilder.CreatePHI(V2I32Ty, 1, "ia64.acc.lcssa");
-        EP->addIncoming(NextAccs[K], Latch);
+        EP->addIncoming(NextAccs[K], LCSSAIncomingBB);
         ExitVals.push_back(EP);
       }
     } else {
@@ -419,9 +425,11 @@ static bool lowerWideningMulAddReductions(Loop *L) {
     Value *NewRed = RedBuilder.CreateAddReduce(SumV2);
     C.ReduceCall->replaceAllUsesWith(NewRed);
 
-    // 5. Erase dead old reduction chain.
-    Value *OldMulOp0 = C.MulInst->getOperand(0);
-    Value *OldMulOp1 = C.MulInst->getOperand(1);
+    // 5. Erase dead old reduction chain safely (OldMulOp0/OldMulOp1 may be the
+    //    same Value*, or one may recursively delete the other).
+    SmallVector<WeakTrackingVH, 3> DeadRoots = {C.MulInst->getOperand(0),
+                                                C.MulInst->getOperand(1),
+                                                OrigInit};
     C.ReduceCall->eraseFromParent();
     if (C.LCSSAPhi && C.LCSSAPhi->use_empty())
       C.LCSSAPhi->eraseFromParent();
@@ -430,15 +438,14 @@ static bool lowerWideningMulAddReductions(Loop *L) {
     C.AccPhi->eraseFromParent();
     if (C.MulInst->use_empty())
       C.MulInst->eraseFromParent();
-    RecursivelyDeleteTriviallyDeadInstructions(OldMulOp0);
-    RecursivelyDeleteTriviallyDeadInstructions(OldMulOp1);
-    RecursivelyDeleteTriviallyDeadInstructions(OrigInit);
+    RecursivelyDeleteTriviallyDeadInstructionsPermissive(DeadRoots);
 
     LLVM_DEBUG(dbgs() << "IA64SIMDOpt: split <" << C.NumElts
                       << " x i32> widening mul-add reduction in "
                       << Header->getName() << "\n");
   }
 
+  SE.forgetLoop(L);
   return true;
 }
 
@@ -449,14 +456,16 @@ static bool lowerWideningMulAddReductions(Loop *L) {
 /// Try to find an existing loop-invariant base pointer for a stride-8 AddRec
 /// load in Header without emitting redundant arithmetic.
 static Value *findDirectStartPtr(Value *Ptr, Loop *L, BasicBlock *Header,
-                                 BasicBlock *Preheader, ScalarEvolution &SE) {
+                                 BasicBlock *Preheader, DominatorTree &DT) {
   if (auto *PN = dyn_cast<PHINode>(Ptr)) {
     if (PN->getParent() == Header)
       return PN->getIncomingValueForBlock(Preheader);
   }
   if (auto *GEP = dyn_cast<GetElementPtrInst>(Ptr)) {
     Value *Base = GEP->getPointerOperand();
-    if (SE.isLoopInvariant(SE.getSCEV(Base), L)) {
+    if (L->isLoopInvariant(Base) &&
+        (!isa<Instruction>(Base) ||
+         DT.dominates(cast<Instruction>(Base), Preheader->getTerminator()))) {
       bool AllIndicesZeroAtStart = true;
       for (Value *Idx : GEP->indices()) {
         if (auto *CI = dyn_cast<ConstantInt>(Idx)) {
@@ -500,6 +509,23 @@ static bool versionAlignedSIMDLoop(Loop *L, Function &F, LoopInfo &LI,
 
   const DataLayout &DL = F.getDataLayout();
 
+  // Check whether cloning Header is legal and within code-size bounds.
+  // Static alignment upgrades (no cloning) are still safe even if cloning is
+  // disallowed, so track CanClone separately.
+  bool CanClone = !Header->hasAddressTaken();
+  unsigned NonDbgInsts = 0;
+  for (const Instruction &I : *Header) {
+    if (isa<DbgInfoIntrinsic, PseudoProbeInst>(I))
+      continue;
+    ++NonDbgInsts;
+    if (NonDbgInsts > IA64AlignVersionMaxInsts)
+      CanClone = false;
+    if (const auto *CB = dyn_cast<CallBase>(&I)) {
+      if (CB->isConvergent() || CB->cannotDuplicate() || CB->isInlineAsm())
+        CanClone = false;
+    }
+  }
+
   struct CandidateLoad {
     LoadInst *LD;
     const SCEV *StartSCEV;
@@ -514,6 +540,10 @@ static bool versionAlignedSIMDLoop(Loop *L, Function &F, LoopInfo &LI,
     if (!LD || !LD->isSimple() || LD->getAlign() >= Align(8))
       continue;
     if (!isPacked64IntVecTy(LD->getType()))
+      continue;
+    unsigned AS = LD->getPointerAddressSpace();
+    if (AS != 0 || DL.isNonIntegralAddressSpace(AS) ||
+        DL.getPointerSizeInBits(AS) != 64)
       continue;
 
     Value *Ptr = LD->getPointerOperand();
@@ -533,8 +563,7 @@ static bool versionAlignedSIMDLoop(Loop *L, Function &F, LoopInfo &LI,
     if (!SE.isLoopInvariant(StartSCEV, L))
       continue;
 
-    Value *DirectStart =
-        findDirectStartPtr(Ptr, L, Header, Preheader, SE);
+    Value *DirectStart = findDirectStartPtr(Ptr, L, Header, Preheader, DT);
 
     // If the base pointer is already statically proven 8-byte aligned (and
     // stride is a multiple of 8), upgrade alignment in place without cloning!
@@ -544,6 +573,12 @@ static bool versionAlignedSIMDLoop(Loop *L, Function &F, LoopInfo &LI,
       continue;
     }
 
+    if (!CanClone)
+      continue;
+    if (DirectStart && DirectStart->getType()->isPointerTy() &&
+        (DL.isNonIntegralPointerType(DirectStart->getType()) ||
+         DL.getPointerTypeSizeInBits(DirectStart->getType()) != 64))
+      continue;
     if (!DirectStart &&
         !SafetyExp.isSafeToExpandAt(StartSCEV, Preheader->getTerminator()))
       continue;
@@ -551,7 +586,7 @@ static bool versionAlignedSIMDLoop(Loop *L, Function &F, LoopInfo &LI,
     NeedCheck.push_back({LD, StartSCEV, DirectStart});
   }
 
-  if (NeedCheck.empty())
+  if (!CanClone || NeedCheck.empty())
     return Changed;
 
   // Deduplicate checked start expressions and bound check complexity.
@@ -637,7 +672,7 @@ static bool versionAlignedSIMDLoop(Loop *L, Function &F, LoopInfo &LI,
   // Update DominatorTree and wire ExitBB PHIs + any non-LCSSA external uses.
   DT.changeImmediateDominator(ExitBB, CheckBB);
 
-  SmallPtrSet<Value *, 8> HandledInExitPhis;
+  DenseMap<Value *, PHINode *> ExitPhiForDef;
   for (PHINode &ExitPhi : ExitBB->phis()) {
     int Idx = ExitPhi.getBasicBlockIndex(Header);
     if (Idx < 0)
@@ -645,28 +680,36 @@ static bool versionAlignedSIMDLoop(Loop *L, Function &F, LoopInfo &LI,
     Value *OrigV = ExitPhi.getIncomingValue(Idx);
     Value *ClonedV = VMap.lookup(OrigV);
     ExitPhi.addIncoming(ClonedV ? ClonedV : OrigV, UnalignedHeader);
-    HandledInExitPhis.insert(OrigV);
+    if (ExitPhi.getNumIncomingValues() == 2)
+      ExitPhiForDef.try_emplace(OrigV, &ExitPhi);
   }
 
   IRBuilder<> ExitPhiBuilder(&ExitBB->front());
   for (Instruction *Def : DefsUsedOutside) {
-    if (HandledInExitPhis.contains(Def))
-      continue;
     Value *ClonedDef = VMap.lookup(Def);
     if (!ClonedDef)
       continue;
-    PHINode *MergePhi =
-        ExitPhiBuilder.CreatePHI(Def->getType(), 2, Def->getName() + ".amrg");
     SmallVector<Use *, 4> ExternalUses;
     for (Use &U : Def->uses()) {
       auto *UserI = dyn_cast<Instruction>(U.getUser());
-      if (UserI && !L->contains(UserI->getParent()))
-        ExternalUses.push_back(&U);
+      if (!UserI || L->contains(UserI->getParent()))
+        continue;
+      if (auto *PN = dyn_cast<PHINode>(UserI); PN && PN->getParent() == ExitBB)
+        continue;
+      ExternalUses.push_back(&U);
+    }
+    if (ExternalUses.empty())
+      continue;
+    PHINode *MergePhi = ExitPhiForDef.lookup(Def);
+    if (!MergePhi) {
+      MergePhi =
+          ExitPhiBuilder.CreatePHI(Def->getType(), 2, Def->getName() + ".amrg");
+      MergePhi->addIncoming(Def, Header);
+      MergePhi->addIncoming(ClonedDef, UnalignedHeader);
+      ExitPhiForDef[Def] = MergePhi;
     }
     for (Use *U : ExternalUses)
       U->set(MergePhi);
-    MergePhi->addIncoming(Def, Header);
-    MergePhi->addIncoming(ClonedDef, UnalignedHeader);
   }
 
   // Upgrade the candidate loads in the aligned fast-path loop L to align 8!
@@ -699,7 +742,7 @@ static bool runIA64SIMDOpt(Function &F, LoopInfo &LI, DominatorTree &DT,
 
   bool Changed = false;
   for (Loop *L : InnermostLoops) {
-    if (lowerWideningMulAddReductions(L))
+    if (lowerWideningMulAddReductions(L, SE))
       Changed = true;
     if (versionAlignedSIMDLoop(L, F, LI, DT, SE))
       Changed = true;
@@ -723,6 +766,9 @@ public:
     AU.addRequired<DominatorTreeWrapperPass>();
     AU.addRequired<LoopInfoWrapperPass>();
     AU.addRequired<ScalarEvolutionWrapperPass>();
+    AU.addPreserved<DominatorTreeWrapperPass>();
+    AU.addPreserved<LoopInfoWrapperPass>();
+    AU.addPreserved<ScalarEvolutionWrapperPass>();
   }
 
   bool runOnFunction(Function &F) override {

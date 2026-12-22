@@ -906,7 +906,7 @@ MachineVerifier::visitMachineBasicBlockBefore(const MachineBasicBlock *MBB) {
   }
 
   const MachineFrameInfo &MFI = MF->getFrameInfo();
-  BitVector PR = MFI.getPristineRegs(*MF);
+  BitVector PR = MFI.getPristineRegs(*MF, MBB);
   for (unsigned I : PR.set_bits())
     regsLive.insert_range(TRI->subregs_inclusive(I));
 

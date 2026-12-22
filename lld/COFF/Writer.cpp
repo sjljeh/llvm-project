@@ -346,7 +346,8 @@ private:
                               std::vector<Symbol *> &symbols);
   void maybeAddRVATable(SymbolRVASet tableSymbols, StringRef tableSym,
                         StringRef countSym, bool hasFlag = false,
-                        bool setThumbBit = false);
+                        bool setThumbBit = false,
+                        SymbolRVASet suppressedSyms = {});
   void setSectionPermissions();
   void populateVolatileMetadata();
   void setECSymbols();
@@ -2610,23 +2611,6 @@ void Writer::mergeSection(const std::map<StringRef, StringRef>::value_type &p) {
   OutputSection *to = findSection(toSection);
   if (!from)
     return;
-  // Preserve TLS template alignment and template-relative SECREL base whenever
-  // .tls is merged into another section.
-  if (p.first == ".tls" && to && !from->chunks.empty()) {
-    // Align the start of the merged TLS template to the maximum alignment of
-    // its chunks so template-relative (SECREL) offsets preserve every TLS
-    // variable's alignment after the loader copies the template into an
-    // aligned runtime block.
-    uint32_t maxAlign = 1;
-    for (Chunk *c : from->chunks)
-      maxAlign = std::max(maxAlign, c->getAlignment());
-    if (from->chunks.front()->getAlignment() < maxAlign)
-      from->chunks.front()->setAlignment(maxAlign);
-    ctx.mergedTlsChunks.insert(from->chunks.begin(), from->chunks.end());
-    ctx.tlsTemplateStart = from->chunks.front();
-    ctx.tlsTemplateSection =
-        make<OutputSection>(".tls", from->header.Characteristics);
-  }
   if (!to) {
     from->name = toSection;
     return;
@@ -2723,6 +2707,9 @@ void Writer::mergeSections() {
       }
       to->name = toSection;
     }
+
+    if (toOrigName == ".tls" && toSection != ".tls")
+      prepareMergedTls(to, to);
 
     if (!g.lexSources.empty()) {
       for (auto &[from, origName] : g.lexSources)
@@ -3627,10 +3614,48 @@ void Writer::createGuardCFTables() {
     if (c.inputChunk->getAlignment() < 16)
       c.inputChunk->setAlignment(16);
 
+  // Collect CFG-suppressed symbols specified via /GUARDSYM:<sym>,S in .drectve.
+  SymbolRVASet suppressedSyms;
+  for (ObjFile *file : ctx.objFileInstances) {
+    if (file->guardSuppressedSyms.empty())
+      continue;
+    DenseSet<StringRef> localNames(file->guardSuppressedSyms.begin(),
+                                   file->guardSuppressedSyms.end());
+    DenseSet<StringRef> matchedNames;
+    for (Symbol *s : file->getSymbols()) {
+      auto *d = dyn_cast_or_null<Defined>(s);
+      if (!d || !d->isLive())
+        continue;
+      StringRef name = d->getName();
+      if (localNames.contains(name)) {
+        addSymbolToRVASet(suppressedSyms, d);
+        matchedNames.insert(name);
+      }
+    }
+    for (StringRef name : file->guardSuppressedSyms) {
+      if (matchedNames.contains(name))
+        continue;
+      if (auto *d = dyn_cast_or_null<Defined>(file->symtab.find(name));
+          d && d->isLive())
+        addSymbolToRVASet(suppressedSyms, d);
+    }
+  }
+
+  bool hasSuppressed = false;
+  if (!suppressedSyms.empty()) {
+    for (const ChunkAndOffset &c : addressTakenSyms) {
+      if (suppressedSyms.contains(c)) {
+        hasSuppressed = true;
+        break;
+      }
+    }
+  }
+
   const bool setThumbBit = config->machine == ARMNT;
 
   maybeAddRVATable(std::move(addressTakenSyms), "__guard_fids_table",
-                   "__guard_fids_count", /*hasFlag=*/false, setThumbBit);
+                   "__guard_fids_count", /*hasFlag=*/hasSuppressed, setThumbBit,
+                   std::move(suppressedSyms));
 
   // Add the Guard Address Taken IAT Entry Table (.giats).
   maybeAddRVATable(std::move(giatsRVASet), "__guard_iat_table",
@@ -3650,6 +3675,9 @@ void Writer::createGuardCFTables() {
   // /guard:cf was enabled.
   uint32_t guardFlags = uint32_t(GuardFlags::CF_INSTRUMENTED) |
                         uint32_t(GuardFlags::CF_FUNCTION_TABLE_PRESENT);
+  if (hasSuppressed)
+    guardFlags |= uint32_t(GuardFlags::CF_EXPORT_SUPPRESSION_INFO_PRESENT) |
+                  uint32_t(GuardFlags::CF_FUNCTION_TABLE_SIZE_5BYTES);
   if (config->guardCF & GuardCFLevel::LongJmp)
     guardFlags |= uint32_t(GuardFlags::CF_LONGJUMP_TABLE_PRESENT);
   if (config->guardCF & GuardCFLevel::EHCont)
@@ -3724,13 +3752,14 @@ void Writer::markSymbolsForRVATable(ObjFile *file,
 // relative relocations.
 void Writer::maybeAddRVATable(SymbolRVASet tableSymbols, StringRef tableSym,
                               StringRef countSym, bool hasFlag,
-                              bool setThumbBit) {
+                              bool setThumbBit, SymbolRVASet suppressedSyms) {
   if (tableSymbols.empty())
     return;
 
   NonSectionChunk *tableChunk;
   if (hasFlag)
-    tableChunk = make<RVAFlagTableChunk>(std::move(tableSymbols), setThumbBit);
+    tableChunk = make<RVAFlagTableChunk>(std::move(tableSymbols), setThumbBit,
+                                         std::move(suppressedSyms));
   else
     tableChunk = make<RVATableChunk>(std::move(tableSymbols), setThumbBit);
   rdataSec->addChunk(tableChunk);

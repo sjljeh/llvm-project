@@ -278,23 +278,27 @@ bool LoopIdiomRecognize::runOnLoop(Loop *L) {
     return false;
 
   // Disable loop idiom recognition if the function's name is a common idiom.
-  StringRef Name = L->getHeader()->getParent()->getName();
-  if (Name == "memset" || Name == "memcpy" || Name == "strlen" ||
-      Name == "wcslen")
+  Function *CurFn = L->getHeader()->getParent();
+  StringRef Name = CurFn->getName();
+  if (Name == "memset" || Name == "memcpy" || Name == "memmove" ||
+      Name == "strlen" || Name == "wcslen")
     return false;
 
   // Determine if code size heuristics need to be applied.
-  ApplyCodeSizeHeuristics =
-      L->getHeader()->getParent()->hasOptSize() && Opts.use_lir_code_size_heurs;
+  ApplyCodeSizeHeuristics = CurFn->hasOptSize() && Opts.use_lir_code_size_heurs;
 
-  HasMemset = TLI->has(LibFunc_memset);
+  HasMemset = TLI->has(LibFunc_memset) &&
+              !mayRecurseViaLibFunc(CurFn, TLI->getName(LibFunc_memset));
   // TODO: Unconditionally enable use of the memset pattern intrinsic (or at
   // least, opt-in via target hook) once we are confident it will never result
   // in worse codegen than without. For now, use it only when the target
   // supports memset_pattern16 libcall (or unless this is overridden by
   // command line option).
-  HasMemsetPattern = TLI->has(LibFunc_memset_pattern16);
-  HasMemcpy = TLI->has(LibFunc_memcpy);
+  HasMemsetPattern =
+      TLI->has(LibFunc_memset_pattern16) &&
+      !mayRecurseViaLibFunc(CurFn, TLI->getName(LibFunc_memset_pattern16));
+  HasMemcpy = TLI->has(LibFunc_memcpy) &&
+              !mayRecurseViaLibFunc(CurFn, TLI->getName(LibFunc_memcpy));
 
   if (HasMemset || HasMemsetPattern ||
       Opts.loop_idiom_force_memset_pattern_intrinsic || HasMemcpy ||
@@ -1216,7 +1220,9 @@ bool LoopIdiomRecognize::processLoopStridedStore(
           NewCall, ConstStoreSize->getValue()->getZExtValue(), CurLoop, SE);
     }
   } else if (Opts.loop_idiom_force_memset_pattern_intrinsic ||
-             isLibFuncEmittable(M, TLI, LibFunc_memset_pattern16)) {
+             (isLibFuncEmittable(M, TLI, LibFunc_memset_pattern16) &&
+              !mayRecurseViaLibFunc(Preheader->getParent(),
+                                    TLI->getName(LibFunc_memset_pattern16)))) {
     assert(isa<SCEVConstant>(StoreSizeSCEV) && "Expected constant store size");
 
     NewCall = Builder.CreateIntrinsicWithoutFolding(
@@ -1499,10 +1505,14 @@ bool LoopIdiomRecognize::processLoopStoreOfLoopLoad(
       return Changed;
   }
 
-  if (UseMemMove)
+  if (UseMemMove) {
+    if (mayRecurseViaLibFunc(CurLoop->getHeader()->getParent(),
+                             TLI->getName(LibFunc_memmove)))
+      return Changed;
     if (!Verifier.loadAndStoreMayFormMemmove(StoreSize, IsNegStride, *TheLoad,
                                              IsMemCpy))
       return Changed;
+  }
 
   if (avoidLIRForMultiBlockLoop())
     return Changed;
@@ -2116,9 +2126,12 @@ public:
         return false;
 
       // Don't call `wcslen` if the base pointer isn't known to be aligned.
+      // Under relaxed-alignment (e.g. MSVC), the load's ABI type alignment
+      // does not prove runtime alignment of the pointer.
       const DataLayout &DL = LoopLoad->getDataLayout();
       Align OperandAlign = DL.getABITypeAlign(OperandType);
-      if (LoopLoad->getAlign() < OperandAlign) {
+      if (LoopLoad->getFunction()->hasRelaxedAlignment() ||
+          LoopLoad->getAlign() < OperandAlign) {
         // For null pointers the load base number of trailing zeros may be
         // larger than what `Align` allows. So take log2 of operand alignment
         // instead and compare trailing zeros instead of alignments.
@@ -2249,15 +2262,18 @@ bool LoopIdiomRecognize::recognizeAndInsertStrLen() {
   assert(Preheader && LoopBody && LoopExitBB &&
          "Should be verified to be valid by StrlenVerifier");
 
+  Function *CurFn = Preheader->getParent();
   if (Verifier.OpWidth == 8) {
     if (Opts.disable_loop_idiom_strlen)
       return false;
-    if (!isLibFuncEmittable(Preheader->getModule(), TLI, LibFunc_strlen))
+    if (!isLibFuncEmittable(Preheader->getModule(), TLI, LibFunc_strlen) ||
+        mayRecurseViaLibFunc(CurFn, TLI->getName(LibFunc_strlen)))
       return false;
   } else {
     if (Opts.disable_loop_idiom_wcslen)
       return false;
-    if (!isLibFuncEmittable(Preheader->getModule(), TLI, LibFunc_wcslen))
+    if (!isLibFuncEmittable(Preheader->getModule(), TLI, LibFunc_wcslen) ||
+        mayRecurseViaLibFunc(CurFn, TLI->getName(LibFunc_wcslen)))
       return false;
   }
 

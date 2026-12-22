@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Utils/BuildLibCalls.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
@@ -21,7 +22,9 @@
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
 #include "llvm/Support/TypeSize.h"
@@ -1648,6 +1651,82 @@ bool llvm::isLibFuncEmittable(const Module *M, const TargetLibraryInfo *TLI,
   return isLibFuncEmittable(M, TLI, TLI->getLibFunc(Name));
 }
 
+bool llvm::mayRecurseViaLibFunc(const Function *CurFn, StringRef LibFuncName) {
+  if (!CurFn || LibFuncName.empty())
+    return false;
+  if (CurFn->getName() == LibFuncName)
+    return true;
+
+  const Module *M = CurFn->getParent();
+  if (!M)
+    return false;
+
+  const GlobalValue *GV = M->getNamedValue(LibFuncName);
+  if (!GV)
+    return false;
+
+  const Function *LibFn = nullptr;
+  if (const auto *F = dyn_cast<Function>(GV))
+    LibFn = F;
+  else if (const auto *GA = dyn_cast<GlobalAlias>(GV))
+    LibFn = dyn_cast_or_null<Function>(GA->getAliaseeObject());
+
+  if (!LibFn || LibFn->isDeclaration())
+    return false;
+  if (LibFn == CurFn)
+    return true;
+
+  // Walk forward from LibFn through direct calls in the same module to check
+  // whether CurFn is reachable (creating mutual recursion if CurFn calls
+  // LibFn). Bound the walk for worst-case compile time in large LTO modules.
+  const bool CurAddrTaken = CurFn->hasAddressTaken();
+  constexpr unsigned MaxVisited = 256;
+  SmallPtrSet<const Function *, 16> Visited;
+  SmallVector<const Function *, 16> Worklist;
+  Visited.insert(LibFn);
+  Worklist.push_back(LibFn);
+
+  while (!Worklist.empty()) {
+    const Function *F = Worklist.pop_back_val();
+    for (const BasicBlock &BB : *F) {
+      for (const Instruction &I : BB) {
+        const auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB || CB->isInlineAsm())
+          continue;
+
+        for (const Value *Arg : CB->args()) {
+          if (Arg->stripPointerCasts() == CurFn)
+            return true;
+        }
+
+        const Value *CalledVal = CB->getCalledOperand();
+        if (!CalledVal)
+          continue;
+        CalledVal = CalledVal->stripPointerCasts();
+        const Function *Callee = dyn_cast<Function>(CalledVal);
+        if (!Callee) {
+          if (const auto *GA = dyn_cast<GlobalAlias>(CalledVal))
+            Callee = dyn_cast_or_null<Function>(GA->getAliaseeObject());
+        }
+        if (!Callee) {
+          if (CurAddrTaken)
+            return true;
+          continue;
+        }
+        if (Callee == CurFn)
+          return true;
+        if (!Callee->isDeclaration() && Visited.insert(Callee).second) {
+          if (Visited.size() > MaxVisited)
+            return true;
+          Worklist.push_back(Callee);
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
 bool llvm::hasFloatFn(const Module *M, const TargetLibraryInfo *TLI, Type *Ty,
                       LibFunc DoubleFn, LibFunc FloatFn, LibFunc LongDoubleFn) {
   switch (Ty->getTypeID()) {
@@ -1704,6 +1783,9 @@ static Value *emitLibCall(LibFunc TheLibFunc, Type *ReturnType,
     return nullptr;
 
   StringRef FuncName = TLI->getName(TheLibFunc);
+  if (BasicBlock *InsertBB = B.GetInsertBlock())
+    if (mayRecurseViaLibFunc(InsertBB->getParent(), FuncName))
+      return nullptr;
   FunctionType *FuncType = FunctionType::get(ReturnType, ParamTypes, IsVaArgs);
   FunctionCallee Callee = getOrInsertLibFunc(M, *TLI, TheLibFunc, FuncType);
   inferNonMandatoryLibFuncAttrs(M, FuncName, *TLI);

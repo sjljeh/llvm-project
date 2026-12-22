@@ -358,7 +358,10 @@ Retry:
     CXX11Attrs.clear();
     ProhibitAttributes(GNUAttrs);
     bool msAsm = false;
-    Res = ParseAsmStatement(msAsm);
+    bool AllowMergeMSAsm =
+        (StmtCtx & ParsedStmtContext::AllowDeclarationsInC) !=
+        ParsedStmtContext();
+    Res = ParseAsmStatement(msAsm, AllowMergeMSAsm);
     if (msAsm) return Res;
     SemiError = "asm";
     break;

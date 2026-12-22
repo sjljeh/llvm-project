@@ -6959,15 +6959,12 @@ def warn_init_list_constant_narrowing : Warning<
   "constant expression evaluates to %0 which cannot be narrowed to type %1 in "
   "C++11">,
   InGroup<CXX11Narrowing>, DefaultIgnore;
-def warn_ms_init_list_type_narrowing : Warning<
-  "type %0 cannot be narrowed to %1 in initializer list">,
-  InGroup<CXX11Narrowing>;
-def warn_ms_init_list_variable_narrowing : Warning<
-  "non-constant-expression cannot be narrowed from type %0 to %1 in "
-  "initializer list">, InGroup<CXX11Narrowing>;
-def warn_ms_init_list_constant_narrowing : Warning<
-  "constant expression evaluates to %0 which cannot be narrowed to type %1">,
-  InGroup<CXX11Narrowing>;
+def warn_ms_init_list_type_narrowing : ExtWarn<
+  ext_init_list_type_narrowing.Summary>, InGroup<CXX11Narrowing>;
+def warn_ms_init_list_variable_narrowing : ExtWarn<
+  ext_init_list_variable_narrowing.Summary>, InGroup<CXX11Narrowing>;
+def warn_ms_init_list_constant_narrowing : ExtWarn<
+  ext_init_list_constant_narrowing.Summary>, InGroup<CXX11Narrowing>;
 def note_init_list_narrowing_silence : Note<
   "insert an explicit cast to silence this issue">;
 def err_init_objc_class : Error<

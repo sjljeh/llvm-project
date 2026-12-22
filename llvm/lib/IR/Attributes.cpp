@@ -2841,6 +2841,26 @@ adjustAsyncExceptionsAttr(Function &Caller, const Function &Callee) {
   }
 }
 
+/// If the inlined function has the fiber-safe-tls attribute,
+/// propagate it to the caller post inlining so TLS addresses stay fiber-safe.
+static void
+adjustFiberSafeTLSAttr(Function &Caller, const Function &Callee) {
+  if (Callee.hasFnAttribute("fiber-safe-tls") &&
+      !Caller.hasFnAttribute("fiber-safe-tls")) {
+    Caller.addFnAttr("fiber-safe-tls");
+  }
+}
+
+/// If the inlined function has the relaxed-alignment attribute,
+/// propagate it to the caller post inlining so pointer alignment checks stay
+/// preserved and unaligned memory operations remain safe.
+static void
+adjustRelaxedAlignmentAttr(Function &Caller, const Function &Callee) {
+  if (Callee.hasRelaxedAlignment() && !Caller.hasRelaxedAlignment()) {
+    Caller.addFnAttr("relaxed-alignment");
+  }
+}
+
 struct EnumAttr {
   static bool isSet(const Function &Fn,
                     Attribute::AttrKind Kind) {

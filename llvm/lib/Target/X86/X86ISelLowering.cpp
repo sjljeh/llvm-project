@@ -20305,81 +20305,37 @@ X86TargetLowering::LowerGlobalTLSAddress(SDValue Op, SelectionDAG &DAG) const {
   }
 
   if (Subtarget.isOSWindows()) {
-    // Just use the implicit TLS architecture
-    // Need to generate something similar to:
-    //   mov     rdx, qword [gs:abs 58H]; Load pointer to ThreadLocalStorage
-    //                                  ; from TEB
-    //   mov     ecx, dword [rel _tls_index]: Load index (from C runtime)
-    //   mov     rcx, qword [rdx+rcx*8]
-    //   mov     eax, .tls$:tlsvar
-    //   [rax+rcx] contains the address
-    // Windows 64bit: gs:0x58
-    // Windows 32bit: fs:__tls_array
-
-    SDLoc dl(GA);
-    SDValue Chain = DAG.getEntryNode();
-
-    // Get the Thread Pointer, which is %fs:__tls_array (32-bit) or
-    // %gs:0x58 (64-bit). On MinGW, __tls_array is not available, so directly
-    // use its literal value of 0x2C.
-    Value *Ptr = Constant::getNullValue(
-        Subtarget.is64Bit() ? PointerType::get(*DAG.getContext(), X86AS::GS)
-                            : PointerType::get(*DAG.getContext(), X86AS::FS));
-
-    SDValue TlsArray = Subtarget.is64Bit()
-                           ? DAG.getIntPtrConstant(0x58, dl)
-                           : (Subtarget.isTargetWindowsGNU()
-                                  ? DAG.getIntPtrConstant(0x2C, dl)
-                                  : DAG.getExternalSymbol("_tls_array", PtrVT));
-
-    SDValue ThreadPointer =
-        DAG.getLoad(PtrVT, dl, Chain, TlsArray, MachinePointerInfo(Ptr));
-
-    SDValue res;
-    if (GV->getThreadLocalMode() == GlobalVariable::LocalExecTLSModel) {
-      res = ThreadPointer;
-    } else {
-      // Load the _tls_index variable
-      SDValue IDX = DAG.getExternalSymbol("_tls_index", PtrVT);
-      if (Subtarget.is64Bit())
-        IDX = DAG.getExtLoad(ISD::ZEXTLOAD, dl, PtrVT, Chain, IDX,
-                             MachinePointerInfo(), MVT::i32);
-      else
-        IDX = DAG.getLoad(PtrVT, dl, Chain, IDX, MachinePointerInfo());
-
-      const DataLayout &DL = DAG.getDataLayout();
-      SDValue Scale =
-          DAG.getConstant(Log2_64_Ceil(DL.getPointerSize()), dl, MVT::i8);
-      IDX = DAG.getNode(ISD::SHL, dl, PtrVT, IDX, Scale);
-
-      res = DAG.getNode(ISD::ADD, dl, PtrVT, ThreadPointer, IDX);
-    }
-
-    res = DAG.getLoad(PtrVT, dl, Chain, res, MachinePointerInfo());
-
-    // Get the offset of start of .tls section
-    SDValue TGA = DAG.getTargetGlobalAddress(GA->getGlobal(), dl,
-                                             GA->getValueType(0),
-                                             GA->getOffset(), X86II::MO_SECREL);
-    SDValue Offset = DAG.getNode(X86ISD::Wrapper, dl, PtrVT, TGA);
-
-    // The address of the thread local variable is the add of the thread
-    // pointer with the offset of the variable.
-    return DAG.getNode(ISD::ADD, dl, PtrVT, res, Offset);
+    return LowerWindowsGlobalTLSAddress(DAG.getEntryNode(), GV, GA->getOffset(),
+                                        GA->getValueType(0), SDLoc(GA), DAG,
+                                        /*IsVolatile=*/false)
+        .first;
   }
 
   llvm_unreachable("TLS not implemented for this target.");
 }
 
-std::pair<SDValue, SDValue> X86TargetLowering::LowerFiberSafeTLSAddress(
-    SDValue Chain, const GlobalValue *GV, SDLoc DL, SelectionDAG &DAG) const {
-  if (!Subtarget.isOSWindows() || DAG.getTarget().useEmulatedTLS())
-    return {SDValue(), Chain};
-
+std::pair<SDValue, SDValue> X86TargetLowering::LowerWindowsGlobalTLSAddress(
+    SDValue Chain, const GlobalValue *GV, int64_t GlobalOffset, EVT GlobalVT,
+    SDLoc DL, SelectionDAG &DAG, bool IsVolatile) const {
+  // Just use the implicit TLS architecture.
+  // Need to generate something similar to:
+  //   mov     rdx, qword [gs:abs 58H]; Load pointer to ThreadLocalStorage
+  //                                  ; from TEB
+  //   mov     ecx, dword [rel _tls_index]: Load index (from C runtime)
+  //   mov     rcx, qword [rdx+rcx*8]
+  //   mov     eax, .tls$:tlsvar
+  //   [rax+rcx] contains the address
+  // Windows 64bit: gs:0x58
+  // Windows 32bit: fs:__tls_array
   const DataLayout &DataLayout = DAG.getDataLayout();
   EVT PtrVT = getPointerTy(DataLayout);
   Align PtrAlign(DataLayout.getPointerSize());
+  MachineMemOperand::Flags MMOFlags =
+      IsVolatile ? MachineMemOperand::MOVolatile : MachineMemOperand::MONone;
 
+  // Get the Thread Pointer, which is %fs:__tls_array (32-bit) or
+  // %gs:0x58 (64-bit). On MinGW, __tls_array is not available, so directly
+  // use its literal value of 0x2C.
   Value *Ptr = Constant::getNullValue(
       Subtarget.is64Bit() ? PointerType::get(*DAG.getContext(), X86AS::GS)
                           : PointerType::get(*DAG.getContext(), X86AS::FS));
@@ -20391,20 +20347,22 @@ std::pair<SDValue, SDValue> X86TargetLowering::LowerFiberSafeTLSAddress(
 
   SDValue ThreadPointer =
       DAG.getLoad(PtrVT, DL, Chain, TlsArray, MachinePointerInfo(Ptr), PtrAlign,
-                  MachineMemOperand::MOVolatile);
-  Chain = ThreadPointer.getValue(1);
+                  MMOFlags);
+  if (IsVolatile)
+    Chain = ThreadPointer.getValue(1);
 
   SDValue Res;
   if (GV->getThreadLocalMode() == GlobalVariable::LocalExecTLSModel) {
     Res = ThreadPointer;
   } else {
-    SDValue EntryChain = DAG.getEntryNode();
+    // Load the _tls_index variable (process-global, invariant across fibers).
+    SDValue IdxChain = IsVolatile ? DAG.getEntryNode() : Chain;
     SDValue IDX = DAG.getExternalSymbol("_tls_index", PtrVT);
     if (Subtarget.is64Bit())
-      IDX = DAG.getExtLoad(ISD::ZEXTLOAD, DL, PtrVT, EntryChain, IDX,
+      IDX = DAG.getExtLoad(ISD::ZEXTLOAD, DL, PtrVT, IdxChain, IDX,
                            MachinePointerInfo(), MVT::i32);
     else
-      IDX = DAG.getLoad(PtrVT, DL, EntryChain, IDX, MachinePointerInfo());
+      IDX = DAG.getLoad(PtrVT, DL, IdxChain, IDX, MachinePointerInfo());
 
     SDValue Scale =
         DAG.getConstant(Log2_64_Ceil(DataLayout.getPointerSize()), DL, MVT::i8);
@@ -20413,12 +20371,24 @@ std::pair<SDValue, SDValue> X86TargetLowering::LowerFiberSafeTLSAddress(
   }
 
   Res = DAG.getLoad(PtrVT, DL, Chain, Res, MachinePointerInfo(), PtrAlign,
-                    MachineMemOperand::MOVolatile);
-  Chain = Res.getValue(1);
+                    MMOFlags);
+  if (IsVolatile)
+    Chain = Res.getValue(1);
 
-  SDValue TGA = DAG.getTargetGlobalAddress(GV, DL, PtrVT, 0, X86II::MO_SECREL);
+  // Get the offset of start of .tls section.
+  SDValue TGA = DAG.getTargetGlobalAddress(GV, DL, GlobalVT, GlobalOffset,
+                                           X86II::MO_SECREL);
   SDValue Offset = DAG.getNode(X86ISD::Wrapper, DL, PtrVT, TGA);
   return {DAG.getNode(ISD::ADD, DL, PtrVT, Res, Offset), Chain};
+}
+
+std::pair<SDValue, SDValue> X86TargetLowering::LowerFiberSafeTLSAddress(
+    SDValue Chain, const GlobalValue *GV, SDLoc DL, SelectionDAG &DAG) const {
+  if (!Subtarget.isOSWindows() || DAG.getTarget().useEmulatedTLS())
+    return {SDValue(), Chain};
+  EVT PtrVT = getPointerTy(DAG.getDataLayout());
+  return LowerWindowsGlobalTLSAddress(Chain, GV, /*GlobalOffset=*/0, PtrVT, DL,
+                                      DAG, /*IsVolatile=*/true);
 }
 
 bool X86TargetLowering::addressingModeSupportsTLS(const GlobalValue &GV) const {

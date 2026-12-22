@@ -789,14 +789,6 @@ bool Parser::ParseMicrosoftDeclSpecArgs(IdentifierInfo *AttrName,
                     getTargetInfo(), getLangOpts())) {
     // Eat the left paren, then skip to the ending right paren.
     ConsumeParen();
-    if (getLangOpts().MSVCCompat && AttrName->isStr("spectre") &&
-        Tok.is(tok::identifier) &&
-        Tok.getIdentifierInfo()->isStr("nomitigation") &&
-        NextToken().is(tok::r_paren)) {
-      ConsumeToken();
-      ConsumeParen();
-      return true;
-    }
     SkipUntil(tok::r_paren);
     return false;
   }

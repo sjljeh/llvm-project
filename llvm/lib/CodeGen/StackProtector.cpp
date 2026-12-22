@@ -290,7 +290,8 @@ static bool HasAddressTaken(const Instruction *AI, TypeSize AllocSize,
                             Module *M,
                             PhiMap &VisitedPHIs) {
   const DataLayout &DL = M->getDataLayout();
-  for (const Instruction *I : AI->users()) {
+  for (const Use &U : AI->uses()) {
+    const auto *I = cast<Instruction>(U.getUser());
     // If this instruction accesses memory make sure it doesn't access beyond
     // the bounds of the allocated object.
     std::optional<MemoryLocation> MemLoc = MemoryLocation::getOrNone(I);
@@ -382,18 +383,11 @@ static bool HasAddressTaken(const Instruction *AI, TypeSize AllocSize,
       // For MSVC C++ EH catch-by-reference (HT_IsReference == 8), the runtime
       // stores a single pointer into the catch-object slot (arg 2) and never
       // exposes the slot's address to user code.
-      const auto *CPI = cast<CatchPadInst>(I);
-      const Function *Fn = CPI->getFunction();
-      if (CPI->arg_size() == 3 && CPI->getArgOperand(2) == AI &&
-          Fn->hasPersonalityFn() &&
-          classifyEHPersonality(Fn->getPersonalityFn()) ==
-              EHPersonality::MSVC_CXX) {
-        if (const auto *Adj = dyn_cast<ConstantInt>(CPI->getArgOperand(1));
-            Adj && (Adj->getZExtValue() & 8) &&
-            TypeSize::isKnownGE(AllocSize,
-                                TypeSize::getFixed(DL.getPointerSize())))
-          break;
-      }
+      unsigned AS = AI->getType()->getPointerAddressSpace();
+      if (isMSVCCatchByRefObjectUse(U) &&
+          TypeSize::isKnownGE(AllocSize,
+                              TypeSize::getFixed(DL.getPointerSize(AS))))
+        break;
       return true;
     }
     case Instruction::Load:

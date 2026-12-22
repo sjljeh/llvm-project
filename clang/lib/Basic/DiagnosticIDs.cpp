@@ -639,12 +639,6 @@ diag::Severity DiagnosticIDs::getDiagnosticListHighestSeverity(
     if (!Mapping.isPragma() && Diag.isSuppressedViaMapping(DiagID, Loc))
       return diag::Severity::Ignored;
 
-    // MSVC `#pragma warning(suppress: N)` suppresses non-default-error
-    // diagnostics on the following line of code.
-    if (!isDefaultMappingAsError((diag::kind)DiagID) &&
-        Diag.isSuppressedAtLine((diag::kind)DiagID, Loc))
-      return diag::Severity::Ignored;
-
     return Result;
   };
 

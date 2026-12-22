@@ -133,6 +133,10 @@ public:
   getWinEHParentFrameOffset(const MachineFunction &MF,
                             const MachineBasicBlock *FuncletEntry) const override;
 
+  ArrayRef<CalleeSavedInfo>
+  getCalleeSavedInfoForBlock(const MachineFunction &MF,
+                             const MachineBasicBlock &MBB) const override;
+
   std::optional<WinGSHandlerInfo>
   getWinGSHandlerInfo(const MachineFunction &MF) const override;
 

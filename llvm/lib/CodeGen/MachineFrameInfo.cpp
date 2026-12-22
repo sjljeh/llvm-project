@@ -113,7 +113,9 @@ int MachineFrameInfo::CreateFixedSpillStackObject(uint64_t Size,
   return -++NumFixedObjects;
 }
 
-BitVector MachineFrameInfo::getPristineRegs(const MachineFunction &MF) const {
+BitVector
+MachineFrameInfo::getPristineRegs(const MachineFunction &MF,
+                                  const MachineBasicBlock *MBB) const {
   const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
   BitVector BV(TRI->getNumRegs());
 
@@ -128,7 +130,11 @@ BitVector MachineFrameInfo::getPristineRegs(const MachineFunction &MF) const {
     BV.set(*CSR);
 
   // Saved CSRs are not pristine.
-  for (const auto &I : getCalleeSavedInfo())
+  ArrayRef<CalleeSavedInfo> CSI =
+      MBB ? MF.getSubtarget().getFrameLowering()->getCalleeSavedInfoForBlock(
+                MF, *MBB)
+          : ArrayRef<CalleeSavedInfo>(getCalleeSavedInfo());
+  for (const auto &I : CSI)
     for (MCPhysReg S : TRI->subregs_inclusive(I.getReg()))
       BV.reset(S);
 

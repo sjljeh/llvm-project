@@ -95,6 +95,7 @@ ASSUME CS:_TEXT32, DS:_TEXT32
 
 v32_w dw 0
 v32_d dd 0
+v32_arr dd 0, 0
 v32_f df 0
 
 PUBLIC test32
@@ -104,6 +105,9 @@ test32:
   call fword ptr [ebx]
   call [v32_w]
   call [v32_d]
+  call [v32_d + 4]
+  call v32_arr
+  call [v32_arr + 4]
   call [v32_f]
   jmp word ptr [ebx]
   jmp dword ptr [ebx]
@@ -120,6 +124,12 @@ test32:
 ; CHECK32-NEXT:  IMAGE_REL_I386_DIR32 v32_w
 ; CHECK32-NEXT:  ff 15 00 00 00 00       calll *0x0
 ; CHECK32-NEXT:  IMAGE_REL_I386_DIR32 v32_d
+; CHECK32-NEXT:  ff 15 04 00 00 00       calll *0x4
+; CHECK32-NEXT:  IMAGE_REL_I386_DIR32 v32_d
+; CHECK32-NEXT:  ff 15 00 00 00 00       calll *0x0
+; CHECK32-NEXT:  IMAGE_REL_I386_DIR32 v32_arr
+; CHECK32-NEXT:  ff 15 04 00 00 00       calll *0x4
+; CHECK32-NEXT:  IMAGE_REL_I386_DIR32 v32_arr
 ; CHECK32-NEXT:  ff 1d 00 00 00 00       lcalll *0x0
 ; CHECK32-NEXT:  IMAGE_REL_I386_DIR32 v32_f
 ; CHECK32-NEXT:  66 ff 23                jmpw *(%ebx)

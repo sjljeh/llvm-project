@@ -84,7 +84,7 @@ static cl::opt<bool> UseTagRecord2(
 namespace {
 // A line number of zero corresponds to optimized code that doesn't have a
 // distinct source location.
-static bool isUsableDebugLoc(DebugLoc DL) {
+bool isUsableDebugLoc(DebugLoc DL) {
   if (!DL)
     return false;
   if (DL.getLine() != 0)
@@ -124,48 +124,48 @@ findPrologEndAndEpilogBegin(const MachineFunction &MF) {
     break;
   }
 
-  // Advance past compiler-generated prologue setup that carries no usable
-  // debug location (such as parameter home-slot spills, x86 FS:[0] SEH/C++ EH
-  // registration, and security cookie setup) so DbgStart aligns with the first
-  // body instruction where S_DEFRANGE variable ranges begin.
+  // For framed functions, advance past compiler-generated prologue setup that
+  // carries no DebugLoc at all (such as parameter home-slot spills, x86 FS:[0]
+  // SEH/C++ EH registration, and security cookie setup) so DbgStart aligns
+  // with the first body instruction where S_DEFRANGE variable ranges begin.
+  // Stop at any non-null DebugLoc (including optimized line-0 merged user code)
+  // and at inline assembly, and keep DbgStart == 0 on prologue-less leaf
+  // functions, matching MSVC.
   bool HasPrologue = LastFrameSetup && HasNonMetaBeforeFrameSetup;
-  const MachineInstr *FirstAfterFrameSetup = nullptr;
-  bool SawSetupAfterFrameSetup = false;
-  auto It = HasPrologue
-                ? std::next(MachineBasicBlock::const_iterator(LastFrameSetup))
-                : EntryMBB.begin();
-  for (auto End = EntryMBB.end(); It != End; ++It) {
-    if (It->isMetaInstruction())
-      continue;
-    if (HasPrologue && !FirstAfterFrameSetup)
-      FirstAfterFrameSetup = &*It;
-    if (isUsableDebugLoc(It->getDebugLoc())) {
-      if (HasPrologue || SawSetupAfterFrameSetup)
+  if (HasPrologue) {
+    const MachineInstr *FirstAfterFrameSetup = nullptr;
+    auto It = std::next(MachineBasicBlock::const_iterator(LastFrameSetup));
+    for (auto End = EntryMBB.end(); It != End; ++It) {
+      if (It->isMetaInstruction())
+        continue;
+      if (!FirstAfterFrameSetup)
+        FirstAfterFrameSetup = &*It;
+      if (It->getDebugLoc()) {
         PrologEndMI = &*It;
-      break;
+        break;
+      }
+      if (It->getFlag(MachineInstr::FrameDestroy) || It->isTerminator() ||
+          It->isCall() || It->isInlineAsm())
+        break;
     }
-    if (It->getFlag(MachineInstr::FrameDestroy) || It->isTerminator() ||
-        It->isCall())
-      break;
-    SawSetupAfterFrameSetup = true;
-  }
 
-  if (!PrologEndMI && HasPrologue) {
-    if (It == EntryMBB.end()) {
-      auto NextMBB = std::next(EntryMBB.getIterator());
-      if (NextMBB != MF.end() && !NextMBB->isBeginSection() &&
-          !NextMBB->isEHFuncletEntry()) {
-        for (const MachineInstr &MI : *NextMBB) {
-          if (!MI.isMetaInstruction()) {
-            if (!FirstAfterFrameSetup || isUsableDebugLoc(MI.getDebugLoc()))
-              PrologEndMI = &MI;
-            break;
+    if (!PrologEndMI) {
+      if (It == EntryMBB.end()) {
+        auto NextMBB = std::next(EntryMBB.getIterator());
+        if (NextMBB != MF.end() && !NextMBB->isBeginSection() &&
+            !NextMBB->isEHFuncletEntry()) {
+          for (const MachineInstr &MI : *NextMBB) {
+            if (!MI.isMetaInstruction()) {
+              if (!FirstAfterFrameSetup || MI.getDebugLoc())
+                PrologEndMI = &MI;
+              break;
+            }
           }
         }
       }
+      if (!PrologEndMI)
+        PrologEndMI = FirstAfterFrameSetup;
     }
-    if (!PrologEndMI)
-      PrologEndMI = FirstAfterFrameSetup;
   }
 
   // Find the epilogue start in the last return block belonging to the main
@@ -1879,7 +1879,8 @@ void CodeViewDebug::beginFunctionImpl(const MachineFunction *MF) {
     // On 32-bit x86 (FS:[0] frame-based EH), S_FRAMEPROC records the address
     // of the SEH scope table (__ehtable$) or the C++ EH handler thunk
     // (__ehhandler$). Table-based Win64/ARM unwind targets leave this 0:0.
-    if (!MF->usesWindowsUnwindInfo() && PerFn) {
+    if (Asm->TM.getTargetTriple().getArch() == Triple::x86 &&
+        !MF->usesWindowsUnwindInfo() && PerFn) {
       StringRef FLinkageName =
           GlobalValue::dropLLVMManglingEscape(GV.getName());
       if (Per == EHPersonality::MSVC_X86SEH) {
@@ -1889,7 +1890,7 @@ void CodeViewDebug::beginFunctionImpl(const MachineFunction *MF) {
               PerFn->getName() == "_except_handler4_noexcept")))
           CurFn->ExceptionHandler =
               Asm->OutContext.getOrCreateLSDASymbol(FLinkageName);
-      } else if (Per == EHPersonality::MSVC_CXX) {
+      } else if (Per == EHPersonality::MSVC_CXX && MF->hasEHFunclets()) {
         if (const Function *HandlerFn = GV.getParent()->getFunction(
                 (Twine("__ehhandler$") + FLinkageName).str()))
           CurFn->ExceptionHandler = Asm->getSymbol(HandlerFn);

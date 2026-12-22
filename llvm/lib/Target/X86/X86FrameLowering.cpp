@@ -22,6 +22,7 @@
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
+#include "llvm/CodeGen/LiveRegUnits.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -2778,15 +2779,47 @@ getWinEHFuncletCSRInfo(const MachineFunction &MF,
     return nullptr;
   if (auto It = Map.find(MBB); It != Map.end())
     return &It->second;
-  if (const WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo()) {
-    auto ScopeIt = EHInfo->EHScopeMembership.find(MBB);
-    if (ScopeIt != EHInfo->EHScopeMembership.end()) {
-      if (const MachineBasicBlock *Entry = MF.getBlockNumbered(ScopeIt->second))
-        if (auto It = Map.find(Entry); It != Map.end())
+  const auto &BlockToFunclet = X86FI->getWinEHBlockToFunclet();
+  if (auto BIt = BlockToFunclet.find(MBB); BIt != BlockToFunclet.end()) {
+    if (!BIt->second)
+      return nullptr;
+    if (auto It = Map.find(BIt->second); It != Map.end())
+      return &It->second;
+    return nullptr;
+  }
+  // Fallback for blocks created/split after PEI (e.g. BranchFolding): walk
+  // predecessors until reaching an already-classified block or entry.
+  SmallVector<const MachineBasicBlock *, 8> Worklist;
+  SmallPtrSet<const MachineBasicBlock *, 8> Visited;
+  Worklist.push_back(MBB);
+  Visited.insert(MBB);
+  while (!Worklist.empty()) {
+    const MachineBasicBlock *Cur = Worklist.pop_back_val();
+    for (const MachineBasicBlock *Pred : Cur->predecessors()) {
+      if (Pred == &MF.front())
+        return nullptr;
+      if (auto It = Map.find(Pred); It != Map.end())
+        return &It->second;
+      if (auto BIt = BlockToFunclet.find(Pred); BIt != BlockToFunclet.end()) {
+        if (!BIt->second)
+          return nullptr;
+        if (auto It = Map.find(BIt->second); It != Map.end())
           return &It->second;
+        return nullptr;
+      }
+      if (Visited.insert(Pred).second)
+        Worklist.push_back(Pred);
     }
   }
   return nullptr;
+}
+
+ArrayRef<CalleeSavedInfo>
+X86FrameLowering::getCalleeSavedInfoForBlock(
+    const MachineFunction &MF, const MachineBasicBlock &MBB) const {
+  if (const auto *FInfo = getWinEHFuncletCSRInfo(MF, &MBB))
+    return FInfo->CSI;
+  return MF.getFrameInfo().getCalleeSavedInfo();
 }
 
 unsigned
@@ -2818,11 +2851,19 @@ X86FrameLowering::getWinEHFuncletFrameSize(const MachineFunction &MF,
   }
   // RBP is not included in the callee saved register block. After pushing RBP,
   // everything is 16 byte aligned. Everything we allocate before an outgoing
-  // call must also be 16 byte aligned.
-  unsigned FrameSizeMinusRBP = alignTo(CSSize + UsedSize, getStackAlign());
+  // call must also be 16 byte aligned. When XMM CSRs are saved, they sit at
+  // 16-byte aligned offsets above UsedSize (outgoing call arguments) and below
+  // the pushed GPR CSRs.
+  unsigned FrameSizeMinusRBP;
+  if (XMMSize > 0) {
+    unsigned XMMBase = alignTo(UsedSize, getStackAlign());
+    FrameSizeMinusRBP = alignTo(CSSize + XMMBase + XMMSize, getStackAlign());
+  } else {
+    FrameSizeMinusRBP = alignTo(CSSize + UsedSize, getStackAlign());
+  }
   // Subtract out the size of the callee saved registers. This is how much stack
   // each funclet will allocate.
-  return FrameSizeMinusRBP + XMMSize - CSSize;
+  return FrameSizeMinusRBP - CSSize;
 }
 
 static bool isTailCallOpcode(unsigned Opc) {
@@ -3267,7 +3308,7 @@ int X86FrameLowering::getWin64EHFrameIndexRef(
     if (It == FInfo->XMMSlotOffsets.end())
       return getFrameIndexReference(MF, FI, FrameReg).getFixed();
     FrameReg = TRI->getStackRegister();
-    return alignDown(MFI.getMaxCallFrameSize(), getStackAlign().value()) +
+    return alignTo(MFI.getMaxCallFrameSize(), getStackAlign().value()) +
            It->second;
   }
   const auto &WinEHXMMSlotInfo = X86FI->getWinEHXMMSlotInfo();
@@ -3277,7 +3318,7 @@ int X86FrameLowering::getWin64EHFrameIndexRef(
     return getFrameIndexReference(MF, FI, FrameReg).getFixed();
 
   FrameReg = TRI->getStackRegister();
-  return alignDown(MFI.getMaxCallFrameSize(), getStackAlign().value()) +
+  return alignTo(MFI.getMaxCallFrameSize(), getStackAlign().value()) +
          it->second;
 }
 
@@ -3529,57 +3570,105 @@ bool X86FrameLowering::assignCalleeSavedSpillSlots(
   // Compute minimal per-funclet CSR save/restore sets for Win64 EH funclets so
   // small catch/cleanup/__finally funclets do not save untouched parent CSRs.
   X86FI->getWinEHFuncletCSRs().clear();
+  X86FI->getWinEHBlockToFunclet().clear();
   if (STI.isTargetWin64() && MF.hasEHFunclets() &&
       MF.getFunction().hasPersonalityFn() &&
       classifyEHPersonality(MF.getFunction().getPersonalityFn()) !=
           EHPersonality::CoreCLR &&
       !X86FI->getRestoreBasePointer() &&
       isInt<32>(MFI.estimateStackSize(MF))) {
+    // Restrict to standard Win64 non-volatile GPR/XMM CSRs so unusual calling
+    // conventions (coldcc/preserve_all/preserve_most) whose CSI contains
+    // prologue/epilogue scratch regs (RAX/RCX/RDX/R8..R11) are unaffected.
     bool AllSupportedCSRs = llvm::all_of(CSI, [](const CalleeSavedInfo &I) {
-      MCRegister Reg = I.getReg();
-      return X86::GR64RegClass.contains(Reg) ||
-             X86::GR32RegClass.contains(Reg) ||
-             X86::VR128RegClass.contains(Reg);
+      switch (I.getReg().id()) {
+      case X86::RBX:
+      case X86::RBP:
+      case X86::RSI:
+      case X86::RDI:
+      case X86::R12:
+      case X86::R13:
+      case X86::R14:
+      case X86::R15:
+      case X86::EBX:
+      case X86::EBP:
+      case X86::ESI:
+      case X86::EDI:
+      case X86::R12D:
+      case X86::R13D:
+      case X86::R14D:
+      case X86::R15D:
+      case X86::XMM6:
+      case X86::XMM7:
+      case X86::XMM8:
+      case X86::XMM9:
+      case X86::XMM10:
+      case X86::XMM11:
+      case X86::XMM12:
+      case X86::XMM13:
+      case X86::XMM14:
+      case X86::XMM15:
+        return true;
+      default:
+        return false;
+      }
     });
     if (WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo();
         EHInfo && AllSupportedCSRs) {
       if (EHInfo->EHScopeMembership.empty())
         EHInfo->EHScopeMembership = getEHScopeMembership(MF);
 
+      auto &BlockToFunclet = X86FI->getWinEHBlockToFunclet();
       DenseMap<const MachineBasicBlock *,
                SmallVector<const MachineBasicBlock *, 4>>
           ScopeBlocks;
       for (const MachineBasicBlock &MBB : MF) {
         auto ScopeIt = EHInfo->EHScopeMembership.find(&MBB);
-        if (ScopeIt == EHInfo->EHScopeMembership.end())
+        if (ScopeIt == EHInfo->EHScopeMembership.end()) {
+          BlockToFunclet[&MBB] = nullptr;
           continue;
+        }
         const MachineBasicBlock *Entry = MF.getBlockNumbered(ScopeIt->second);
-        if (Entry->isEHFuncletEntry())
+        if (Entry->isEHFuncletEntry()) {
+          BlockToFunclet[&MBB] = Entry;
           ScopeBlocks[Entry].push_back(&MBB);
+        } else {
+          BlockToFunclet[&MBB] = nullptr;
+        }
       }
 
       const bool HasBasePtr = this->TRI->hasBasePointer(MF);
       const Register BasePtr =
           HasBasePtr ? this->TRI->getBaseRegister() : Register();
       for (const auto &[FuncletEntry, Blocks] : ScopeBlocks) {
+        // Single pass over the funclet collecting modified register units and
+        // call regmasks.
+        LiveRegUnits ModifiedUnits(*TRI);
+        SmallVector<const uint32_t *, 4> RegMasks;
+        for (const MachineBasicBlock *BB : Blocks) {
+          for (const MachineInstr &MI : *BB) {
+            if (MI.isDebugInstr())
+              continue;
+            for (const MachineOperand &MO : MI.operands()) {
+              if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical())
+                ModifiedUnits.addReg(MO.getReg());
+              else if (MO.isRegMask()) {
+                const uint32_t *Mask = MO.getRegMask();
+                if (!llvm::is_contained(RegMasks, Mask))
+                  RegMasks.push_back(Mask);
+              }
+            }
+          }
+        }
+
         X86MachineFunctionInfo::WinEHFuncletCSRInfo Info;
         for (const CalleeSavedInfo &CI : CSI) {
           MCRegister Reg = CI.getReg();
-          bool Needed = HasBasePtr && TRI->regsOverlap(Reg, BasePtr);
-          if (!Needed) {
-            for (const MachineBasicBlock *BB : Blocks) {
-              for (const MachineInstr &MI : *BB) {
-                if (MI.isDebugInstr())
-                  continue;
-                if (MI.modifiesRegister(Reg, TRI)) {
-                  Needed = true;
-                  break;
-                }
-              }
-              if (Needed)
-                break;
-            }
-          }
+          bool Needed = (HasBasePtr && TRI->regsOverlap(Reg, BasePtr)) ||
+                        !ModifiedUnits.available(Reg) ||
+                        llvm::any_of(RegMasks, [Reg](const uint32_t *Mask) {
+                          return MachineOperand::clobbersPhysReg(Mask, Reg);
+                        });
           if (!Needed)
             continue;
           Info.CSI.push_back(CI);

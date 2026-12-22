@@ -19,7 +19,36 @@
 // RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -fms-extensions -fms-compatibility \
 // RUN:   -DYC_DECL -include-pch %t.yc.pch -emit-llvm -o - %s | FileCheck --check-prefix=YC %s
 
-#ifndef HEADER
+// Verify chained PCH popping pragmas back to default does not leak PCH1 state:
+// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -fms-extensions -fms-compatibility \
+// RUN:   -stack-protector 1 -DCHAIN1 -emit-pch -o %t.c1.pch -x c++-header %s
+// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -fms-extensions -fms-compatibility \
+// RUN:   -stack-protector 1 -DCHAIN2 -include-pch %t.c1.pch -emit-pch -o %t.c2.pch -x c++-header %s
+// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -fms-extensions -fms-compatibility \
+// RUN:   -stack-protector 1 -DCHAIN_TU -include-pch %t.c2.pch -emit-llvm -o - %s | FileCheck --check-prefix=CHAIN %s
+
+#if defined(CHAIN_TU)
+extern "C" void chain_normal_fn() {}
+struct ChainDerived : virtual ChainBase { ChainDerived() {} void f() override {} int b; };
+static_assert(sizeof(ChainDerived) == 40, "vtordisp(0) leaked across chained PCH");
+extern "C" void chain_esc(int **p);
+extern "C" int chain_gs_fn(int *p) { int *lp = p; chain_esc(&lp); return *lp; }
+// CHAIN: define dso_local void @chain_normal_fn() #[[CHAIN_ATTR:[0-9]+]] {
+// CHAIN-NOT: section "MYCODE"
+// CHAIN: define dso_local i32 @chain_gs_fn(ptr noundef %p) #[[CHAIN_ATTR]] {
+// CHAIN: attributes #[[CHAIN_ATTR]] = {{{.*}} ssp {{.*}}}
+// CHAIN-NOT: sspstrong
+#elif defined(CHAIN2)
+#pragma code_seg(pop)
+#pragma vtordisp(pop)
+#pragma strict_gs_check(pop)
+#elif defined(CHAIN1)
+#pragma code_seg(push, "MYCODE")
+#pragma vtordisp(push, 0)
+#pragma strict_gs_check(push, off)
+#pragma strict_gs_check(on)
+struct ChainBase { virtual void f() {} int a; };
+#elif !defined(HEADER)
 #define HEADER
 
 #pragma section("MYDISC", read, write, discard)
@@ -40,6 +69,7 @@ extern "C" int alloc_text_fn(void);
 #pragma bss_seg(push, lbl_bss, "MYBSS")
 #pragma const_seg(push, lbl_const, "MYCONST")
 
+#pragma strict_gs_check(push, off)
 #pragma strict_gs_check(on)
 
 struct Base {
@@ -48,7 +78,8 @@ struct Base {
 };
 #pragma vtordisp(push, 0)
 
-#pragma init_seg(".MYINIT")
+extern "C" int __cdecl my_init_exit(void (__cdecl *)(void));
+#pragma init_seg(".MYINIT", my_init_exit)
 
 #endif
 
@@ -57,7 +88,8 @@ struct Base {
 #ifndef YC_DECL
 
 extern "C" int get_init_val(void);
-int g_dyn_init = get_init_val();
+struct HasDtor { int v; ~HasDtor(); };
+HasDtor g_dyn_init = { get_init_val() };
 
 int g_in_mydata = 1;
 int g_in_mybss;
@@ -70,7 +102,7 @@ int fn_in_mycode(void) { return g_in_mydata + g_in_mybss + g_in_myconst; }
 #pragma data_seg(pop, lbl_data)
 #pragma bss_seg(pop, lbl_bss)
 #pragma const_seg(pop, lbl_const)
-#pragma strict_gs_check(off)
+#pragma strict_gs_check(pop)
 
 int fn_after_pop(void) { return 7; }
 int g_after_pop = 8;
@@ -111,6 +143,7 @@ static_assert(sizeof(DerivedNoVtor) < sizeof(DerivedWithVtor),
 // CHECK-DAG: @"?g_ncac@@3HA" = dso_local global i32 6, section "MYNCAC",{{.*}}#[[NCAC_ATTR:[0-9]+]]
 // CHECK-DAG: @"?g_rowr@@3HB" = dso_local global i32 7, section "MYROWR"
 // CHECK-DAG: @"??__Eg_dyn_init@@YAXXZ"{{.*}}section ".MYINIT"
+// CHECK-DAG: call i32 @my_init_exit(ptr @"??__Fg_dyn_init@@YAXXZ")
 // CHECK-DAG: define dso_local noundef i32 @"?fn_in_mycode@@YAHXZ"() #[[GS_ON:[0-9]+]] section "MYCODE"
 // CHECK-DAG: define dso_local noundef i32 @"?fn_after_pop@@YAHXZ"() #[[GS_OFF:[0-9]+]] {
 // CHECK-DAG: define dso_local i32 @alloc_text_fn() #{{[0-9]+}} section "MYALLOC"

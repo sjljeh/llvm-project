@@ -18,6 +18,7 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/CFG.h"
+#include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/IR/CFG.h"
@@ -60,6 +61,7 @@ private:
   void linkExceptionRegistration(IRBuilder<> &Builder, Function *Handler);
   void unlinkExceptionRegistration(IRBuilder<> &Builder);
   void addStateStores(Function &F, WinEHFuncInfo &FuncInfo);
+  void insertStateNumberStore(IRBuilder<> &Builder, Function &F, int State);
   void insertStateNumberStore(Instruction *IP, int State);
 
   Value *emitEHLSDA(IRBuilder<> &Builder, Function *F);
@@ -338,10 +340,7 @@ void WinEHStateFnPassImpl::emitExceptionRegistrationRecord(Function *F) {
     // TryLevel = -1
     StateFieldIndex = 2;
     ParentBaseState = -1;
-    Builder.CreateStore(
-        Builder.getInt32(ParentBaseState),
-        Builder.CreateStructGEP(RegNodeTy, RegNode, StateFieldIndex),
-        usesAsynchronousEH(*F));
+    insertStateNumberStore(Builder, *F, ParentBaseState);
     // Handler = __ehhandler$F
     Function *Trampoline = generateLSDAInEAXThunk(F);
     Link = Builder.CreateStructGEP(RegNodeTy, RegNode, 1);
@@ -371,10 +370,7 @@ void WinEHStateFnPassImpl::emitExceptionRegistrationRecord(Function *F) {
     // TryLevel = -2 / -1
     StateFieldIndex = 4;
     ParentBaseState = UseStackGuard ? -2 : -1;
-    Builder.CreateStore(
-        Builder.getInt32(ParentBaseState),
-        Builder.CreateStructGEP(RegNodeTy, RegNode, StateFieldIndex),
-        usesAsynchronousEH(*F));
+    insertStateNumberStore(Builder, *F, ParentBaseState);
     // ScopeTable = llvm.x86.seh.lsda(F)
     Value *LSDA = emitEHLSDA(Builder, F);
     LSDA = Builder.CreatePtrToInt(LSDA, Int32Ty);
@@ -972,15 +968,20 @@ void WinEHStateFnPassImpl::addStateStores(Function &F,
   updateEspForInAllocas(F, BlockColors);
 }
 
-void WinEHStateFnPassImpl::insertStateNumberStore(Instruction *IP, int State) {
-  IRBuilder<> Builder(IP);
+void WinEHStateFnPassImpl::insertStateNumberStore(IRBuilder<> &Builder,
+                                                  Function &F, int State) {
   Value *StateField =
       Builder.CreateStructGEP(RegNodeTy, RegNode, StateFieldIndex);
   // Under asynchronous EH (/EHa or explicit SEH __try), mark TryLevel updates
   // volatile so SelectionDAG/MachineScheduler cannot reorder a faulting
   // operation past a TryLevel transition.
-  bool IsVolatile = usesAsynchronousEH(*IP->getFunction());
+  bool IsVolatile = usesAsynchronousEH(F);
   Builder.CreateStore(Builder.getInt32(State), StateField, IsVolatile);
+}
+
+void WinEHStateFnPassImpl::insertStateNumberStore(Instruction *IP, int State) {
+  IRBuilder<> Builder(IP);
+  insertStateNumberStore(Builder, *IP->getFunction(), State);
 }
 
 /// Return an existing `llvm.stacksave` in the same block preceding \p Before
@@ -1003,57 +1004,111 @@ static Value *findPrecedingStackSave(Instruction *Before) {
   return nullptr;
 }
 
+/// Return true if any instruction reachable from \p StartBB before exiting
+/// \p ColorBB via its own catchret (including nested cleanup/catch funclets
+/// entered from within \p ColorBB) may read or write memory.
+static bool canReachMemoryAccessInScope(
+    BasicBlock *StartBB, BasicBlock *ColorBB,
+    const DenseMap<BasicBlock *, ColorVector> &BlockColors) {
+  auto IsInColor = [&](BasicBlock *BB) {
+    auto It = BlockColors.find(BB);
+    return It != BlockColors.end() && !It->second.empty() &&
+           It->second.front() == ColorBB;
+  };
+
+  SmallVector<BasicBlock *, 16> Worklist = {StartBB};
+  SmallPtrSet<BasicBlock *, 16> Visited = {StartBB};
+  while (!Worklist.empty()) {
+    BasicBlock *Cur = Worklist.pop_back_val();
+    for (Instruction &Inst : *Cur) {
+      if (isa<DbgInfoIntrinsic, PseudoProbeInst, FuncletPadInst,
+              CatchSwitchInst, CatchReturnInst, CleanupReturnInst>(Inst))
+        continue;
+      if (auto *II = dyn_cast<IntrinsicInst>(&Inst)) {
+        if (II->isLifetimeStartOrEnd() ||
+            II->getIntrinsicID() == Intrinsic::stacksave ||
+            II->getIntrinsicID() == Intrinsic::stackrestore)
+          continue;
+      }
+      if (Inst.mayReadOrWriteMemory())
+        return true;
+    }
+
+    Instruction *TI = Cur->getTerminator();
+    if (auto *CRI = dyn_cast<CatchReturnInst>(TI)) {
+      // Do not cross ColorBB's own exiting catchret (which pops ColorBB's
+      // stack frame). Nested catchrets returning into ColorBB or an enclosing
+      // nested scope are still live.
+      if (IsInColor(Cur))
+        continue;
+    }
+    for (BasicBlock *Succ : successors(Cur)) {
+      if (Visited.insert(Succ).second)
+        Worklist.push_back(Succ);
+    }
+  }
+  return false;
+}
+
 /// Find all blocks in \p ColorCatchRetDests (excluding \p AI's block) that lie
 /// inside \p AI's live stack lifetime:
 /// - If \p InAllocaCalls is non-empty (active un-inlined inalloca argument),
 ///   the lifetime ends at the consuming inalloca CallBase(s).
 /// - Otherwise (inlined inalloca / dynamic alloca in a catch funclet), the
-///   lifetime ends at any non-lifetime use of \p AI in \p ColorBB or any
-///   `llvm.stackrestore` in \p ColorBB paired with \p PrecedingStackSave.
+///   lifetime ends at any non-lifetime use of \p AI (including uses in nested
+///   cleanup/catch pads), any `llvm.stackrestore` in \p ColorBB paired with
+///   \p PrecedingStackSave, and — if \p AI's address escapes — any catchret
+///   destination that can still reach a memory access before exiting \p ColorBB.
 static void findLiveCatchRetDests(
-    const AllocaInst *AI, const BasicBlock *ColorBB,
+    AllocaInst *AI, BasicBlock *ColorBB,
     const DenseMap<BasicBlock *, ColorVector> &BlockColors,
-    const SmallVectorImpl<const CallBase *> &InAllocaCalls,
-    const Value *PrecedingStackSave,
+    const SmallVectorImpl<CallBase *> &InAllocaCalls,
+    Value *PrecedingStackSave,
     const SmallSetVector<BasicBlock *, 4> &ColorCatchRetDests,
     SmallPtrSetImpl<BasicBlock *> &LiveDests) {
   if (ColorCatchRetDests.empty())
     return;
 
-  SmallPtrSet<const BasicBlock *, 8> EndBlocks;
+  SmallPtrSet<BasicBlock *, 8> EndBlocks;
+  bool Escaped = false;
   if (!InAllocaCalls.empty()) {
-    for (const CallBase *CB : InAllocaCalls)
+    for (CallBase *CB : InAllocaCalls)
       EndBlocks.insert(CB->getParent());
   } else {
-    auto IsInColor = [&](const BasicBlock *BB) {
-      auto It = BlockColors.find(const_cast<BasicBlock *>(BB));
+    auto IsInColor = [&](BasicBlock *BB) {
+      auto It = BlockColors.find(BB);
       return It != BlockColors.end() && !It->second.empty() &&
              It->second.front() == ColorBB;
     };
 
-    SmallVector<const Value *, 8> Worklist = {AI};
-    SmallPtrSet<const Value *, 16> Visited = {AI};
+    SmallVector<Value *, 8> Worklist = {AI};
+    SmallPtrSet<Value *, 16> Visited = {AI};
     while (!Worklist.empty()) {
-      const Value *V = Worklist.pop_back_val();
-      for (const User *U : V->users()) {
-        const auto *UI = dyn_cast<Instruction>(U);
+      Value *V = Worklist.pop_back_val();
+      for (Use &U : V->uses()) {
+        auto *UI = dyn_cast<Instruction>(U.getUser());
         if (!UI)
           continue;
-        if (const auto *II = dyn_cast<IntrinsicInst>(UI))
+        if (auto *II = dyn_cast<IntrinsicInst>(UI))
           if (II->isLifetimeStartOrEnd())
             continue;
-        if (IsInColor(UI->getParent()))
-          EndBlocks.insert(UI->getParent());
-        if (isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst, PHINode,
-                SelectInst>(UI) &&
+        // Include uses in nested cleanup/catch funclets as well as ColorBB:
+        // backward CFG traversal reaches ColorCatchRetDests through unwind edges.
+        EndBlocks.insert(UI->getParent());
+        UseCaptureInfo CI = DetermineUseCaptureKind(U, AI);
+        if (capturesAnyProvenance(CI.UseCC))
+          Escaped = true;
+        if ((capturesAnything(CI.ResultCC) ||
+             isa<GetElementPtrInst, BitCastInst, AddrSpaceCastInst, PHINode,
+                 SelectInst>(UI)) &&
             Visited.insert(UI).second)
           Worklist.push_back(UI);
       }
     }
 
     if (PrecedingStackSave) {
-      for (const User *U : PrecedingStackSave->users()) {
-        if (const auto *II = dyn_cast<IntrinsicInst>(U))
+      for (User *U : PrecedingStackSave->users()) {
+        if (auto *II = dyn_cast<IntrinsicInst>(U))
           if (II->getIntrinsicID() == Intrinsic::stackrestore &&
               IsInColor(II->getParent()))
             EndBlocks.insert(II->getParent());
@@ -1063,20 +1118,33 @@ static void findLiveCatchRetDests(
 
   // Walk all CFG predecessors (including through nested catch pads) from
   // EndBlocks, stopping at AI's block so loop backedges do not wrap around.
-  const BasicBlock *AllocaBB = AI->getParent();
-  SmallVector<const BasicBlock *, 16> Worklist;
-  SmallPtrSet<const BasicBlock *, 16> Visited;
-  for (const BasicBlock *EB : EndBlocks)
+  BasicBlock *AllocaBB = AI->getParent();
+  SmallVector<BasicBlock *, 16> Worklist;
+  SmallPtrSet<BasicBlock *, 16> Visited;
+  for (BasicBlock *EB : EndBlocks)
     if (EB != AllocaBB && Visited.insert(EB).second)
       Worklist.push_back(EB);
 
   while (!Worklist.empty()) {
-    const BasicBlock *Cur = Worklist.pop_back_val();
-    if (ColorCatchRetDests.contains(const_cast<BasicBlock *>(Cur)))
-      LiveDests.insert(const_cast<BasicBlock *>(Cur));
-    for (const BasicBlock *Pred : predecessors(Cur))
+    BasicBlock *Cur = Worklist.pop_back_val();
+    if (ColorCatchRetDests.contains(Cur))
+      LiveDests.insert(Cur);
+    for (BasicBlock *Pred : predecessors(Cur))
       if (Pred != AllocaBB && Visited.insert(Pred).second)
         Worklist.push_back(Pred);
+  }
+
+  // If AI's address escaped (e.g. stored to a pointer variable at -O0, passed
+  // to an escaping helper, or stashed in an RAII guard), any catchret
+  // destination that can reach a memory access before exiting ColorBB must
+  // keep AI's stack allocation alive.
+  if (Escaped) {
+    for (BasicBlock *Dest : ColorCatchRetDests) {
+      if (LiveDests.contains(Dest))
+        continue;
+      if (canReachMemoryAccessInScope(Dest, ColorBB, BlockColors))
+        LiveDests.insert(Dest);
+    }
   }
 }
 
@@ -1122,10 +1190,10 @@ void WinEHStateFnPassImpl::updateEspForInAllocas(
           continue;
         BlocksWithDynamicAlloca.insert(&BB);
 
-        SmallVector<const CallBase *, 2> InAllocaCalls;
+        SmallVector<CallBase *, 2> InAllocaCalls;
         if (Alloca->isUsedWithInAlloca()) {
-          for (const Use &U : Alloca->uses()) {
-            if (const auto *CB = dyn_cast<CallBase>(U.getUser()))
+          for (Use &U : Alloca->uses()) {
+            if (auto *CB = dyn_cast<CallBase>(U.getUser()))
               if (CB->isArgOperand(&U) &&
                   CB->paramHasAttr(CB->getArgOperandNo(&U),
                                    Attribute::InAlloca))
@@ -1152,8 +1220,8 @@ void WinEHStateFnPassImpl::updateEspForInAllocas(
             PreSP = IRBuilder<>(Alloca).CreateStackSave();
           // Restore SavedESP to PreSP right before the consuming inalloca call
           // so unwinding out of the call itself does not retain the dead frame.
-          for (const CallBase *CB : InAllocaCalls) {
-            IRBuilder<> CallBuilder(const_cast<CallBase *>(CB));
+          for (CallBase *CB : InAllocaCalls) {
+            IRBuilder<> CallBuilder(CB);
             CallBuilder.CreateStore(
                 PreSP, CallBuilder.CreateStructGEP(RegNodeTy, RegNode, 0));
           }

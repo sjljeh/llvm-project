@@ -489,6 +489,15 @@ public:
     return getWinEHParentFrameOffset(MF);
   }
 
+  /// Return the callee-saved registers saved and restored for the scope
+  /// containing \p MBB. By default this is MF.getFrameInfo().getCalleeSavedInfo();
+  /// targets that emit per-funclet minimal CSR saves can override this so
+  /// post-PEI liveness and verification treat unsaved CSRs in a funclet as
+  /// pristine.
+  LLVM_ABI virtual ArrayRef<CalleeSavedInfo>
+  getCalleeSavedInfoForBlock(const MachineFunction &MF,
+                             const MachineBasicBlock &MBB) const;
+
   /// This method is called during prolog/epilog code insertion to eliminate
   /// call frame setup and destroy pseudo instructions (but only if the Target
   /// is using them).  It is responsible for eliminating these instructions,

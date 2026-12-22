@@ -2,6 +2,8 @@
 // RUN: %clang_cc1 -fsyntax-only -verify=ok -fms-compatibility -triple x86_64-pc-windows-msvc -std=c++20 -Wall -Werror -Wvla -fexperimental-new-constant-interpreter %s
 // RUN: %clang_cc1 -fsyntax-only -verify=ok -fms-compatibility -triple x86_64-pc-windows-msvc -std=c++98 -Wall -Werror -Wvla %s
 // RUN: %clang_cc1 -fsyntax-only -verify=ok -fms-compatibility -triple x86_64-pc-windows-msvc -std=c++98 -Wall -Werror -Wvla -fexperimental-new-constant-interpreter %s
+// RUN: %clang_cc1 -fsyntax-only -verify=ok -fms-compatibility -triple x86_64-pc-windows-msvc -std=c++26 -Wall -Werror -Wvla -Wrelaxed-constant-fold -DCHECK_CXX26 %s
+// RUN: %clang_cc1 -fsyntax-only -verify=ok -fms-compatibility -triple x86_64-pc-windows-msvc -std=c++26 -Wall -Werror -Wvla -Wrelaxed-constant-fold -DCHECK_CXX26 -fexperimental-new-constant-interpreter %s
 // RUN: %clang_cc1 -fsyntax-only -verify=warn -fms-compatibility -triple x86_64-pc-windows-msvc -std=c++20 -Wrelaxed-constant-fold -DCHECK_WARNINGS %s
 // RUN: %clang_cc1 -fsyntax-only -verify=warn -fms-compatibility -triple x86_64-pc-windows-msvc -std=c++20 -Wrelaxed-constant-fold -DCHECK_WARNINGS -fexperimental-new-constant-interpreter %s
 // RUN: %clang_cc1 -fsyntax-only -verify=err -fms-compatibility -triple x86_64-pc-windows-msvc -std=c++20 -DCHECK_ERRORS %s
@@ -37,10 +39,27 @@ struct Mid2 : Base2 { int m2; };
 struct GrandDerived : Mid1, Mid2 { int g; };
 
 struct VDerived : virtual Base1 { int vd; };
+struct MidV : virtual Base1 { int mv; };
+struct MultiHopV : Base2, MidV { int mh; };
+struct A { double d; int z; };
+struct Wrapper { A a; };
 
 extern S g_s;
 
-#if !defined(CHECK_WARNINGS) && !defined(CHECK_ERRORS)
+#if defined(CHECK_CXX26)
+// ok-no-diagnostics
+// Standard C++26 static_cast<T*>(static_cast<void*>(nullptr)) must succeed
+// in SFINAE and emit no -Wrelaxed-constant-fold warning in both evaluators.
+template <int *P> struct PtrHolder { static constexpr bool ok = true; };
+template <typename T, typename = PtrHolder<static_cast<T *>(static_cast<void *>(nullptr))>>
+constexpr bool can_cast_null_via_void(int) { return true; }
+template <typename T>
+constexpr bool can_cast_null_via_void(...) { return false; }
+static_assert(can_cast_null_via_void<int>(0));
+constexpr int *cxx26_null_p = static_cast<int *>(static_cast<void *>(nullptr));
+static_assert(cxx26_null_p == nullptr);
+
+#elif !defined(CHECK_WARNINGS) && !defined(CHECK_ERRORS)
 // ok-no-diagnostics
 
 C_ASSERT_FN(FIELD_OFFSET(S, a) == 0);
@@ -97,6 +116,15 @@ static_assert(FIELD_OFFSET(Derived, b2) == 4, "");
 static_assert(CCSIZEOF_STRUCT(Derived, b2) == 8, "");
 static_assert(FIELD_OFFSET(GrandDerived, b2) == 8, "");
 static_assert(((LONG)(LONG_PTR)(Base2 *)(Derived *)0) == 0, "");
+static_assert((SIZE_T)&reinterpret_cast<S &>(((A *)0)->z).b == 12, "");
+static_assert((SIZE_T)&reinterpret_cast<S &>(((Wrapper *)0)->a).b == 4, "");
+
+// In C++20 without delayed template parsing (/permissive-), relaxed
+// FIELD_OFFSET / (LONG_PTR)(void*)0 must NOT act as null pointer constants.
+int pick_npc(int *);
+char pick_npc(double);
+static_assert(sizeof(pick_npc(FIELD_OFFSET(S, a))) == sizeof(char), "");
+static_assert(sizeof(pick_npc((LONG_PTR)(void *)0)) == sizeof(char), "");
 
 template <class T, int = CCSIZEOF_STRUCT(S, b)> char probe_cc(int);
 template <class> long probe_cc(...);
@@ -131,6 +159,19 @@ constexpr LONG w_mi = FIELD_OFFSET(Derived, b2);
 static_assert(FIELD_OFFSET(VDerived, b1) == 0, "");
 // err-error@-1 {{static assertion expression is not an integral constant expression}}
 // err-note@-2 {{cannot access base class of null pointer}}
+
+static_assert((SIZE_T)&((*(VDerived *)0).b1) == 0, "");
+// err-error@-1 {{static assertion expression is not an integral constant expression}}
+// err-note@-2 {{dereferencing a null pointer is not allowed in a constant expression}}
+
+static_assert(FIELD_OFFSET(MultiHopV, b1) == 0, "");
+// err-error@-1 {{static assertion expression is not an integral constant expression}}
+// err-note@-2 {{cannot access base class of null pointer}}
+
+int *err_npc_fo = FIELD_OFFSET(S, a);
+// err-error@-1 {{cannot initialize a variable of type 'int *' with an rvalue of type 'LONG'}}
+int *err_npc_cast = (LONG_PTR)(void *)0;
+// err-error@-1 {{cannot initialize a variable of type 'int *' with an rvalue of type 'LONG_PTR'}}
 
 // Real-object pointer and reference casts remain disallowed in constant expressions.
 constexpr void *e_void = reinterpret_cast<void *>(&g_s);

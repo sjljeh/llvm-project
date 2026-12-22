@@ -128,7 +128,8 @@ bool CheckBitCast(InterpState &S, CodePtr OpPC, const Type *TargetType,
                   bool SrcIsVoidPtr);
 bool handleReference(InterpState &S, CodePtr OpPC, Block *B);
 bool InvalidCast(InterpState &S, CodePtr OpPC, CastKind Kind, bool Fatal);
-bool CheckLValueBitCast(InterpState &S, CodePtr OpPC, CastKind Kind);
+bool CheckLValueBitCast(InterpState &S, CodePtr OpPC, CastKind Kind,
+                        const Type *TargetType);
 
 bool handleFixedPointOverflow(InterpState &S, CodePtr OpPC,
                               const FixedPoint &FP);
@@ -3036,10 +3037,11 @@ bool CastPointerIntegral(InterpState &S, CodePtr OpPC) {
         IntegralKind Kind = IntegralKind::ExprAddress;
         if (isa<AddrLabelExpr>(BaseExpr))
           Kind = IntegralKind::LabelAddress;
-        S.Stk.push<T>(Kind, BaseExpr, 0);
+        S.Stk.push<T>(Kind, BaseExpr, Ptr.getByteOffset());
       } else {
         S.Stk.push<T>(IntegralKind::Address,
-                      Ptr.asOpaquePointer().Base.asVarDecl(), 0);
+                      Ptr.asOpaquePointer().Base.asVarDecl(),
+                      Ptr.getByteOffset());
       }
 
     } else if (Ptr.isFunctionPointer()) {

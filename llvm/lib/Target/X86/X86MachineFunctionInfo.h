@@ -100,6 +100,11 @@ public:
 
 private:
   DenseMap<const MachineBasicBlock *, WinEHFuncletCSRInfo> WinEHFuncletCSRs;
+  /// Maps each MachineBasicBlock in a Win64 EH function to its enclosing
+  /// funclet entry block (or nullptr for the parent function). Keyed by MBB
+  /// pointers so lookups remain valid across block renumbering.
+  DenseMap<const MachineBasicBlock *, const MachineBasicBlock *>
+      WinEHBlockToFunclet;
 
   /// CalleeSavedFrameSize - Size of the callee-saved register portion of the
   /// stack frame in bytes.
@@ -258,6 +263,15 @@ public:
   const DenseMap<const MachineBasicBlock *, WinEHFuncletCSRInfo> &
   getWinEHFuncletCSRs() const {
     return WinEHFuncletCSRs;
+  }
+
+  DenseMap<const MachineBasicBlock *, const MachineBasicBlock *> &
+  getWinEHBlockToFunclet() {
+    return WinEHBlockToFunclet;
+  }
+  const DenseMap<const MachineBasicBlock *, const MachineBasicBlock *> &
+  getWinEHBlockToFunclet() const {
+    return WinEHBlockToFunclet;
   }
 
   unsigned getCalleeSavedFrameSize() const { return CalleeSavedFrameSize; }

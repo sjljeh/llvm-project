@@ -29,14 +29,22 @@
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SEH_UNINIT_IN_EXCEPT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SEH_UNINIT_AFTER /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /we4701 /DNEG_SEH_MAYBE_4701 /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-MAYBE %s
+// RUN: %clang_cl -m64 /TC /W3 /WX /DTEST_GNU_VEC_SIMD /Zs -- %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_MS_SIMD_ARG0_SUBSCRIPT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
+// RUN: not %clang_cl -m64 /TP /W3 /WX /DNEG_MS_SIMD_NS_USER /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_DISCARDED_VOLATILE /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SEH_NESTED_UNINIT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SEH_EMPTY_TRY_UNINIT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-UNINIT %s
+// RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_SEH_MISSING_RETURN /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-RETTYPE %s
 // RUN: not %clang_cl -m64 /TC /W3 /WX /DNEG_EXPLICIT_LIB_CONFLICT /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-CONFLICT %s
 
 // ERR-REC: all paths through this function will call itself
-// ERR-SPECTRE: __declspec attribute 'spectre' is not supported
+// ERR-SPECTRE: 'spectre' attribute argument not supported: 'bogus'
 // ERR-GUARD: 'guard' attribute argument not supported: 'bogus'
 // ERR-CONV: implicit conversion from 'int' to
 // ERR-UNINIT: is uninitialized when used
 // ERR-MAYBE: may be uninitialized when used
+// ERR-RETTYPE: non-void function does not return a value
 // ERR-CONFLICT: conflicting types for 'acosh'
 
 // Uncalled inline infinite recursion (e.g. header wrappers) must not warn.
@@ -126,9 +134,44 @@ int test_seh_both_return(volatile int *p) {
   }
 }
 
+int test_seh_nested_try(volatile int *p) {
+  int x;
+  __try {
+    __try {
+      x = 1;
+      *p = 1;
+    } __except (1) {
+      return x;
+    }
+    return x;
+  } __except (1) {
+    return x;
+  }
+}
+
+int test_seh_empty_try_init(void) {
+  int x = 1;
+  __try {
+  } __except (1) {
+    return x;
+  }
+  return 0;
+}
+
 // SSE scalar lane-merge intrinsics (_mm_cvtss_sd, _mm_cvtsd_ss,
 // _mm_cvtsi32_sd, _mm_cvtsi32_ss, _mm_move_ss) do not warn C4700 on arg 0
 // for either GNU vector types or MSVC __declspec(intrin_type) structs/unions.
+#ifdef TEST_GNU_VEC_SIMD
+typedef float gnu_m128 __attribute__((__vector_size__(16)));
+typedef double gnu_m128d __attribute__((__vector_size__(16)));
+gnu_m128d _mm_cvtss_sd(gnu_m128d, gnu_m128);
+gnu_m128 _mm_move_ss(gnu_m128, gnu_m128);
+double test_gnu_simd_self_init(gnu_m128 x) {
+  gnu_m128d d = _mm_cvtss_sd(d, x);
+  gnu_m128 f = _mm_move_ss(f, x);
+  return d[0] + f[0];
+}
+#else
 typedef union __declspec(intrin_type) __declspec(align(16)) ms_m128 {
   float f[4];
 } ms_m128;
@@ -163,6 +206,7 @@ double test_ms_simd_self_assign(ms_m128 x) {
   d = _mm_cvtss_sd(d, x);
   return d.d[0];
 }
+#endif
 
 // Discarded variable expression statements (like UNREFERENCED_PARAMETER).
 int test_discarded_expr_stmts(int cond) {
@@ -334,6 +378,68 @@ int neg_seh_maybe_4701(volatile int *p) {
   if (code != 0xC0000005UL)
     return -1;
   return 0;
+}
+#endif
+
+#ifdef NEG_MS_SIMD_ARG0_SUBSCRIPT
+double neg_ms_simd_arg0_subscript(ms_m128d arr[2], ms_m128 x) {
+  int uninit_idx;
+  ms_m128d d = _mm_cvtss_sd(arr[uninit_idx], x);
+  return d.d[0];
+}
+#endif
+
+#ifdef NEG_MS_SIMD_NS_USER
+namespace user_ns {
+ms_m128 _mm_move_ss(ms_m128, ms_m128);
+}
+float neg_ms_simd_ns_user(ms_m128 x) {
+  ms_m128 f = user_ns::_mm_move_ss(f, x);
+  return f.f[0];
+}
+#endif
+
+#ifdef NEG_DISCARDED_VOLATILE
+void neg_discarded_volatile(void) {
+  volatile int v;
+  v;
+}
+#endif
+
+#ifdef NEG_SEH_NESTED_UNINIT
+int neg_seh_nested_uninit(volatile int *p) {
+  int x;
+  __try {
+    __try {
+      *p = 1;
+    } __except (1) {
+      return x;
+    }
+    return 0;
+  } __except (1) {
+    return 1;
+  }
+}
+#endif
+
+#ifdef NEG_SEH_EMPTY_TRY_UNINIT
+int neg_seh_empty_try_uninit(void) {
+  int x;
+  __try {
+  } __except (1) {
+    return x;
+  }
+  return 0;
+}
+#endif
+
+#ifdef NEG_SEH_MISSING_RETURN
+int neg_seh_missing_return(volatile int *p) {
+  __try {
+    *p = 1;
+  } __except (1) {
+    return 2;
+  }
 }
 #endif
 

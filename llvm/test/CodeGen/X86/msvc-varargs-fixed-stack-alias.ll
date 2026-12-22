@@ -2,18 +2,24 @@
 ; RUN: llc -mtriple=i686-pc-windows-msvc -stop-after=finalize-isel < %s | FileCheck %s --check-prefix=MIR32
 ; RUN: llc -mtriple=x86_64-pc-windows-msvc < %s | FileCheck %s --check-prefix=ASM64
 ; RUN: llc -mtriple=i686-pc-windows-msvc < %s | FileCheck %s --check-prefix=ASM32
+; RUN: llc -mtriple=x86_64-w64-windows-gnu -stop-after=finalize-isel < %s | FileCheck %s --check-prefix=MINGW64
 
 declare void @llvm.va_start.p0(ptr)
 
 ; Verify fixed incoming argument slots and varargs slots in MSVC variadic
 ; functions are marked mutable and aliased so that loads of incoming stack
-; parameters cannot be reordered past stores through va_start-relative pointers.
+; parameters cannot be reordered past stores through va_start-relative pointers,
+; while non-MSVC targets (e.g. MinGW) and non-MSVC CCs stay immutable.
 
 define i32 @mutate_5th(i32 %a, i32 %b, i32 %c, i32 %d, i32 %e, ...) {
 ; MIR64-LABEL: name: mutate_5th
 ; MIR64: fixedStack:
 ; MIR64-DAG: isImmutable: false, isAliased: true
 ; MIR64-NOT: isImmutable: true
+;
+; MINGW64-LABEL: name: mutate_5th
+; MINGW64: fixedStack:
+; MINGW64-DAG: isImmutable: true, isAliased: false
 ;
 ; MIR32-LABEL: name: mutate_5th
 ; MIR32: fixedStack:

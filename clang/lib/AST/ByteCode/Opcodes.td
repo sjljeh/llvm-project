@@ -948,7 +948,7 @@ def InvalidCast : Opcode {
   let Args = [ArgCastKind, ArgBool];
 }
 def CheckLValueBitCast : Opcode {
-  let Args = [ArgCastKind];
+  let Args = [ArgCastKind, ArgTypePtr];
 }
 def DynamicCast : Opcode {
   let Args = [ArgTypePtr, ArgBool];

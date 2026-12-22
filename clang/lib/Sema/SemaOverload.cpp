@@ -14573,6 +14573,21 @@ static bool DiagnoseTwoPhaseLookup(
         return false;
       }
 
+      if (SemaRef.getLangOpts().MSVCCompat &&
+          SemaRef.getLangOpts().DelayedTemplateParsing &&
+          CSK == OverloadCandidateSet::CSK_Normal) {
+        // Under MSVC delayed template parsing (non-/permissive- mode),
+        // unqualified function calls in template signatures (such as trailing
+        // decltype return types) perform instantiation-time lookup rather than
+        // failing two-phase name lookup.
+        SemaRef.Diag(R.getNameLoc(), diag::ext_ms_not_found_by_two_phase_lookup)
+            << R.getLookupName();
+        SemaRef.Diag(Best->Function->getLocation(),
+                     diag::note_not_found_by_two_phase_lookup)
+            << R.getLookupName() << 0;
+        return true;
+      }
+
       // Find the namespaces where ADL would have looked, and suggest
       // declaring the function there instead.
       Sema::AssociatedNamespaceSet AssociatedNamespaces;
@@ -14599,18 +14614,6 @@ static bool DiagnoseTwoPhaseLookup(
 
           SuggestedNamespaces.insert(*it);
         }
-      }
-
-      if (SemaRef.getLangOpts().MSVCCompat &&
-          SemaRef.getLangOpts().DelayedTemplateParsing &&
-          CSK == OverloadCandidateSet::CSK_Normal) {
-        // Under MSVC delayed template parsing (non-/permissive- mode),
-        // unqualified function calls in template signatures (such as trailing
-        // decltype return types) perform instantiation-time lookup rather than
-        // failing two-phase name lookup.
-        SemaRef.Diag(R.getNameLoc(), diag::ext_ms_not_found_by_two_phase_lookup)
-            << R.getLookupName();
-        return true;
       }
 
       SemaRef.Diag(R.getNameLoc(), diag::err_not_found_by_two_phase_lookup)

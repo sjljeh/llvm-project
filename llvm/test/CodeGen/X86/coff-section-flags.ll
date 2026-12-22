@@ -8,8 +8,13 @@
 @g_remove = dso_local constant i32 5, section ".s_rem", align 4 #4
 @g_bss = dso_local global i32 0, section "MYBSS", align 4 #6
 @g_code_data = dso_local constant i32 6, section "PAGE", align 4 #7
+@g_code_zero = dso_local global i32 0, section "PAGEZERO", align 4 #7
 
 define dso_local void @f_init() #5 section "INIT" {
+  ret void
+}
+
+define dso_local void @f_init_explicit() #8 section "INITEXP" {
   ret void
 }
 
@@ -29,11 +34,22 @@ attributes #5 = { "coff-section-flags"="33554432" }
 attributes #6 = { "coff-section-flags"="128" }
 ; IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE = 0x20000020 = 536870944
 attributes #7 = { "coff-section-flags"="536870944" }
+; IMAGE_SCN_MEM_DISCARDABLE | IMAGE_SCN_CNT_INITIALIZED_DATA = 0x02000040 = 33554496
+attributes #8 = { "coff-section-flags"="33554496" }
 
 ; CHECK:      Name: INIT
 ; CHECK:      Characteristics [
 ; CHECK-NEXT:   IMAGE_SCN_ALIGN_16BYTES
 ; CHECK-NEXT:   IMAGE_SCN_CNT_CODE
+; CHECK-NEXT:   IMAGE_SCN_MEM_DISCARDABLE
+; CHECK-NEXT:   IMAGE_SCN_MEM_EXECUTE
+; CHECK-NEXT:   IMAGE_SCN_MEM_READ
+; CHECK-NEXT: ]
+
+; CHECK:      Name: INITEXP
+; CHECK:      Characteristics [
+; CHECK-NEXT:   IMAGE_SCN_ALIGN_16BYTES
+; CHECK-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA
 ; CHECK-NEXT:   IMAGE_SCN_MEM_DISCARDABLE
 ; CHECK-NEXT:   IMAGE_SCN_MEM_EXECUTE
 ; CHECK-NEXT:   IMAGE_SCN_MEM_READ
@@ -97,4 +113,13 @@ attributes #7 = { "coff-section-flags"="536870944" }
 ; CHECK-NEXT:   IMAGE_SCN_CNT_CODE
 ; CHECK-NEXT:   IMAGE_SCN_MEM_EXECUTE
 ; CHECK-NEXT:   IMAGE_SCN_MEM_READ
+; CHECK-NEXT: ]
+
+; CHECK:      Name: PAGEZERO
+; CHECK:      Characteristics [
+; CHECK-NEXT:   IMAGE_SCN_ALIGN_4BYTES
+; CHECK-NEXT:   IMAGE_SCN_CNT_CODE
+; CHECK-NEXT:   IMAGE_SCN_MEM_EXECUTE
+; CHECK-NEXT:   IMAGE_SCN_MEM_READ
+; CHECK-NEXT:   IMAGE_SCN_MEM_WRITE
 ; CHECK-NEXT: ]

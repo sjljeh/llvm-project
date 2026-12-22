@@ -1,6 +1,14 @@
-// RUN: %clang_cc1 -fsyntax-only -triple x86_64-pc-windows-msvc -fms-extensions -fms-compatibility -verify=ms %s
-// RUN: %clang_cc1 -fsyntax-only -triple x86_64-pc-windows-msvc -fms-extensions -fms-compatibility -Wno-pointer-sign -Wno-visibility -verify=ms-w3 %s
+// RUN: %clang_cc1 -fsyntax-only -triple x86_64-pc-windows-msvc -fms-extensions -fms-compatibility -fms-compatibility-version=19.33 -verify=ms %s
+// RUN: %clang_cc1 -fsyntax-only -triple x86_64-pc-windows-msvc -fms-extensions -fms-compatibility -fms-compatibility-version=19.33 -Wno-pointer-sign -verify=ms-w3 %s
+// RUN: %clang_cc1 -fsyntax-only -triple x86_64-pc-windows-msvc -fms-extensions -pedantic-errors -DPEDANTIC_TEST -verify=ped %s
 // RUN: %clang_cc1 -fsyntax-only -triple x86_64-pc-windows-msvc -verify=std %s
+
+#ifdef PEDANTIC_TEST
+typedef void (*ped_pfn_t)(void *);
+void *test_cond_pedantic(void *a, ped_pfn_t b) {
+  return a ? a : b; // ped-error {{converts between void pointer and function pointer}}
+}
+#else
 
 // 1. Same-width int/unsigned int <-> long/unsigned long pointers (MSVC C4057).
 void take_vl(volatile long *p);      // ms-note 2 {{passing argument}} std-note 2 {{passing argument}}
@@ -19,6 +27,15 @@ void test_int_long_ptrs(unsigned int *u32p, int *i32p, long **lpp, short *sp, lo
   // Different-width integer pointers must still be rejected.
   take_l(sp);  // ms-error {{incompatible pointer types}} ms-w3-error {{incompatible pointer types}} std-error {{incompatible pointer types}}
   take_l(llp); // ms-error {{incompatible pointer types}} ms-w3-error {{incompatible pointer types}} std-error {{incompatible pointer types}}
+}
+
+// Single-level const int* -> long* must preserve discards-qualifiers (C4090),
+// while multi-level const int** -> int** must not trigger spurious -Wpointer-sign.
+void test_const_int_long(const int *cpi, const int **cppi) {
+  long *pl = cpi; // ms-warning {{discards qualifiers}} ms-w3-warning {{discards qualifiers}} std-error {{incompatible pointer types}}
+  int **ppi = cppi; // std-warning {{discards qualifiers in nested pointer types}}
+  (void)pl;
+  (void)ppi;
 }
 
 // 2. Multi-level T * [volatile] * -> void * [volatile] * (silent at /W3 and /W4 in MSVC).
@@ -63,6 +80,10 @@ void take_a_cb(int (*f)(struct A *)); // ms-note {{passing argument}} ms-w3-note
 int f_voidp(void *p) { (void)p; return 0; }
 int f_b(struct B *p) { (void)p; return 0; }
 
+void noproto_fn();
+void var_fn(int, ...);
+int noproto_int();
+
 void test_fnptrs(void) {
   take_void_cb(my_cb);         // std-error {{incompatible function pointer types}}
   g_fn = nt_fn;                // std-error {{incompatible function pointer types}}
@@ -70,14 +91,19 @@ void test_fnptrs(void) {
   take_a_cb(f_voidp);          // std-error {{incompatible function pointer types}}
   take_int_ret(f_long);        // ms-warning {{converts between pointers to same-width integer types}} std-error {{incompatible function pointer types}}
 
+  // NoProto <-> variadic proto compatibility in MSVC C mode.
+  void (*fp_va)(int, ...) = noproto_fn;  // std-error {{incompatible function pointer types}}
+  void (*fp_np)() = var_fn;              // std-error {{incompatible function pointer types}}
+  void (*fp_va2)(int, ...) = noproto_int; // std-error {{incompatible function pointer types}}
+  (void)fp_va; (void)fp_np; (void)fp_va2;
+
   // Negative cases must remain errors.
   take_int_ret(f_void); // ms-error {{incompatible function pointer types}} ms-w3-error {{incompatible function pointer types}} std-error {{incompatible function pointer types}}
   take_a_cb(f_b);       // ms-error {{incompatible function pointer types}} ms-w3-error {{incompatible function pointer types}} std-error {{incompatible function pointer types}}
 }
 
 // 4. Prototype-scoped forward struct tag promoted to enclosing scope (MSVC C4115).
-int do_split(int x, struct dx_frame *frame); // ms-warning {{declaration of 'struct dx_frame' will not be visible outside of this function}} \
-                                             // std-warning {{declaration of 'struct dx_frame' will not be visible outside of this function}} \
+int do_split(int x, struct dx_frame *frame); // std-warning {{declaration of 'struct dx_frame' will not be visible outside of this function}} \
                                              // std-note {{previous declaration is here}} \
                                              // std-note {{passing argument to parameter 'frame' here}}
 struct dx_frame { int bh; };
@@ -87,8 +113,13 @@ int test_proto_struct(void) {
   return do_split(2, &f); // std-error {{incompatible pointer types passing 'struct dx_frame *' to parameter of type 'struct dx_frame *'}}
 }
 
+struct OuterProtoTag { void (*fp)(struct OuterS *); }; // std-warning {{declaration of 'struct OuterS' will not be visible outside of this function}}
+struct OuterS { int x; };
+void outer_s_impl(struct OuterS *s) { (void)s; }
+void use_outer_proto(void) { struct OuterProtoTag o; o.fp = outer_s_impl; } // std-error {{incompatible function pointer types}}
+
 // Full struct definition inside prototype is NOT promoted (matches MSVC C2079).
-void proto_def(struct ProtoOnly { int x; } *p); // ms-warning {{declaration of 'struct ProtoOnly'}} std-warning {{declaration of 'struct ProtoOnly'}}
+void proto_def(struct ProtoOnly { int x; } *p); // ms-warning {{declaration of 'struct ProtoOnly'}} ms-w3-warning {{declaration of 'struct ProtoOnly'}} std-warning {{declaration of 'struct ProtoOnly'}}
 void test_proto_def(void) {
   struct ProtoOnly po; // ms-error {{variable has incomplete type 'struct ProtoOnly'}} ms-w3-error {{variable has incomplete type 'struct ProtoOnly'}} std-error {{variable has incomplete type 'struct ProtoOnly'}}
   // ms-note@-1 {{forward declaration of 'struct ProtoOnly'}} ms-w3-note@-1 {{forward declaration of 'struct ProtoOnly'}} std-note@-1 {{forward declaration of 'struct ProtoOnly'}}
@@ -105,3 +136,4 @@ void *test_cond_void_fnptr(void *a, pfn_t b, const void *ca, int *ip, double *dp
   void *r4 = a ? ip : dp; // ms-warning {{pointer type mismatch}} ms-w3-warning {{pointer type mismatch}} std-warning {{pointer type mismatch}}
   return r1 ? r2 : (r3 ? r4 : a);
 }
+#endif

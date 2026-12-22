@@ -729,6 +729,9 @@ public:
   /// potentially set the return value.
   bool SawAsmBlock = false;
 
+  /// Basic blocks in which a Microsoft-style asm statement was emitted.
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 4> MSAsmBlocks;
+
   GlobalDecl CurSEHParent;
 
   /// True if the current function is an outlined SEH helper. This can be a

@@ -1704,9 +1704,10 @@ static bool allowNullSubObj(InterpState &S, CodePtr OpPC, const Pointer &Ptr) {
 
 static bool getField(InterpState &S, CodePtr OpPC, const Pointer &Ptr,
                      uint32_t Off) {
-  if (S.inConstantContext() && !allowNullSubObj(S, OpPC, Ptr) &&
-      S.getLangOpts().CPlusPlus && !CheckNull(S, OpPC, Ptr, CSK_Field))
-    return false;
+  if (S.inConstantContext() && !allowNullSubObj(S, OpPC, Ptr)) {
+    if (S.getLangOpts().CPlusPlus && !CheckNull(S, OpPC, Ptr, CSK_Field))
+      return false;
+  }
 
   if (!CheckRange(S, OpPC, Ptr, CSK_Field))
     return false;
@@ -2029,14 +2030,14 @@ bool PtrPtrCast(InterpState &S, CodePtr OpPC, bool SrcIsVoidPtr,
   bool IsReinterpret =
       isa_and_nonnull<CXXReinterpretCastExpr>(S.Current->getExpr(OpPC));
 
-  if (Ptr.isIntegralPointer() &&
-      S.emitRelaxedDiag(S.Current->getLocation(OpPC),
-                        diag::note_constexpr_invalid_cast_ptrtoint)) {
-    // Relaxed in MS compatibility mode for null-based pointers.
-  } else if (IsReinterpret) {
-    S.CCEDiag(S.Current->getSource(OpPC), diag::note_constexpr_invalid_cast)
-        << diag::ConstexprInvalidCastKind::Reinterpret
-        << S.Current->getRange(OpPC);
+  if (IsReinterpret) {
+    if (!(Ptr.isIntegralPointer() &&
+          S.emitRelaxedDiag(S.Current->getLocation(OpPC),
+                            diag::note_constexpr_invalid_cast_ptrtoint))) {
+      S.CCEDiag(S.Current->getSource(OpPC), diag::note_constexpr_invalid_cast)
+          << diag::ConstexprInvalidCastKind::Reinterpret
+          << S.Current->getRange(OpPC);
+    }
   } else if (SrcIsVoidPtr && S.getLangOpts().CPlusPlus) {
     bool HasValidResult = !Ptr.isZero();
 
@@ -2049,21 +2050,34 @@ bool PtrPtrCast(InterpState &S, CodePtr OpPC, bool SrcIsVoidPtr,
                                            TargetType->getPointeeType()))
         return true;
 
-      const auto *E = cast<CastExpr>(S.Current->getExpr(OpPC));
-      S.CCEDiag(E, diag::note_constexpr_invalid_void_star_cast)
-          << E->getSubExpr()->getType() << S.getLangOpts().CPlusPlus26
-          << Ptr.getType().getCanonicalType() << E->getType()->getPointeeType();
+      if (!(Ptr.isIntegralPointer() &&
+            S.emitRelaxedDiag(S.Current->getLocation(OpPC),
+                              diag::note_constexpr_invalid_cast_ptrtoint))) {
+        const auto *E = cast<CastExpr>(S.Current->getExpr(OpPC));
+        S.CCEDiag(E, diag::note_constexpr_invalid_void_star_cast)
+            << E->getSubExpr()->getType() << S.getLangOpts().CPlusPlus26
+            << Ptr.getType().getCanonicalType()
+            << E->getType()->getPointeeType();
+      }
     } else if (!S.getLangOpts().CPlusPlus26) {
-      const SourceInfo &E = S.Current->getSource(OpPC);
-      S.CCEDiag(E, diag::note_constexpr_invalid_cast)
-          << diag::ConstexprInvalidCastKind::CastFrom << "'void *'"
-          << S.Current->getRange(OpPC);
+      if (!(Ptr.isIntegralPointer() &&
+            S.emitRelaxedDiag(S.Current->getLocation(OpPC),
+                              diag::note_constexpr_invalid_cast_ptrtoint))) {
+        const SourceInfo &E = S.Current->getSource(OpPC);
+        S.CCEDiag(E, diag::note_constexpr_invalid_cast)
+            << diag::ConstexprInvalidCastKind::CastFrom << "'void *'"
+            << S.Current->getRange(OpPC);
+      }
     }
   } else {
-    const SourceInfo &E = S.Current->getSource(OpPC);
-    S.CCEDiag(E, diag::note_constexpr_invalid_cast)
-        << diag::ConstexprInvalidCastKind::ThisConversionOrReinterpret
-        << S.getLangOpts().CPlusPlus << S.Current->getRange(OpPC);
+    if (!(Ptr.isIntegralPointer() &&
+          S.emitRelaxedDiag(S.Current->getLocation(OpPC),
+                            diag::note_constexpr_invalid_cast_ptrtoint))) {
+      const SourceInfo &E = S.Current->getSource(OpPC);
+      S.CCEDiag(E, diag::note_constexpr_invalid_cast)
+          << diag::ConstexprInvalidCastKind::ThisConversionOrReinterpret
+          << S.getLangOpts().CPlusPlus << S.Current->getRange(OpPC);
+    }
   }
 
   // Retain the casted type for opaque and integral pointers.
@@ -3069,8 +3083,16 @@ bool CheckPointerToIntegralCast(InterpState &S, CodePtr OpPC,
 }
 
 bool CheckIntegralAddressCast(InterpState &S, CodePtr OpPC, unsigned BitWidth) {
-  return (S.getASTContext().getTargetInfo().getPointerWidth(LangAS::Default) ==
-          BitWidth);
+  unsigned PtrWidth =
+      S.getASTContext().getTargetInfo().getPointerWidth(LangAS::Default);
+  if (PtrWidth == BitWidth)
+    return true;
+  if (S.getLangOpts().MSVCCompat && BitWidth > PtrWidth && BitWidth <= 64) {
+    const Expr *E = S.Current->getExpr(OpPC);
+    if (!E || !E->getType()->isBitIntType())
+      return true;
+  }
+  return false;
 }
 
 bool CastPointerIntegralAP(InterpState &S, CodePtr OpPC, uint32_t BitWidth) {
@@ -3431,12 +3453,17 @@ bool InvalidCast(InterpState &S, CodePtr OpPC, CastKind Kind, bool Fatal) {
   return false;
 }
 
-bool CheckLValueBitCast(InterpState &S, CodePtr OpPC, CastKind Kind) {
+bool CheckLValueBitCast(InterpState &S, CodePtr OpPC, CastKind Kind,
+                        const Type *TargetType) {
   const Pointer &Ptr = S.Stk.peek<Pointer>();
   if (Ptr.isIntegralPointer() &&
       S.emitRelaxedDiag(S.Current->getLocation(OpPC),
-                        diag::note_constexpr_invalid_cast_ptrtoint))
+                        diag::note_constexpr_invalid_cast_ptrtoint)) {
+    Pointer P = S.Stk.pop<Pointer>();
+    const IntPointer &IP = P.asIntPointer();
+    S.Stk.push<Pointer>(IntPointer{{TargetType, IP.isNull()}, IP.Value});
     return true;
+  }
   return InvalidCast(S, OpPC, Kind, /*Fatal=*/false);
 }
 

@@ -20,7 +20,18 @@ class BasicBlock;
 class CallBase;
 class Function;
 class Triple;
+class Use;
 class Value;
+
+/// MSVC C++ EH catch handler adjective flag indicating catch-by-reference
+/// (HT_IsReference = 0x08). The runtime stores the caught object pointer into
+/// the catch-object slot (arg 2) without invoking a copy constructor or
+/// exposing the slot's address to user code.
+inline constexpr uint64_t WinEHHTIsReference = 0x08;
+
+/// Return true if \p U is the catch-object slot operand (arg 2) of an MSVC
+/// C++ EH catch-by-reference catchpad (adjectives & HT_IsReference).
+LLVM_ABI bool isMSVCCatchByRefObjectUse(const Use &U);
 
 /// Marks a function whose noexcept contract is enforced by MSVC C++ EH
 /// metadata (__CxxFrameHandler3 / __CxxFrameHandler4). This is distinct from

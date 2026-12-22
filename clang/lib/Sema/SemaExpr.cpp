@@ -2842,6 +2842,21 @@ bool Sema::DiagnoseEmptyLookup(Scope *S, CXXScopeSpec &SS, LookupResult &R,
   return true;
 }
 
+static const CXXRecordDecl *
+getClassWithDependentBases(Sema &S, bool IncludeRecordContext) {
+  QualType ThisType = S.getCurrentThisType();
+  const CXXRecordDecl *RD = nullptr;
+  if (!ThisType.isNull())
+    RD = ThisType->getPointeeType()->getAsCXXRecordDecl();
+  else if (const auto *MD = dyn_cast<CXXMethodDecl>(S.CurContext))
+    RD = MD->getParent();
+  else if (IncludeRecordContext)
+    RD = dyn_cast<CXXRecordDecl>(S.CurContext);
+  if (!RD || !RD->hasDefinition() || !RD->hasAnyDependentBases())
+    return nullptr;
+  return RD;
+}
+
 /// In Microsoft mode, if we are inside a template class whose parent class has
 /// dependent base classes, and we can't resolve an unqualified identifier, then
 /// assume the identifier is a member of a dependent base class.  We can only
@@ -2849,15 +2864,8 @@ bool Sema::DiagnoseEmptyLookup(Scope *S, CXXScopeSpec &SS, LookupResult &R,
 /// where 'this' is available.  This doesn't precisely match MSVC's
 /// instantiation model, but it's close enough.
 bool Sema::isInClassWithDependentBases() {
-  QualType ThisType = getCurrentThisType();
-  const CXXRecordDecl *RD = nullptr;
-  if (!ThisType.isNull())
-    RD = ThisType->getPointeeType()->getAsCXXRecordDecl();
-  else if (const auto *MD = dyn_cast<CXXMethodDecl>(CurContext))
-    RD = MD->getParent();
-  else if (const auto *CurRD = dyn_cast<CXXRecordDecl>(CurContext))
-    RD = CurRD;
-  return RD && RD->hasDefinition() && RD->hasAnyDependentBases();
+  return getClassWithDependentBases(*this, /*IncludeRecordContext=*/true) !=
+         nullptr;
 }
 
 static Expr *
@@ -2867,14 +2875,11 @@ recoverFromMSUnqualifiedLookup(Sema &S, ASTContext &Context,
                                const TemplateArgumentListInfo *TemplateArgs) {
   // Only try to recover from lookup into dependent bases in static methods or
   // contexts where 'this' is available.
-  QualType ThisType = S.getCurrentThisType();
-  const CXXRecordDecl *RD = nullptr;
-  if (!ThisType.isNull())
-    RD = ThisType->getPointeeType()->getAsCXXRecordDecl();
-  else if (auto *MD = dyn_cast<CXXMethodDecl>(S.CurContext))
-    RD = MD->getParent();
-  if (!RD || !RD->hasDefinition() || !RD->hasAnyDependentBases())
+  const CXXRecordDecl *RD =
+      getClassWithDependentBases(S, /*IncludeRecordContext=*/false);
+  if (!RD)
     return nullptr;
+  QualType ThisType = S.getCurrentThisType();
 
   // Diagnose this as unqualified lookup into a dependent base class.  If 'this'
   // is available, suggest inserting 'this->' as a fixit.
@@ -3743,9 +3748,15 @@ ExprResult Sema::BuildPredefinedExpr(SourceLocation Loc,
         PredefinedExpr::ComputeName(IK, currentDecl, ForceElaboratedPrinting);
     unsigned Length = Str.length();
 
+    bool IsMSPredefKind =
+        IK == PredefinedIdentKind::Function ||
+        IK == PredefinedIdentKind::LFunction ||
+        IK == PredefinedIdentKind::FuncDName ||
+        IK == PredefinedIdentKind::FuncSig ||
+        IK == PredefinedIdentKind::LFuncSig;
     bool NonConstMSPredef = !getLangOpts().CPlusPlus &&
                             getLangOpts().MSVCCompat &&
-                            IK != PredefinedIdentKind::Func;
+                            !getLangOpts().ConstStrings && IsMSPredefKind;
     llvm::APInt LengthI(32, Length + 1);
     if (IK == PredefinedIdentKind::LFunction ||
         IK == PredefinedIdentKind::LFuncSig) {
@@ -8995,7 +9006,8 @@ checkConditionalObjectPointersCompatibility(Sema &S, ExprResult &LHS,
 
   // ignore qualifiers on void (C99 6.5.15p3, clause 6). Under Microsoft
   // extensions, void* also implicitly combines with function pointers.
-  bool AllowFnPtr = S.getLangOpts().MicrosoftExt;
+  bool AllowFnPtr = S.getLangOpts().MicrosoftExt &&
+                    lhptee.getAddressSpace() == rhptee.getAddressSpace();
   if (lhptee->isVoidType() &&
       (rhptee->isIncompleteOrObjectType() ||
        (AllowFnPtr && rhptee->isFunctionType()))) {
@@ -9003,6 +9015,10 @@ checkConditionalObjectPointersCompatibility(Sema &S, ExprResult &LHS,
     QualType destPointee
       = S.Context.getQualifiedType(lhptee, rhptee.getQualifiers());
     QualType destType = S.Context.getPointerType(destPointee);
+    if (rhptee->isFunctionType())
+      S.Diag(Loc, diag::ext_typecheck_convert_pointer_void_func)
+          << RHSTy << destType << AssignmentAction::Converting
+          << RHS.get()->getSourceRange();
     // Add qualifiers if necessary.
     LHS = S.ImpCastExprToType(LHS.get(), destType, CK_NoOp);
     // Promote to void*.
@@ -9015,6 +9031,10 @@ checkConditionalObjectPointersCompatibility(Sema &S, ExprResult &LHS,
     QualType destPointee
       = S.Context.getQualifiedType(rhptee, lhptee.getQualifiers());
     QualType destType = S.Context.getPointerType(destPointee);
+    if (lhptee->isFunctionType())
+      S.Diag(Loc, diag::ext_typecheck_convert_pointer_void_func)
+          << LHSTy << destType << AssignmentAction::Converting
+          << LHS.get()->getSourceRange();
     // Add qualifiers if necessary.
     RHS = S.ImpCastExprToType(RHS.get(), destType, CK_NoOp);
     // Promote to void*.
@@ -9744,12 +9764,12 @@ static bool isMSCompatibleCFunctionPointer(Sema &S, const FunctionType *LFT,
     NormR = S.Context.getFunctionType(
         LFPT->getReturnType(), LFPT->getParamTypes(), RFPT->getExtProtoInfo());
   } else if (LFPT) {
-    FunctionProtoType::ExtProtoInfo EPI;
+    FunctionProtoType::ExtProtoInfo EPI = LFPT->getExtProtoInfo();
     EPI.ExtInfo = RFT->getExtInfo();
     NormR = S.Context.getFunctionType(LFPT->getReturnType(),
                                       LFPT->getParamTypes(), EPI);
   } else if (RFPT) {
-    FunctionProtoType::ExtProtoInfo EPI;
+    FunctionProtoType::ExtProtoInfo EPI = RFPT->getExtProtoInfo();
     EPI.ExtInfo = LFT->getExtInfo();
     NormL = S.Context.getFunctionType(RFPT->getReturnType(),
                                       RFPT->getParamTypes(), EPI);
@@ -9796,8 +9816,9 @@ static bool isMSCompatibleCFunctionPointer(Sema &S, const FunctionType *LFT,
           LPtr && RPtr) {
         QualType LPtee = LPtr->getPointeeType();
         QualType RPtee = RPtr->getPointeeType();
-        if ((LPtee->isVoidType() && RPtee->isIncompleteOrObjectType()) ||
-            (RPtee->isVoidType() && LPtee->isIncompleteOrObjectType())) {
+        if (LPtee.getAddressSpace() == RPtee.getAddressSpace() &&
+            ((LPtee->isVoidType() && RPtee->isIncompleteOrObjectType()) ||
+             (RPtee->isVoidType() && LPtee->isIncompleteOrObjectType()))) {
           ParamVoidPtrConv = true;
           continue;
         }
@@ -9970,8 +9991,9 @@ static AssignConvertType checkPointerTypesForAssignment(Sema &S,
             break;
           }
         }
-        if (AddrSpaceOk && isMSCompatibleIntLongType(S.Context, LB, RB)) {
-          if (!S.IsAssignConvertCompatible(ConvTy))
+        if (AddrSpaceOk && LB != RB &&
+            isMSCompatibleIntLongType(S.Context, LB, RB)) {
+          if (ConvTy != AssignConvertType::Compatible)
             return ConvTy;
           return AssignConvertType::MSCompatibleSameWidthIntPtr;
         }
@@ -10021,6 +10043,7 @@ static AssignConvertType checkPointerTypesForAssignment(Sema &S,
     // level of indirection, this must be the issue.
     if (isa<PointerType>(lhptee) && isa<PointerType>(rhptee)) {
       bool DiscardsNestedQuals = false;
+      bool DiscardsNonCVNestedQuals = false;
       do {
         std::tie(lhptee, lhq) =
           cast<PointerType>(lhptee)->getPointeeType().split().asPair();
@@ -10039,19 +10062,27 @@ static AssignConvertType checkPointerTypesForAssignment(Sema &S,
           return AssignConvertType::
               IncompatibleNestedPointerAddressSpaceMismatch;
 
-        if (!lhq.compatiblyIncludes(rhq, S.Context))
+        if (!lhq.compatiblyIncludes(rhq, S.Context)) {
           DiscardsNestedQuals = true;
+          Qualifiers LNoCV = lhq;
+          Qualifiers RNoCV = rhq;
+          LNoCV.removeCVRQualifiers();
+          RNoCV.removeCVRQualifiers();
+          if (!LNoCV.compatiblyIncludes(RNoCV, S.Context))
+            DiscardsNonCVNestedQuals = true;
+        }
 
       } while (isa<PointerType>(lhptee) && isa<PointerType>(rhptee));
 
       if (lhptee == rhptee) {
         // MSVC C never emits C4090 for adding qualifiers to nested pointer
         // levels (e.g. 'char **' -> 'const char **'). Starting in VS 2022
-        // (19.30+), MSVC also accepts discarding nested qualifiers in C,
-        // while VS 2019 (19.29) still diagnoses C4090 when discarding them.
+        // (19.30+), MSVC also accepts discarding nested const/volatile
+        // qualifiers in C, while VS 2019 (19.29) still diagnoses C4090.
         if (S.getLangOpts().MSVCCompat && !S.getLangOpts().CPlusPlus &&
+            !DiscardsNonCVNestedQuals &&
             (!DiscardsNestedQuals ||
-             S.getLangOpts().isCompatibleWithMSVC(LangOptions::MSVC2022_3)))
+             S.getLangOpts().isCompatibleWithMSVC(LangOptions::MSVC2022)))
           return ConvTy;
         return AssignConvertType::IncompatibleNestedPointerQualifiers;
       }

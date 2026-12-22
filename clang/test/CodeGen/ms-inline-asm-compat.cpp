@@ -1,6 +1,20 @@
 // REQUIRES: x86-registered-target
-// RUN: %clang_cc1 -triple i686-pc-windows-msvc -fasm-blocks -fms-extensions -fms-compatibility -O0 -emit-llvm %s -o - | FileCheck %s --check-prefix=IR
-// RUN: %clang_cc1 -triple i686-pc-windows-msvc -fasm-blocks -fms-extensions -fms-compatibility -O0 -S %s -o - | FileCheck %s --check-prefix=ASM
+// RUN: %clang_cc1 -triple i686-pc-windows-msvc -std=c++17 -fms-compatibility-version=19 -fasm-blocks -fms-extensions -fms-compatibility -O0 -emit-llvm %s -o - | FileCheck %s --check-prefix=IR
+// RUN: %clang_cc1 -triple i686-pc-windows-msvc -std=c++17 -fms-compatibility-version=19 -fasm-blocks -fms-extensions -fms-compatibility -O0 -S %s -o - | FileCheck %s --check-prefix=ASM
+// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -std=c++17 -fms-compatibility-version=19 -fasm-blocks -fms-extensions -fms-compatibility -DX64_ONLY -O0 -emit-llvm %s -o - | FileCheck %s --check-prefix=IR64
+
+#ifdef X64_ONLY
+extern "C" void test_x64_fadd_default(void *p) {
+  __asm {
+    mov rbx, p
+    fadd [rbx]
+    push [rbx]
+  }
+}
+// IR64-LABEL: define dso_local void @test_x64_fadd_default(
+// IR64: fadd dword ptr [rbx]
+// IR64: push [rbx]
+#else
 
 // 1. push offset <label> uses the same internal label prefix as the label definition.
 extern "C" void test_push_offset_label(void) {
@@ -216,3 +230,116 @@ extern "C" void test_size_type_length_typename(void) {
 // IR: mov eax, $$16
 // IR: mov eax, $$4
 // IR: mov eax, $$4
+
+// 9. Segment-prefixed unsized memory operands place the size directive before
+//    the segment override.
+extern "C" void test_seg_unsized_mem(void) {
+  __asm {
+    adc fs:[ebx+4], 0
+  }
+}
+// IR-LABEL: define dso_local void @test_seg_unsized_mem()
+// IR: adc byte ptr fs:[ebx + $$4], $$0
+
+// 10. Unbraced control-flow substatements do not absorb following single-line
+//     __asm statements or labels, and C goto labels are not absorbed.
+extern "C" int test_if_and_goto_labels(int cond) {
+  int r = 0;
+  if (cond)
+    __asm mov r, 1
+done_if:
+  __asm add r, 10
+
+  if (cond)
+    goto skip_c;
+  __asm mov r, 2
+skip_c:
+  __asm add r, 20
+
+  __asm mov r, 3
+again_c:
+  __asm add r, 30
+  if (r < 30)
+    goto again_c;
+  return r;
+}
+// IR-LABEL: define dso_local i32 @test_if_and_goto_labels(
+// IR: if.then:
+// IR: call i32 asm sideeffect inteldialect "mov dword ptr $0, $$1"
+// IR: br label %if.end
+// IR: if.end:
+// IR: done_if:
+// IR: call i32 asm sideeffect inteldialect "add dword ptr $0, $$10"
+// IR: skip_c:
+// IR: call i32 asm sideeffect inteldialect "add dword ptr $0, $$20\0A\09mov dword ptr $1, $$3"
+// IR: again_c:
+// IR: call i32 asm sideeffect inteldialect "add dword ptr $0, $$30"
+
+// 11. Unrelated function-local structs do not shadow or conflict with global
+//     unqualified .Field lookup, and inherited C++ base fields compute exact
+//     base + member offsets.
+extern "C" void unrelated_local_struct(void) {
+  struct LocalOnly {
+    int Pad[10];
+    int GlobalUniqueField;
+  };
+  LocalOnly l = {};
+  (void)l;
+}
+struct GlobalOwner {
+  int Pad;
+  int GlobalUniqueField;
+};
+struct BaseA { int a; };
+struct BaseB {
+  int pad;
+  int bval;
+  struct { int banon; };
+};
+struct DerivedAB : BaseA, BaseB { int d; };
+
+extern "C" void test_scoped_field_and_base_offset(DerivedAB *p) {
+  __asm {
+    mov eax, [ebx].GlobalUniqueField
+    mov ecx, [ebx]DerivedAB.bval
+    mov edx, [ebx]DerivedAB.banon
+    mov esi, [ebx]p.bval
+  }
+}
+// IR-LABEL: define dso_local void @test_scoped_field_and_base_offset(
+// IR: mov eax, [ebx + $$4]
+// IR: mov ecx, [ebx + $$8]
+// IR: mov edx, [ebx + $$12]
+// IR: mov esi, [ebx + $$8]
+
+// 12. SIZE / TYPE / LENGTH on Type.Field and additional builtin types.
+struct WithArr {
+  int pad[10];
+  int arr[3];
+};
+extern "C" void test_type_field_and_builtins(void) {
+  __asm {
+    mov eax, size WithArr.arr
+    mov eax, length WithArr.arr
+    mov eax, type WithArr.arr
+    mov eax, size char16_t
+    mov eax, size char32_t
+  }
+}
+// IR-LABEL: define dso_local void @test_type_field_and_builtins()
+// IR: mov eax, $$12
+// IR: mov eax, $$3
+// IR: mov eax, $$4
+// IR: mov eax, $$2
+// IR: mov eax, $$4
+
+// 13. Zero-sized incomplete array element must not divide by zero.
+extern "C" int ZeroElemArr[][0];
+extern "C" void test_zero_size_incomplete_array(void) {
+  __asm {
+    mov eax, ZeroElemArr
+  }
+}
+// IR-LABEL: define dso_local void @test_zero_size_incomplete_array()
+// IR: call void asm sideeffect inteldialect "mov eax, $0"
+#endif

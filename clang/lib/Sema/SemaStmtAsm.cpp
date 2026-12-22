@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "clang/AST/CXXInheritance.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/RecordLayout.h"
 #include "clang/AST/TypeLoc.h"
@@ -882,8 +883,33 @@ void Sema::FillInlineAsmIdentifierInfo(Expr *Res,
 }
 
 void Sema::FillInlineAsmTypeInfo(QualType T,
-                                 llvm::InlineAsmIdentifierInfo &Info) {
-  if (T->isDependentType() || T->isIncompleteType())
+                                 llvm::InlineAsmIdentifierInfo &Info,
+                                 bool IsField) {
+  if (T->isDependentType())
+    return;
+  if (IsField) {
+    if (const auto *IAT = Context.getAsIncompleteArrayType(T)) {
+      if (IAT->getElementType()->isIncompleteType())
+        return;
+      unsigned Type =
+          Context.getTypeSizeInChars(IAT->getElementType()).getQuantity();
+      if (Type == 0)
+        return;
+      Info.setVar(/*decl=*/nullptr, /*isGlobalLV=*/false, Type, Type);
+      return;
+    }
+    if (T->isIncompleteType())
+      return;
+    unsigned Size = Context.getTypeSizeInChars(T).getQuantity();
+    unsigned Type = Size;
+    if (const auto *ATy = Context.getAsArrayType(T))
+      Type = Context.getTypeSizeInChars(ATy->getElementType()).getQuantity();
+    if (Type == 0)
+      return;
+    Info.setVar(/*decl=*/nullptr, /*isGlobalLV=*/false, Size, Type);
+    return;
+  }
+  if (T->isIncompleteType())
     return;
   unsigned Size = Context.getTypeSizeInChars(T).getQuantity();
   if (Size == 0)
@@ -972,10 +998,39 @@ ExprResult Sema::LookupInlineAsmIdentifier(CXXScopeSpec &SS,
 bool Sema::LookupInlineAsmField(StringRef Base, StringRef Member,
                                 unsigned &Offset, SourceLocation AsmLoc) {
   Offset = 0;
+  auto AddBaseOffset = [&](const RecordDecl *DerivedRD,
+                           const RecordDecl *FieldParentRD) -> bool {
+    if (DerivedRD->getCanonicalDecl() == FieldParentRD->getCanonicalDecl())
+      return true;
+    const auto *CXXDerived = dyn_cast<CXXRecordDecl>(DerivedRD);
+    const auto *CXXBase = dyn_cast<CXXRecordDecl>(FieldParentRD);
+    if (!CXXDerived || !CXXBase)
+      return false;
+    CXXBasePaths Paths(/*FindAmbiguities=*/true, /*RecordPaths=*/true,
+                       /*DetectVirtual=*/true);
+    if (!CXXDerived->isDerivedFrom(CXXBase, Paths) ||
+        Paths.isAmbiguous(Context.getCanonicalTagType(CXXBase)))
+      return false;
+    for (const CXXBasePathElement &Elem : Paths.front()) {
+      if (Elem.Base->isVirtual())
+        return false;
+      const ASTRecordLayout &ElemRL = Context.getASTRecordLayout(Elem.Class);
+      const CXXRecordDecl *SubBase =
+          Elem.Base->getType()->castAsCXXRecordDecl();
+      Offset += (unsigned)ElemRL.getBaseClassOffset(SubBase).getQuantity();
+    }
+    return true;
+  };
+
   auto AccumulateFieldOffset = [&](const RecordDecl *RD, NamedDecl *FieldND,
                                    NamedDecl *&FinalField) -> bool {
     if (auto *FD = dyn_cast<FieldDecl>(FieldND)) {
-      const ASTRecordLayout &RL = Context.getASTRecordLayout(RD);
+      if (FD->isBitField())
+        return false;
+      const RecordDecl *ParentRD = FD->getParent()->getDefinitionOrSelf();
+      if (!AddBaseOffset(RD, ParentRD))
+        return false;
+      const ASTRecordLayout &RL = Context.getASTRecordLayout(ParentRD);
       CharUnits Result =
           Context.toCharUnitsFromBits(RL.getFieldOffset(FD->getFieldIndex()));
       Offset += (unsigned)Result.getQuantity();
@@ -983,9 +1038,16 @@ bool Sema::LookupInlineAsmField(StringRef Base, StringRef Member,
       return true;
     }
     if (auto *IFD = dyn_cast<IndirectFieldDecl>(FieldND)) {
+      if (IFD->chain().empty())
+        return false;
+      const auto *FirstFD = cast<FieldDecl>(IFD->chain().front());
+      if (!AddBaseOffset(RD, FirstFD->getParent()->getDefinitionOrSelf()))
+        return false;
       FieldDecl *LastFD = nullptr;
       for (NamedDecl *ChainND : IFD->chain()) {
         auto *ChainFD = cast<FieldDecl>(ChainND);
+        if (ChainFD->isBitField())
+          return false;
         const RecordDecl *ChainRD = ChainFD->getParent()->getDefinitionOrSelf();
         const ASTRecordLayout &RL = Context.getASTRecordLayout(ChainRD);
         CharUnits Result = Context.toCharUnitsFromBits(
@@ -1000,36 +1062,110 @@ bool Sema::LookupInlineAsmField(StringRef Base, StringRef Member,
   };
 
   // In MSVC compatibility mode, an unqualified '.Field' expression (e.g.
-  // '[ebx].LastFrameCount') looks up Field across all complete record types in
-  // the translation unit and succeeds if uniquely matched.
+  // '[ebx].LastFrameCount') looks up Field across complete record types
+  // visible in enclosing scopes/DeclContexts (never unrelated function-local
+  // structs or nested C++ class types) and succeeds if uniquely matched.
   if (Member.empty()) {
     if (!getLangOpts().MSVCCompat)
       return true;
     DeclarationName FieldName(&Context.Idents.get(Base));
-    llvm::SmallPtrSet<const TagDecl *, 32> Seen;
+    llvm::SmallPtrSet<const TagDecl *, 32> SeenRecords;
+    llvm::SmallPtrSet<const DeclContext *, 16> VisitedDCs;
+    SmallVector<const DeclContext *, 16> DCWorklist;
     const RecordDecl *MatchedRD = nullptr;
     NamedDecl *MatchedField = nullptr;
-    for (const Type *T : Context.getRecordTypes()) {
-      const auto *RT = dyn_cast<RecordType>(T);
-      if (!RT)
-        continue;
-      const RecordDecl *RD = RT->getDecl()->getDefinition();
+    bool Ambiguous = false;
+
+    auto CheckRecord = [&](const RecordDecl *RD) {
+      if (Ambiguous || !RD)
+        return;
+      RD = RD->getDefinition();
       if (!RD || RD->isInvalidDecl() || RD->isDependentType() ||
           RD->isAnonymousStructOrUnion())
-        continue;
-      if (!Seen.insert(RD->getCanonicalDecl()).second)
-        continue;
-      for (NamedDecl *ND : RD->lookup(FieldName)) {
+        return;
+      if (!SeenRecords.insert(RD->getCanonicalDecl()).second)
+        return;
+      // Scan lexical decls directly instead of RD->lookup() to avoid lazily
+      // building StoredDeclsMap hash tables for every record in <windows.h>.
+      for (Decl *MemberD : RD->decls()) {
+        auto *ND = dyn_cast<NamedDecl>(MemberD);
+        if (!ND || ND->getDeclName() != FieldName)
+          continue;
         if (isa<FieldDecl>(ND) || isa<IndirectFieldDecl>(ND)) {
-          if (MatchedField)
-            return true; // Ambiguous member name across multiple records.
+          if (MatchedField) {
+            Ambiguous = true;
+            return;
+          }
           MatchedRD = RD;
           MatchedField = ND;
-          break;
+          return;
         }
       }
+    };
+
+    auto EnqueueDC = [&](const DeclContext *DC) {
+      if (!DC)
+        return;
+      DC = DC->getPrimaryContext();
+      if (VisitedDCs.insert(DC).second)
+        DCWorklist.push_back(DC);
+    };
+
+    auto VisitDecl = [&](const Decl *D) {
+      if (const auto *RD = dyn_cast<RecordDecl>(D)) {
+        CheckRecord(RD);
+      } else if (const auto *USD = dyn_cast<UsingShadowDecl>(D)) {
+        if (const auto *RD = dyn_cast<RecordDecl>(USD->getTargetDecl()))
+          CheckRecord(RD);
+      } else if (const auto *UDD = dyn_cast<UsingDirectiveDecl>(D)) {
+        EnqueueDC(UDD->getNominatedNamespace());
+      } else if (const auto *LSD = dyn_cast<LinkageSpecDecl>(D)) {
+        EnqueueDC(LSD);
+      } else if (const auto *ED = dyn_cast<ExportDecl>(D)) {
+        EnqueueDC(ED);
+      } else if (const auto *NS = dyn_cast<NamespaceDecl>(D)) {
+        if (NS->isAnonymousNamespace() || NS->isInline())
+          EnqueueDC(NS);
+      }
+    };
+
+    // Walk enclosing parser scopes first (captures local structs in the
+    // current function and scope-level using-directives without leaking
+    // sibling blocks or other functions).
+    for (Scope *S = getCurScope(); S && !Ambiguous; S = S->getParent()) {
+      for (Decl *D : S->decls()) {
+        VisitDecl(D);
+        if (Ambiguous)
+          break;
+      }
+      for (UsingDirectiveDecl *UDD : S->using_directives())
+        EnqueueDC(UDD->getNominatedNamespace());
     }
-    if (!MatchedField)
+
+    // Walk enclosing non-function DeclContexts (namespaces, LinkageSpec,
+    // enclosing classes for member functions, and TranslationUnitDecl — which
+    // also loads PCH/external lexical declarations on demand).
+    for (const DeclContext *DC = CurContext; DC; DC = DC->getParent()) {
+      if (isa<FunctionDecl>(DC) || isa<BlockDecl>(DC) || isa<CapturedDecl>(DC))
+        continue;
+      EnqueueDC(DC);
+    }
+
+    while (!DCWorklist.empty() && !Ambiguous) {
+      const DeclContext *DC = DCWorklist.pop_back_val();
+      for (const Decl *RedeclD : cast<Decl>(DC)->redecls()) {
+        const auto *RedeclDC = cast<DeclContext>(RedeclD);
+        for (const Decl *D : RedeclDC->decls()) {
+          VisitDecl(D);
+          if (Ambiguous)
+            break;
+        }
+        if (Ambiguous)
+          break;
+      }
+    }
+
+    if (Ambiguous || !MatchedField)
       return true;
     NamedDecl *Unused = nullptr;
     return !AccumulateFieldOffset(MatchedRD, MatchedField, Unused);
@@ -1096,6 +1232,35 @@ bool Sema::LookupInlineAsmField(StringRef Base, StringRef Member,
   }
 
   return false;
+}
+
+QualType Sema::LookupInlineAsmTypeField(QualType BaseTy, StringRef Member,
+                                        SourceLocation AsmLoc) {
+  if (BaseTy->isDependentType())
+    return QualType();
+
+  QualType QT = BaseTy;
+  if (const auto *PT = QT->getAs<PointerType>())
+    QT = PT->getPointeeType();
+
+  auto *RD = QT->getAsRecordDecl();
+  if (!RD)
+    return QualType();
+
+  if (RequireCompleteType(AsmLoc, QT, diag::err_asm_incomplete_type))
+    return QualType();
+
+  LookupResult FieldResult(*this, &Context.Idents.get(Member), AsmLoc,
+                           LookupMemberName);
+  if (!LookupQualifiedName(FieldResult, RD->getDefinitionOrSelf()) ||
+      !FieldResult.isSingleResult())
+    return QualType();
+
+  if (auto *FD = dyn_cast<FieldDecl>(FieldResult.getFoundDecl()))
+    return FD->getType();
+  if (auto *IFD = dyn_cast<IndirectFieldDecl>(FieldResult.getFoundDecl()))
+    return IFD->getType();
+  return QualType();
 }
 
 ExprResult

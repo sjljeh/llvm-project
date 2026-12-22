@@ -23,6 +23,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/DebugInfo/CodeView/CodeView.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCContext.h"
@@ -1514,8 +1515,7 @@ private:
                             bool IsScale = false);
   bool ParseIntelInlineAsmIdentifier(const MCExpr *&Val, StringRef &Identifier,
                                      InlineAsmIdentifierInfo &Info,
-                                     bool IsUnevaluatedOperand, SMLoc &End,
-                                     bool IsParsingOffsetOperator = false);
+                                     bool IsUnevaluatedOperand, SMLoc &End);
   void tryParseOperandIdx(AsmToken::TokenKind PrevTK,
                           IntelExprStateMachine &SM);
 
@@ -2690,7 +2690,7 @@ void X86AsmParser::RewriteIntelExpression(IntelExprStateMachine &SM,
 // Inline assembly may use variable names with namespace alias qualifiers.
 bool X86AsmParser::ParseIntelInlineAsmIdentifier(
     const MCExpr *&Val, StringRef &Identifier, InlineAsmIdentifierInfo &Info,
-    bool IsUnevaluatedOperand, SMLoc &End, bool IsParsingOffsetOperator) {
+    bool IsUnevaluatedOperand, SMLoc &End) {
   MCAsmParser &Parser = getParser();
   assert(isParsingMSInlineAsm() && "Expected to be parsing inline assembly.");
   Val = nullptr;
@@ -2728,7 +2728,6 @@ bool X86AsmParser::ParseIntelInlineAsmIdentifier(
     // consistently with label definitions.
     InstInfo->AsmRewrites->emplace_back(AOK_Label, Loc, Identifier.size(),
                                         InternalName);
-    (void)IsParsingOffsetOperator;
   } else if (Info.isKind(InlineAsmIdentifierInfo::IK_EnumVal))
     return false;
   // Create the symbol reference.
@@ -2908,7 +2907,7 @@ bool X86AsmParser::ParseIntelOffsetOperator(const MCExpr *&Val, StringRef &ID,
          getTok().isNot(AsmToken::String)) ||
         getParser().parsePrimaryExpr(Val, End, nullptr))
       return Error(Start, "unexpected token!");
-  } else if (ParseIntelInlineAsmIdentifier(Val, ID, Info, false, End, true)) {
+  } else if (ParseIntelInlineAsmIdentifier(Val, ID, Info, false, End)) {
     return Error(Start, "unable to lookup expression");
   } else if (Info.isKind(InlineAsmIdentifierInfo::IK_EnumVal)) {
     return Error(Start, "offset operator cannot yet handle constants");
@@ -2929,7 +2928,7 @@ bool X86AsmParser::ParseIntelImagerelOperator(const MCExpr *&Val, StringRef &ID,
          getTok().isNot(AsmToken::String)) ||
         getParser().parsePrimaryExpr(Val, End, nullptr))
       return Error(Start, "unexpected token!");
-  } else if (ParseIntelInlineAsmIdentifier(Val, ID, Info, false, End, true)) {
+  } else if (ParseIntelInlineAsmIdentifier(Val, ID, Info, false, End)) {
     return Error(Start, "unable to lookup expression");
   } else if (Info.isKind(InlineAsmIdentifierInfo::IK_EnumVal)) {
     return Error(Start, "imagerel operator cannot yet handle constants");
@@ -2962,7 +2961,14 @@ unsigned X86AsmParser::IdentifyIntelInlineAsmOperator(StringRef Name) {
 unsigned X86AsmParser::ParseIntelInlineAsmOperator(unsigned OpKind) {
   MCAsmParser &Parser = getParser();
   const AsmToken &Tok = Parser.getTok();
+  SMLoc OpLoc = Tok.getLoc();
   Parser.Lex(); // Eat operator.
+
+  if (Tok.isNot(AsmToken::Identifier) &&
+      !(Tok.is(AsmToken::Colon) && getLexer().peekTok().is(AsmToken::Colon))) {
+    Error(OpLoc, "expected identifier after operator");
+    return 0;
+  }
 
   const MCExpr *Val = nullptr;
   InlineAsmIdentifierInfo Info;
@@ -3058,24 +3064,26 @@ bool X86AsmParser::ParseMasmOperator(unsigned OpKind, int64_t &Val) {
   return false;
 }
 
+static unsigned getIntelMemOperandSize(StringRef Str, bool CaseInsensitive) {
+  std::string Lower = Str.lower();
+  if (!CaseInsensitive && Str != Lower && Str != Str.upper())
+    return 0;
+  return StringSwitch<unsigned>(Lower)
+      .Case("byte", 8)
+      .Case("word", 16)
+      .Cases({"dword", "float", "long"}, 32)
+      .Case("fword", 48)
+      .Cases({"double", "qword", "mmword"}, 64)
+      .Cases({"xword", "tbyte"}, 80)
+      .Case("xmmword", 128)
+      .Case("ymmword", 256)
+      .Case("zmmword", 512)
+      .Default(0);
+}
+
 bool X86AsmParser::ParseIntelMemoryOperandSize(unsigned &Size,
                                                StringRef *SizeStr) {
-  Size = StringSwitch<unsigned>(getTok().getString())
-             .Cases({"BYTE", "byte"}, 8)
-             .Cases({"WORD", "word"}, 16)
-             .Cases({"DWORD", "dword"}, 32)
-             .Cases({"FLOAT", "float"}, 32)
-             .Cases({"LONG", "long"}, 32)
-             .Cases({"FWORD", "fword"}, 48)
-             .Cases({"DOUBLE", "double"}, 64)
-             .Cases({"QWORD", "qword"}, 64)
-             .Cases({"MMWORD", "mmword"}, 64)
-             .Cases({"XWORD", "xword"}, 80)
-             .Cases({"TBYTE", "tbyte"}, 80)
-             .Cases({"XMMWORD", "xmmword"}, 128)
-             .Cases({"YMMWORD", "ymmword"}, 256)
-             .Cases({"ZMMWORD", "zmmword"}, 512)
-             .Default(0);
+  Size = getIntelMemOperandSize(getTok().getString(), /*CaseInsensitive=*/false);
   if (Size) {
     if (SizeStr)
       *SizeStr = getTok().getString();
@@ -3191,18 +3199,8 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
         Lookahead[0].is(AsmToken::Identifier) &&
         Lookahead[1].is(AsmToken::Identifier) &&
         Lookahead[1].getString().equals_insensitive("ptr")) {
-      unsigned BracketSize =
-          StringSwitch<unsigned>(Lookahead[0].getString().lower())
-              .Case("byte", 8)
-              .Case("word", 16)
-              .Cases({"dword", "float", "long"}, 32)
-              .Case("fword", 48)
-              .Cases({"double", "qword", "mmword"}, 64)
-              .Cases({"xword", "tbyte"}, 80)
-              .Case("xmmword", 128)
-              .Case("ymmword", 256)
-              .Case("zmmword", 512)
-              .Default(0);
+      unsigned BracketSize = getIntelMemOperandSize(Lookahead[0].getString(),
+                                                    /*CaseInsensitive=*/true);
       if (BracketSize) {
         Size = BracketSize;
         SizeStr = Lookahead[0].getString();
@@ -3261,7 +3259,8 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
       !Name.equals_insensitive("lea")) {
     bool IsBranchOrLoop = Name.equals_insensitive("call") ||
                           Name.starts_with_insensitive("j") ||
-                          Name.starts_with_insensitive("loop");
+                          Name.starts_with_insensitive("loop") ||
+                          Name.equals_insensitive("xbegin");
     if (!IsBranchOrLoop) {
       if (auto *SymRef = dyn_cast_or_null<MCSymbolRefExpr>(SM.getSym());
           SymRef && SymRef->getSpecifier() == 0) {
@@ -3352,7 +3351,7 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
   if (isParsingMSInlineAsm())
     return CreateMemForMSInlineAsm(RegNo, Disp, BaseReg, IndexReg, Scale,
                                    IsUnconditionalBranch && is64BitMode(),
-                                   Start, End, Size, SM.getSymName(),
+                                   OperandStart, End, Size, SM.getSymName(),
                                    SM.getIdentifierInfo(), Operands);
 
   // When parsing x64 MS-style assembly, all non-absolute references to a named
@@ -3374,15 +3373,15 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
         MaybeDirectBranchDest = false;
         if (is64BitMode() && !IndexReg && HasSymbolRef)
           DefaultBaseReg = X86::RIP;
-      } else if (!BaseReg && !IndexReg && Disp &&
-                 Disp->getKind() == MCExpr::SymbolRef) {
+      } else if (!BaseReg && !IndexReg && HasSymbolRef) {
+        unsigned ElemSize = SM.getElementSize();
         if (is64BitMode()) {
-          if (SM.getSize() == 8 || SM.getSize() == 6) {
+          if (ElemSize == 8 || ElemSize == 6) {
             MaybeDirectBranchDest = false;
             DefaultBaseReg = X86::RIP;
           }
         } else {
-          if (SM.getSize() == 6 || SM.getSize() == 4 || SM.getSize() == 2)
+          if (ElemSize == 6 || ElemSize == 4 || ElemSize == 2)
             MaybeDirectBranchDest = false;
         }
       }
@@ -3396,6 +3395,11 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
       MaybeDirectBranchDest = false;
   }
 
+  auto usesStackSegment = [](MCRegister Base, MCRegister Index) {
+    return Base == X86::BP || Base == X86::SP || Base == X86::EBP ||
+           Base == X86::ESP || Index == X86::BP;
+  };
+
   // In MASM (non-64-bit), apply implicit segment overrides based on active
   // ASSUME segment bindings (e.g. CS: / 0x2E when accessing a symbol in a
   // CODE segment while DS is ASSUMEd to NOTHING).
@@ -3405,7 +3409,8 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
         (IsUnconditionalBranch && MaybeDirectBranchDest) ||
         (!IsUnconditionalBranch &&
          (Name.starts_with_insensitive("j") ||
-          Name.starts_with_insensitive("loop")));
+          Name.starts_with_insensitive("loop") ||
+          Name.equals_insensitive("xbegin")));
     auto *SymRef = dyn_cast_or_null<MCSymbolRefExpr>(SM.getSym());
     bool IsNonPlainSpecifier = SymRef && SymRef->getSpecifier() != 0;
     bool HasPlainSym = SymRef && !SM.getSymSubtrahend() && !SM.isAbsSym() &&
@@ -3419,9 +3424,7 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
           !MasmP.isExternalSymbolOutsideSegment(Sym))
         TargetSeg = MasmP.getCurrentSegmentName().str();
       if (!TargetSeg.empty()) {
-        bool UsesSS = BaseReg == X86::BP || BaseReg == X86::SP ||
-                      BaseReg == X86::EBP || BaseReg == X86::ESP ||
-                      IndexReg == X86::BP;
+        bool UsesSS = usesStackSegment(BaseReg, IndexReg);
         StringRef DefaultSegName = UsesSS ? "ss" : "ds";
         StringRef DefaultAssumed = MasmP.getAssumedSegment(DefaultSegName);
         if (DefaultAssumed != "flat" && DefaultAssumed != TargetSeg) {
@@ -3444,9 +3447,7 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
   // SS: is the architectural default when BP/SP/EBP/ESP is the base register
   // (or BP in 16-bit [si+bp]/[di+bp]), and DS: is the default otherwise.
   if (getParser().isParsingMasm() && !is64BitMode() && RegNo) {
-    bool UsesSS = BaseReg == X86::BP || BaseReg == X86::SP ||
-                  BaseReg == X86::EBP || BaseReg == X86::ESP ||
-                  IndexReg == X86::BP;
+    bool UsesSS = usesStackSegment(BaseReg, IndexReg);
     if ((UsesSS && RegNo == X86::SS) || (!UsesSS && RegNo == X86::DS))
       RegNo = MCRegister();
   }
@@ -5582,12 +5583,12 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
   }
 
   // In MSVC inline assembly, an unsized memory operand with no frontend size
-  // (e.g. 'adc [ebx+4], 0' or 'push [ebx]') defaults to byte (8-bit) when
-  // valid for the instruction, otherwise the mode's default operand width.
+  // (e.g. 'adc [ebx+4], 0', 'fadd [ebx]', or 'push [ebx]') defaults to byte
+  // (8-bit) when valid, otherwise dword (32-bit, matching x87 single-precision
+  // defaults even in 64-bit mode), otherwise qword (64-bit, e.g. 64-bit push).
   if (isParsingMSInlineAsm() && UnsizedMemOp && NumSuccessfulMatches > 1 &&
       !UnsizedMemOp->getMemFrontendSize()) {
-    unsigned DefaultSizes[] = {8, is64BitMode() ? 64u : 32u,
-                               is64BitMode() ? 32u : 64u};
+    unsigned DefaultSizes[] = {8, 32, 64};
     for (unsigned DefaultSize : DefaultSizes) {
       UnsizedMemOp->Mem.Size = DefaultSize;
       uint64_t ErrorInfoIgnore;
@@ -5910,7 +5911,7 @@ bool X86AsmParser::ParseDirectiveCode(StringRef IDVal, SMLoc L) {
   return false;
 }
 
-// .cv_fpo_proc foo
+// .cv_fpo_proc foo params_size [flags]
 bool X86AsmParser::parseDirectiveFPOProc(SMLoc L) {
   MCAsmParser &Parser = getParser();
   StringRef ProcName;
@@ -5922,10 +5923,12 @@ bool X86AsmParser::parseDirectiveFPOProc(SMLoc L) {
   if (!isUIntN(32, ParamsSize))
     return Parser.TokError("parameters size out of range");
   int64_t Flags = 0;
-  if (getLexer().is(AsmToken::Integer)) {
+  if (getLexer().is(AsmToken::Integer) || getLexer().is(AsmToken::Minus)) {
     if (Parser.parseIntToken(Flags, "expected flags"))
       return true;
-    if (!isUIntN(32, Flags))
+    constexpr int64_t ValidProcFlags =
+        codeview::FrameData::HasSEH | codeview::FrameData::HasEH;
+    if (Flags < 0 || (Flags & ~ValidProcFlags) != 0)
       return Parser.TokError("flags out of range");
   }
   if (parseEOL())

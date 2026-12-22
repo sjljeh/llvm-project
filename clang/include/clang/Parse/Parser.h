@@ -7868,7 +7868,8 @@ public:
   ExprResult ParseMSAsmIdentifier(llvm::SmallVectorImpl<Token> &LineToks,
                                   unsigned &NumLineToksConsumed,
                                   bool IsUnevaluated,
-                                  QualType *TypeResult = nullptr);
+                                  QualType *TypeResult = nullptr,
+                                  bool *TypeIsField = nullptr);
 
 private:
   /// ParseAsmStatement - Parse a GNU extended asm statement.
@@ -7892,7 +7893,7 @@ private:
   ///         asm-clobbers ',' asm-string-literal
   /// \endverbatim
   ///
-  StmtResult ParseAsmStatement(bool &msAsm);
+  StmtResult ParseAsmStatement(bool &msAsm, bool AllowMergeMSAsm = true);
 
   /// ParseMicrosoftAsmStatement. When -fms-extensions/-fasm-blocks is enabled,
   /// this routine is called to collect the tokens for an MS asm statement.
@@ -7911,7 +7912,8 @@ private:
   ///         ms-asm-line '\n' ms-asm-instruction-block
   /// \endverbatim
   ///
-  StmtResult ParseMicrosoftAsmStatement(SourceLocation AsmLoc);
+  StmtResult ParseMicrosoftAsmStatement(SourceLocation AsmLoc,
+                                        bool AllowMergeMSAsm = true);
 
   /// ParseAsmOperands - Parse the asm-operands production as used by
   /// asm-statement, assuming the leading ':' token was eaten.
@@ -8921,7 +8923,8 @@ private:
   /// comparison. This will often fail and produce an ambiguity, but should
   /// never be wrong if it returns True or False.
   TPResult isTemplateArgumentList(unsigned TokensToSkip);
-  bool isUndeclaredTemplateArgList(unsigned TokensToSkip);
+  bool isUndeclaredTemplateArgList(unsigned TokensToSkip,
+                                   bool IsUnqualified = true);
 
   /// Determine whether an '(' after an 'explicit' keyword is part of a C++20
   /// 'explicit(bool)' declaration, in earlier language modes where that is an

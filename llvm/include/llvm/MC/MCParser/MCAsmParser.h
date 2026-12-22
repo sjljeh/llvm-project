@@ -82,7 +82,7 @@ struct InlineAsmIdentifierInfo {
     Var.IsGlobalLV = isGlobalLV;
     Var.Size = size;
     Var.Type = type;
-    Var.Length = size / type;
+    Var.Length = type ? (size / type) : 0;
   }
   InlineAsmIdentifierInfo() = default;
 

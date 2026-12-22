@@ -1145,6 +1145,11 @@ std::pair<unsigned, unsigned> GVNHoist::hoistExpressions(Function &F) {
 
         if (Call->isConvergent())
           break;
+        if (auto *Intr = dyn_cast<IntrinsicInst>(Call);
+            Intr && Intr->getIntrinsicID() == Intrinsic::threadlocal_address &&
+            (Intr->getFunction()->isPresplitCoroutine() ||
+             Intr->getFunction()->hasFnAttribute("fiber-safe-tls")))
+          break;
 
         CI.insert(Call, VN);
       } else if (HoistingGeps || !isa<GetElementPtrInst>(&I1))

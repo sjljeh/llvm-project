@@ -5187,18 +5187,20 @@ static unsigned getKnownAlignForUse(Attributor &A, AAAlign &QueryingAA,
 
   const DataLayout &DL = A.getDataLayout();
   const Value *UseV = U->get();
-  if (auto *SI = dyn_cast<StoreInst>(I)) {
-    if (SI->getPointerOperand() == UseV)
-      MA = SI->getAlign();
-  } else if (auto *LI = dyn_cast<LoadInst>(I)) {
-    if (LI->getPointerOperand() == UseV)
-      MA = LI->getAlign();
-  } else if (auto *AI = dyn_cast<AtomicRMWInst>(I)) {
-    if (AI->getPointerOperand() == UseV)
-      MA = AI->getAlign();
-  } else if (auto *AI = dyn_cast<AtomicCmpXchgInst>(I)) {
-    if (AI->getPointerOperand() == UseV)
-      MA = AI->getAlign();
+  if (!I->getFunction()->hasRelaxedAlignment()) {
+    if (auto *SI = dyn_cast<StoreInst>(I)) {
+      if (SI->getPointerOperand() == UseV)
+        MA = SI->getAlign();
+    } else if (auto *LI = dyn_cast<LoadInst>(I)) {
+      if (LI->getPointerOperand() == UseV)
+        MA = LI->getAlign();
+    } else if (auto *AI = dyn_cast<AtomicRMWInst>(I)) {
+      if (AI->getPointerOperand() == UseV)
+        MA = AI->getAlign();
+    } else if (auto *AI = dyn_cast<AtomicCmpXchgInst>(I)) {
+      if (AI->getPointerOperand() == UseV)
+        MA = AI->getAlign();
+    }
   }
 
   if (!MA || *MA <= QueryingAA.getKnownAlign())

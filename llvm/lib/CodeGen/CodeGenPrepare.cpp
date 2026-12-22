@@ -5313,7 +5313,8 @@ bool AddressingModeMatcher::matchOperationAddr(User *AddrInst, unsigned Opcode,
   }
   case Instruction::Call:
     if (IntrinsicInst *II = dyn_cast<IntrinsicInst>(AddrInst)) {
-      if (II->getIntrinsicID() == Intrinsic::threadlocal_address) {
+      if (II->getIntrinsicID() == Intrinsic::threadlocal_address &&
+          !II->getFunction()->hasFnAttribute("fiber-safe-tls")) {
         GlobalValue &GV = cast<GlobalValue>(*II->getArgOperand(0));
         if (TLI.addressingModeSupportsTLS(GV))
           return matchAddr(AddrInst->getOperand(0), Depth);

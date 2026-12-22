@@ -89,6 +89,12 @@ bool ABIInfo::isHomogeneousAggregate(QualType Ty, const Type *&Base,
     if (RD->hasFlexibleArrayMember())
       return false;
 
+    // If this is a C++ record, enforce ABI-specific aggregate disqualifiers
+    // before checking MSVC __declspec(intrin_type) union overrides.
+    const CXXRecordDecl *CXXRD = dyn_cast<CXXRecordDecl>(RD);
+    if (CXXRD && !getCXXABI().isPermittedToBeHomogeneousAggregate(CXXRD))
+      return false;
+
     if (QualType BaseOverride = getHomogeneousAggregateRecordBaseType(RD);
         !BaseOverride.isNull()) {
       Members = 1;
@@ -104,12 +110,7 @@ bool ABIInfo::isHomogeneousAggregate(QualType Ty, const Type *&Base,
 
     Members = 0;
 
-    // If this is a C++ record, check the properties of the record such as
-    // bases and ABI specific restrictions
-    if (const CXXRecordDecl *CXXRD = dyn_cast<CXXRecordDecl>(RD)) {
-      if (!getCXXABI().isPermittedToBeHomogeneousAggregate(CXXRD))
-        return false;
-
+    if (CXXRD) {
       for (const auto &I : CXXRD->bases()) {
         // Ignore empty records.
         if (isEmptyRecord(getContext(), I.getType(), true))

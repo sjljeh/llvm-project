@@ -4857,7 +4857,7 @@ Value *CodeGenFunction::EmitMSVCAArch64NeonBuiltinExpr(
     return Builder.CreateLoad(Addr, /*IsVolatile=*/false);
   };
 
-  auto ReturnVal = [&](Value *V) -> Value * {
+  auto ReturnVal = [&](Value *V, bool IsSigned = false) -> Value * {
     if (E->getType()->isRecordType()) {
       if (!ReturnValue.isNull())
         Builder.CreateStore(
@@ -4868,7 +4868,8 @@ Value *CodeGenFunction::EmitMSVCAArch64NeonBuiltinExpr(
     llvm::Type *RetTy = ConvertType(E->getType());
     if (V->getType() != RetTy) {
       if (V->getType()->isIntegerTy() && RetTy->isIntegerTy())
-        V = Builder.CreateZExtOrTrunc(V, RetTy);
+        V = IsSigned ? Builder.CreateSExtOrTrunc(V, RetTy)
+                     : Builder.CreateZExtOrTrunc(V, RetTy);
       else
         V = Builder.CreateBitCast(V, RetTy);
     }
@@ -4914,65 +4915,114 @@ Value *CodeGenFunction::EmitMSVCAArch64NeonBuiltinExpr(
     if (HasCurFnFeature(ReqFeat))
       return Builder.CreateCall(Intrin, Args);
 
+    SmallVector<StringRef, 2> Needed;
+    Needed.push_back(ReqFeat);
+    if (ReqFeat == "sha3")
+      Needed.push_back("sha2");
+
     SmallVector<StringRef, 16> OldFeatures;
     llvm::Attribute Attr = CurFn->getFnAttribute("target-features");
     if (Attr.isValid())
       Attr.getValueAsString().split(OldFeatures, ',');
     SmallVector<std::string, 16> NewFeatures;
-    bool Found = false;
+    SmallVector<bool, 2> Present(Needed.size(), false);
     for (StringRef F : OldFeatures) {
       if (F.empty())
         continue;
-      if (F.size() == ReqFeat.size() + 1 && F.drop_front() == ReqFeat) {
-        if (F.front() == '-')
-          continue;
-        if (F.front() == '+')
-          Found = true;
+      bool Skip = false;
+      for (size_t I = 0; I != Needed.size(); ++I) {
+        if (F.size() == Needed[I].size() + 1 && F.drop_front() == Needed[I]) {
+          if (F.front() == '-') {
+            Skip = true;
+            break;
+          }
+          if (F.front() == '+')
+            Present[I] = true;
+        }
       }
-      NewFeatures.push_back(F.str());
+      if (!Skip)
+        NewFeatures.push_back(F.str());
     }
-    if (!Found)
-      NewFeatures.push_back(("+" + ReqFeat).str());
-    if (ReqFeat == "sha3")
-      NewFeatures.push_back("+sha2");
+    for (size_t I = 0; I != Needed.size(); ++I) {
+      if (!Present[I])
+        NewFeatures.push_back(("+" + Needed[I]).str());
+    }
     std::string ThunkFeatures = llvm::join(NewFeatures, ",");
 
     llvm::Attribute CPUAttr = CurFn->getFnAttribute("target-cpu");
     StringRef TargetCPU = CPUAttr.isValid() ? CPUAttr.getValueAsString() : "";
+    StringRef CallerSec = CurFn->hasSection() ? CurFn->getSection() : "";
+    llvm::UWTableKind UWKind =
+        ((!CurFuncDecl || !CurFuncDecl->hasAttr<NoUwtableAttr>()) &&
+         CGM.getCodeGenOpts().UnwindTables)
+            ? llvm::UWTableKind(CGM.getCodeGenOpts().UnwindTables)
+            : llvm::UWTableKind::None;
     llvm::FunctionType *FTy = Intrin->getFunctionType();
 
     std::string SigBuf;
     {
       llvm::raw_string_ostream OS(SigBuf);
-      OS << Name << '|' << TargetCPU << '|' << ThunkFeatures << '|';
+      OS << Name << '|' << TargetCPU << '|' << ThunkFeatures << '|'
+         << CallerSec << '|' << static_cast<unsigned>(UWKind) << '|';
       FTy->print(OS);
     }
-    std::string ThunkName =
+    std::string BaseThunkName =
         ("__clang_msvc_arm64_neon_thunk_" + Name + "_" +
          llvm::utohexstr(llvm::xxh3_64bits(SigBuf), /*LowerCase=*/true))
             .str();
-    llvm::Function *Thunk = CGM.getModule().getFunction(ThunkName);
-    if (!Thunk) {
-      Thunk = llvm::Function::Create(FTy, llvm::GlobalValue::LinkOnceODRLinkage,
-                                     ThunkName, &CGM.getModule());
-      Thunk->setDSOLocal(true);
-      Thunk->setCallingConv(llvm::CallingConv::C);
-      Thunk->setVisibility(llvm::GlobalValue::HiddenVisibility);
-      if (CGM.supportsCOMDAT())
-        Thunk->setComdat(CGM.getModule().getOrInsertComdat(ThunkName));
-      Thunk->addFnAttr(llvm::Attribute::NoInline);
-      Thunk->addFnAttr(llvm::Attribute::NoUnwind);
-      if (!TargetCPU.empty())
-        Thunk->addFnAttr("target-cpu", TargetCPU);
-      Thunk->addFnAttr("target-features", ThunkFeatures);
-      llvm::BasicBlock *Entry =
-          llvm::BasicBlock::Create(getLLVMContext(), "entry", Thunk);
-      llvm::IRBuilder<> TB(Entry);
-      SmallVector<Value *, 4> ThunkArgs;
-      for (auto &Arg : Thunk->args())
-        ThunkArgs.push_back(&Arg);
-      TB.CreateRet(TB.CreateCall(Intrin, ThunkArgs));
+    auto MatchesThunk = [&](llvm::Function *F) -> bool {
+      if (F->getFunctionType() != FTy || !F->hasLinkOnceODRLinkage() ||
+          !F->hasFnAttribute(llvm::Attribute::NoInline))
+        return false;
+      StringRef FSec = F->hasSection() ? F->getSection() : "";
+      if (FSec != CallerSec)
+        return false;
+      if (F->getUWTableKind() != UWKind)
+        return false;
+      llvm::Attribute FCPU = F->getFnAttribute("target-cpu");
+      if ((FCPU.isValid() ? FCPU.getValueAsString() : "") != TargetCPU)
+        return false;
+      llvm::Attribute FFeat = F->getFnAttribute("target-features");
+      if ((FFeat.isValid() ? FFeat.getValueAsString() : "") != ThunkFeatures)
+        return false;
+      return true;
+    };
+
+    llvm::Module &M = CGM.getModule();
+    std::string ThunkName = BaseThunkName;
+    for (unsigned Suffix = 1;; ++Suffix) {
+      if (llvm::Function *Existing = M.getFunction(ThunkName)) {
+        if (MatchesThunk(Existing))
+          return EmitNounwindRuntimeCall(Existing, Args);
+        ThunkName = BaseThunkName + "_" + std::to_string(Suffix);
+        continue;
+      }
+      break;
     }
+    llvm::Function *Thunk = llvm::Function::Create(
+        FTy, llvm::GlobalValue::LinkOnceODRLinkage, ThunkName, &M);
+    Thunk->setDSOLocal(true);
+    Thunk->setCallingConv(llvm::CallingConv::C);
+    if (!getTarget().getTriple().isOSBinFormatCOFF())
+      Thunk->setVisibility(llvm::GlobalValue::HiddenVisibility);
+    if (CGM.supportsCOMDAT())
+      Thunk->setComdat(M.getOrInsertComdat(ThunkName));
+    if (!CallerSec.empty())
+      Thunk->setSection(CallerSec);
+    Thunk->addFnAttr(llvm::Attribute::NoInline);
+    Thunk->addFnAttr(llvm::Attribute::NoUnwind);
+    if (UWKind != llvm::UWTableKind::None)
+      Thunk->setUWTableKind(UWKind);
+    if (!TargetCPU.empty())
+      Thunk->addFnAttr("target-cpu", TargetCPU);
+    Thunk->addFnAttr("target-features", ThunkFeatures);
+    llvm::BasicBlock *Entry =
+        llvm::BasicBlock::Create(getLLVMContext(), "entry", Thunk);
+    llvm::IRBuilder<> TB(Entry);
+    SmallVector<Value *, 4> ThunkArgs;
+    for (auto &Arg : Thunk->args())
+      ThunkArgs.push_back(&Arg);
+    TB.CreateRet(TB.CreateCall(Intrin, ThunkArgs));
     llvm::CallInst *CI = EmitNounwindRuntimeCall(Thunk, Args);
     CI->setCallingConv(llvm::CallingConv::C);
     return CI;
@@ -4984,7 +5034,9 @@ Value *CodeGenFunction::EmitMSVCAArch64NeonBuiltinExpr(
         TotalBits / ElemBits);
   };
   auto GetFltVecTy = [&](unsigned TotalBits, unsigned ElemBits) {
-    llvm::Type *Elt = (ElemBits == 32) ? FloatTy : DoubleTy;
+    llvm::Type *Elt =
+        (ElemBits == 16) ? llvm::Type::getHalfTy(getLLVMContext())
+                         : ((ElemBits == 32) ? FloatTy : DoubleTy);
     return llvm::FixedVectorType::get(Elt, TotalBits / ElemBits);
   };
 
@@ -5200,7 +5252,8 @@ Value *CodeGenFunction::EmitMSVCAArch64NeonBuiltinExpr(
       IsQ = Pfx.ends_with("q");
       StringRef Base = IsQ ? Pfx.drop_back(1) : Pfx;
       ContainerBits = (Base == "rev32") ? 32 : 64;
-      Suf.getAsInteger(10, ElemBits);
+      if (Suf.getAsInteger(10, ElemBits) || !ElemBits)
+        return nullptr;
     }
     unsigned TotalBits = IsQ ? 128 : 64;
     auto *VTy = GetIntVecTy(TotalBits, ElemBits);
@@ -5218,45 +5271,58 @@ Value *CodeGenFunction::EmitMSVCAArch64NeonBuiltinExpr(
     StringRef Suf = S.substr(Underscore + 1);
     bool IsQ = Suf.consume_front("q");
     unsigned W = 0;
-    Suf.getAsInteger(10, W);
+    if (Suf.getAsInteger(10, W) || !W)
+      return nullptr;
     unsigned TotalBits = IsQ ? 128 : 64;
     unsigned N = TotalBits / W;
     auto *ElemTy = llvm::IntegerType::get(getLLVMContext(), W);
     auto *VTy = llvm::FixedVectorType::get(ElemTy, N);
-    llvm::Align ElemAlign(W / 8);
+
+    if (Pfx == "smov64") {
+      Value *A = LoadVec(0, VTy);
+      uint64_t Lane = GetImm(1);
+      return ReturnVal(Builder.CreateExtractElement(A, Lane),
+                       /*IsSigned=*/true);
+    }
+
+    // MSVC's <arm64_neon.h> macros explicitly cast pointer arguments to
+    // (__int64 *)/(__int32 *)/(__int16 *) even for __unaligned or packed
+    // pointers and vld1*_ex(..., 1). ARM64 LD1/ST1 instructions permit
+    // byte-aligned access, so use align 1 to avoid over-aligning UB.
+    auto GetMemPtr = [&]() -> Value * { return EmitScalarExpr(E->getArg(0)); };
 
     if (Pfx == "ld1m") {
-      Value *Ptr = EmitScalarExpr(E->getArg(0));
-      Value *Loaded = Builder.CreateAlignedLoad(VTy, Ptr, ElemAlign);
+      Value *Loaded = Builder.CreateAlignedLoad(VTy, GetMemPtr(), llvm::Align(1));
       return ReturnVal(Loaded);
     }
     if (Pfx == "ld1r") {
-      Value *Ptr = EmitScalarExpr(E->getArg(0));
-      Value *Scalar = Builder.CreateAlignedLoad(ElemTy, Ptr, ElemAlign);
+      Value *Scalar =
+          Builder.CreateAlignedLoad(ElemTy, GetMemPtr(), llvm::Align(1));
       return ReturnVal(Builder.CreateVectorSplat(N, Scalar));
     }
     if (Pfx == "ld1s") {
-      Value *Ptr = EmitScalarExpr(E->getArg(0));
+      Value *Ptr = GetMemPtr();
       Value *Vec = LoadVec(1, VTy);
       uint64_t Lane = GetImm(2);
-      Value *Scalar = Builder.CreateAlignedLoad(ElemTy, Ptr, ElemAlign);
+      Value *Scalar = Builder.CreateAlignedLoad(ElemTy, Ptr, llvm::Align(1));
       return ReturnVal(Builder.CreateInsertElement(Vec, Scalar, Lane));
     }
     if (Pfx == "st1m") {
-      Value *Ptr = EmitScalarExpr(E->getArg(0));
+      Value *Ptr = GetMemPtr();
       Value *Vec = LoadVec(1, VTy);
-      return Builder.CreateAlignedStore(Vec, Ptr, ElemAlign);
+      return Builder.CreateAlignedStore(Vec, Ptr, llvm::Align(1));
     }
     if (Pfx == "st1s") {
-      Value *Ptr = EmitScalarExpr(E->getArg(0));
+      Value *Ptr = GetMemPtr();
       Value *Vec = LoadVec(1, VTy);
       uint64_t Lane = GetImm(2);
       Value *Scalar = Builder.CreateExtractElement(Vec, Lane);
-      return Builder.CreateAlignedStore(Scalar, Ptr, ElemAlign);
+      return Builder.CreateAlignedStore(Scalar, Ptr, llvm::Align(1));
     }
 
     if (Pfx == "trn1" || Pfx == "trn2" || Pfx == "uzp1" || Pfx == "uzp2" ||
         Pfx == "zip1" || Pfx == "zip2") {
+      assert(N >= 2 && "trn/uzp/zip require at least 2 vector lanes");
       Value *A = LoadVec(0, VTy);
       Value *B = LoadVec(1, VTy);
       SmallVector<int, 16> Mask(N);
@@ -5344,7 +5410,7 @@ Value *CodeGenFunction::EmitMSVCAArch64NeonBuiltinExpr(
     if (!IsFP) {
       auto *ElemTy = llvm::IntegerType::get(getLLVMContext(), W);
       if (Scalar->getType() != ElemTy)
-        Scalar = Builder.CreateTruncOrBitCast(Scalar, ElemTy);
+        Scalar = Builder.CreateZExtOrTrunc(Scalar, ElemTy);
     }
     return ReturnVal(Builder.CreateVectorSplat(N, Scalar));
   }
@@ -5360,7 +5426,7 @@ Value *CodeGenFunction::EmitMSVCAArch64NeonBuiltinExpr(
     if (!IsFP) {
       auto *ElemTy = llvm::IntegerType::get(getLLVMContext(), W);
       if (Scalar->getType() != ElemTy)
-        Scalar = Builder.CreateTruncOrBitCast(Scalar, ElemTy);
+        Scalar = Builder.CreateZExtOrTrunc(Scalar, ElemTy);
     }
     return ReturnVal(Builder.CreateInsertElement(Vec, Scalar, Lane));
   }
@@ -5468,7 +5534,10 @@ Value *CodeGenFunction::EmitMSVCAArch64NeonBuiltinExpr(
             .Cases({"fcmge", "fcmgez"}, llvm::CmpInst::FCMP_OGE)
             .Cases({"fcmgt", "fcmgtz"}, llvm::CmpInst::FCMP_OGT)
             .Case("fcmlez", llvm::CmpInst::FCMP_OLE)
-            .Default(llvm::CmpInst::FCMP_OLT);
+            .Case("fcmltz", llvm::CmpInst::FCMP_OLT)
+            .Default(llvm::CmpInst::BAD_FCMP_PREDICATE);
+    if (Pred == llvm::CmpInst::BAD_FCMP_PREDICATE)
+      return nullptr;
     return ReturnVal(Builder.CreateSExt(Builder.CreateFCmp(Pred, A, B), IntVTy));
   }
 
@@ -5506,7 +5575,8 @@ Value *CodeGenFunction::EmitMSVCAArch64NeonBuiltinExpr(
   if (Op == "smov" || Op == "umov") {
     Value *A = LoadVec(0, IntVTy);
     uint64_t Lane = GetImm(1);
-    return ReturnVal(Builder.CreateExtractElement(A, Lane));
+    return ReturnVal(Builder.CreateExtractElement(A, Lane),
+                     /*IsSigned=*/Op == "smov");
   }
 
   return nullptr;

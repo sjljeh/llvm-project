@@ -2073,7 +2073,8 @@ bool Parser::TryAnnotateTypeOrScopeTokenAfterScopeSpec(
               MemberOfUnknownSpecialization)) {
         // Only annotate an undeclared template name as a template-id if the
         // following tokens have the form of a template argument list.
-        if (TNK != TNK_Undeclared_template || isUndeclaredTemplateArgList(1)) {
+        if (TNK != TNK_Undeclared_template ||
+            isUndeclaredTemplateArgList(1, SS.isEmpty())) {
           // Consume the identifier.
           ConsumeToken();
           if (AnnotateTemplateIdToken(Template, TNK, SS, SourceLocation(),

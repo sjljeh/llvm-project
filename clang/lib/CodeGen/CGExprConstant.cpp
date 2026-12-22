@@ -2116,19 +2116,23 @@ llvm::Constant *ConstantEmitter::emitForMemory(CodeGenModule &CGM,
   // Lower them to a packed struct containing a pointer-sized ptrtoint plus zero
   // padding bytes in target endian order.
   if (auto *CE = dyn_cast<llvm::ConstantExpr>(C);
-      CE && CE->getOpcode() == llvm::Instruction::PtrToInt) {
+      CE && CE->getOpcode() == llvm::Instruction::PtrToInt &&
+      CE->getType()->isIntegerTy()) {
     llvm::Constant *PtrOp = CE->getOperand(0);
     const llvm::DataLayout &DL = CGM.getDataLayout();
-    uint64_t DestBytes = DL.getTypeAllocSize(CE->getType()).getFixedValue();
-    uint64_t PtrBytes = DL.getTypeAllocSize(PtrOp->getType()).getFixedValue();
-    if (DestBytes > PtrBytes) {
-      llvm::Type *IntPtrTy = DL.getIntPtrType(PtrOp->getType());
-      llvm::Constant *Low = llvm::ConstantExpr::getPtrToInt(PtrOp, IntPtrTy);
-      llvm::Constant *Pad = llvm::ConstantAggregateZero::get(
-          llvm::ArrayType::get(CGM.Int8Ty, DestBytes - PtrBytes));
-      llvm::Constant *Elts[2] = {DL.isBigEndian() ? Pad : Low,
-                                 DL.isBigEndian() ? Low : Pad};
-      return llvm::ConstantStruct::getAnon(Elts, /*Packed=*/true);
+    if (DL.typeSizeEqualsStoreSize(CE->getType())) {
+      uint64_t DestBytes = DL.getTypeStoreSize(CE->getType()).getFixedValue();
+      uint64_t PtrBytes = DL.getTypeStoreSize(PtrOp->getType()).getFixedValue();
+      if (DestBytes > PtrBytes) {
+        llvm::Type *IntPtrTy = DL.getIntPtrType(PtrOp->getType());
+        llvm::Constant *Low =
+            llvm::ConstantExpr::getPtrToInt(PtrOp, IntPtrTy);
+        llvm::Constant *Pad = llvm::ConstantAggregateZero::get(
+            llvm::ArrayType::get(CGM.Int8Ty, DestBytes - PtrBytes));
+        llvm::Constant *Elts[2] = {DL.isBigEndian() ? Pad : Low,
+                                   DL.isBigEndian() ? Low : Pad};
+        return llvm::ConstantStruct::getAnon(Elts, /*Packed=*/true);
+      }
     }
   }
 
@@ -2282,7 +2286,8 @@ llvm::Constant *ConstantLValueEmitter::tryEmit() {
   // non-zero null pointer and addrspace casts that aren't trivially
   // represented in LLVM IR.
   auto destTy = CGM.getTypes().ConvertTypeForMem(DestType);
-  assert(isa<llvm::IntegerType>(destTy) || isa<llvm::PointerType>(destTy));
+  if (!isa<llvm::IntegerType>(destTy) && !isa<llvm::PointerType>(destTy))
+    return nullptr;
 
   // If there's no base at all, this is a null or absolute pointer,
   // possibly cast back to an integer type.

@@ -1052,69 +1052,91 @@ Symbol *SymbolTable::findMangle(StringRef name, bool includeExact) {
   Symbol *exact = nullptr;
   if (includeExact) {
     if ((exact = find(name))) {
-      if (auto *u = dyn_cast<Undefined>(exact)) {
-        // We're specifically looking for weak aliases that ultimately resolve to
-        // defined symbols, hence the call to getWeakAlias() instead of just using
-        // the weakAlias member variable. This matches link.exe's behavior.
-        if (Symbol *weakAlias = u->getWeakAlias();
-            weakAlias && isa<Defined>(weakAlias))
-          return weakAlias;
-      } else if (isa<Defined>(exact)) {
-        return exact;
-      }
+      if (Symbol *d = exact->getDefined())
+        return d;
     }
   }
 
-  // Efficient fuzzy string lookup is impossible with a hash table, so iterate
-  // the symbol table once and collect all possibly matching symbols into this
-  // vector. Then compare each possibly matching symbol with each possible
-  // mangling.
-  std::vector<Symbol *> syms = getSymsWithPrefix(name);
-  auto searchMangled = [&](auto pred) -> Symbol * {
-    auto findByPrefix = [&](const Twine &t) -> Symbol * {
-      std::string prefix = t.str();
-      for (auto *s : syms)
-        if (s->getName().starts_with(prefix) && pred(s))
-          return s;
+  auto resolveExactFallback = [&]() -> Symbol * {
+    if (!exact)
       return nullptr;
-    };
-
-    // For non-x86, just look for C++ functions.
-    if (machine != I386)
-      return findByPrefix("?" + name + "@@Y");
-
-    if (!name.starts_with("_"))
-      return nullptr;
-    // Search for x86 stdcall function.
-    if (Symbol *s = findByPrefix(name + "@"))
-      return s;
-    // Search for x86 fastcall function.
-    if (Symbol *s = findByPrefix("@" + name.substr(1) + "@"))
-      return s;
-    // Search for x86 vectorcall function.
-    if (Symbol *s = findByPrefix(name.substr(1) + "@@"))
-      return s;
-    // Search for x86 C++ non-member function.
-    return findByPrefix("?" + name.substr(1) + "@@Y");
+    if (auto *u = dyn_cast<Undefined>(exact))
+      return u->getWeakAlias();
+    return exact;
   };
 
-  // Match link.exe: prefer an already-defined decorated symbol over any lazy
-  // archive/import symbol (even one with a higher-priority calling convention).
-  if (Symbol *s = searchMangled([](Symbol *sym) { return isa<Defined>(sym); }))
-    return s;
+  if (machine == I386 && !name.starts_with("_"))
+    return resolveExactFallback();
 
-  if (exact) {
-    if (auto *u = dyn_cast<Undefined>(exact)) {
-      if (Symbol *weakAlias = u->getWeakAlias())
-        return weakAlias;
+  // Efficient fuzzy string lookup is impossible with a hash table, so iterate
+  // the symbol table once and collect all possibly matching symbols, then
+  // classify each candidate in a single allocation-free pass matching
+  // link.exe's tier (defined/weak-to-defined > exact fallback > lazy > other)
+  // and calling-convention priority.
+  std::vector<Symbol *> syms = getSymsWithPrefix(name);
+  constexpr unsigned NumRanks = 4;
+  Symbol *bestDefined[NumRanks] = {};
+  Symbol *bestLazy[NumRanks] = {};
+  Symbol *bestOther[NumRanks] = {};
+
+  auto getConvRank = [&](StringRef sName) -> int {
+    if (machine != I386) {
+      // Non-x86 C++ function: ?<name>@@Y...
+      if (sName.starts_with("?") && sName.drop_front(1).starts_with(name) &&
+          sName.drop_front(1 + name.size()).starts_with("@@Y"))
+        return 0;
+      return -1;
+    }
+    StringRef bare = name.drop_front(1);
+    // x86 stdcall: _<bare>@...
+    if (sName.starts_with(name) && sName.drop_front(name.size()).starts_with("@"))
+      return 0;
+    // x86 fastcall: @<bare>@...
+    if (sName.starts_with("@") && sName.drop_front(1).starts_with(bare) &&
+        sName.drop_front(1 + bare.size()).starts_with("@"))
+      return 1;
+    // x86 vectorcall: <bare>@@...
+    if (sName.starts_with(bare) && sName.drop_front(bare.size()).starts_with("@@"))
+      return 2;
+    // x86 C++ non-member function: ?<bare>@@Y...
+    if (sName.starts_with("?") && sName.drop_front(1).starts_with(bare) &&
+        sName.drop_front(1 + bare.size()).starts_with("@@Y"))
+      return 3;
+    return -1;
+  };
+
+  for (Symbol *s : syms) {
+    int rank = getConvRank(s->getName());
+    if (rank < 0)
+      continue;
+    if (s->getDefined()) {
+      if (!bestDefined[rank])
+        bestDefined[rank] = s;
+    } else if (s->isLazy()) {
+      if (!bestLazy[rank])
+        bestLazy[rank] = s;
     } else {
-      return exact;
+      if (!bestOther[rank])
+        bestOther[rank] = s;
     }
   }
 
-  if (Symbol *s = searchMangled([](Symbol *sym) { return sym->isLazy(); }))
+  for (Symbol *s : bestDefined)
+    if (s)
+      return s;
+
+  if (Symbol *s = resolveExactFallback())
     return s;
-  return searchMangled([](Symbol *) { return true; });
+
+  for (Symbol *s : bestLazy)
+    if (s)
+      return s;
+
+  for (Symbol *s : bestOther)
+    if (s)
+      return s;
+
+  return nullptr;
 }
 
 bool SymbolTable::findUnderscoreMangle(StringRef sym) {
@@ -1149,9 +1171,13 @@ StringRef SymbolTable::mangleMaybe(Symbol *s) {
     return "";
 
   // If we find a similar mangled symbol, make this an alias to it and return
-  // its name.
+  // its name. Only mark as a synthetic mangle alias when creating a brand-new
+  // alias for a symbol not already weakly-aliased or referenced in a regular
+  // object, so genuine user .weak / /alternatename: symbols remain in PDB
+  // S_PUB32 publics (matching link.exe).
   Log(ctx) << unmangled->getName() << " aliased to " << mangled->getName();
-  unmangled->isMangleAlias = true;
+  if (!unmangled->weakAlias)
+    unmangled->isMangleAlias = true;
   unmangled->setWeakAlias(addUndefined(mangled->getName()));
   return mangled->getName();
 }

@@ -584,7 +584,9 @@ class VectorType;
                                  SelectionDAG &DAG,
                                  TLSModel::Model model) const;
     SDValue LowerGlobalTLSAddressDarwin(SDValue Op, SelectionDAG &DAG) const;
-    SDValue LowerGlobalTLSAddressWindows(SDValue Op, SelectionDAG &DAG) const;
+    std::pair<SDValue, SDValue>
+    LowerGlobalTLSAddressWindows(SDValue Chain, const GlobalValue *GV, SDLoc DL,
+                                 SelectionDAG &DAG, bool IsVolatile) const;
     SDValue LowerBR_JT(SDValue Op, SelectionDAG &DAG) const;
     SDValue LowerALUO(SDValue Op, SelectionDAG &DAG) const;
     SDValue LowerSELECT(SDValue Op, SelectionDAG &DAG) const;

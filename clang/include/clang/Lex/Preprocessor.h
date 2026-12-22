@@ -1244,6 +1244,16 @@ private:
   /// skipped.
   llvm::DenseMap<const char *, unsigned> RecordedSkippedRanges;
 
+  /// State for MSVC `#pragma warning(suppress: N)`.
+  bool HasMSWarningSuppressState = false;
+  bool HasActiveMSWarningSuppress = false;
+  SmallVector<diag::Group, 4> PendingMSWarningSuppressGroups;
+  FileID ActiveMSWarningSuppressFID;
+  unsigned ActiveMSWarningSuppressLine = 0;
+
+  void handleMSWarningSuppressToken(const Token &Tok);
+  void flushMSWarningSuppressIfLineChanged(SourceLocation Loc);
+
   void updateOutOfDateIdentifier(const IdentifierInfo &II) const;
 
 public:
@@ -3061,6 +3071,10 @@ public:
   void HandlePragmaModuleBuild(Token &Tok);
   void HandlePragmaHdrstop(Token &Tok);
   void HandlePragmaSetPPState(PragmaIntroducer Introducer, Token &Tok);
+  void queueMSWarningSuppress(diag::Group Group) {
+    PendingMSWarningSuppressGroups.push_back(Group);
+    HasMSWarningSuppressState = true;
+  }
   IdentifierInfo *ParsePragmaPushOrPopMacro(Token &Tok);
 
   /// Check whether this is a macro name that can be used as an argument to

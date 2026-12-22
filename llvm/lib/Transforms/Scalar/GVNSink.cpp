@@ -598,6 +598,11 @@ GVNSink::analyzeInstructionForSinking(LockstepReverseIterator<false> &LRI,
 
   DenseMap<uint32_t, unsigned> VNums;
   for (auto *I : Insts) {
+    if (const auto *II = dyn_cast<IntrinsicInst>(I);
+        II && II->getIntrinsicID() == Intrinsic::threadlocal_address &&
+        (II->getFunction()->isPresplitCoroutine() ||
+         II->getFunction()->hasFnAttribute("fiber-safe-tls")))
+      return std::nullopt;
     uint32_t N = VN.lookupOrAdd(I);
     LLVM_DEBUG(dbgs() << " VN=" << Twine::utohexstr(N) << " for" << *I << "\n");
     if (N == ~0U)

@@ -131,7 +131,8 @@ void DiagnosticsEngine::setClient(DiagnosticConsumer *client,
 }
 
 void DiagnosticsEngine::pushMappings(SourceLocation Loc) {
-  DiagStateOnPushStack.push_back(GetCurDiagState());
+  DiagStateOnPushStack.push_back(
+      SavedLineSuppressState ? SavedLineSuppressState : GetCurDiagState());
 }
 
 bool DiagnosticsEngine::popMappings(SourceLocation Loc) {
@@ -148,7 +149,7 @@ bool DiagnosticsEngine::popMappings(SourceLocation Loc) {
 
 void DiagnosticsEngine::ResetPragmas() {
   DiagStatesByLoc.clear(/*Soft=*/true);
-  SuppressedLineDiags.clear();
+  SavedLineSuppressState = nullptr;
 }
 
 void DiagnosticsEngine::Reset(bool soft /*=false*/) {
@@ -169,7 +170,7 @@ void DiagnosticsEngine::Reset(bool soft /*=false*/) {
     DiagStates.clear();
     DiagStatesByLoc.clear(false);
     DiagStateOnPushStack.clear();
-    SuppressedLineDiags.clear();
+    SavedLineSuppressState = nullptr;
 
     // Create a DiagState and DiagStatePoint representing diagnostic changes
     // through command-line.
@@ -196,6 +197,21 @@ void DiagnosticsEngine::DiagStateMap::appendFirst(DiagState *State) {
   assert(Files.empty() && "not first");
   FirstDiagState = CurDiagState = State;
   CurDiagStateLoc = SourceLocation();
+}
+
+bool DiagnosticsEngine::DiagStateMap::canAppend(SourceManager &SrcMgr,
+                                                SourceLocation Loc) const {
+  if (Loc.isInvalid())
+    return false;
+  FileIDAndOffset Decomp = SrcMgr.getDecomposedLoc(Loc);
+  unsigned Offset = Decomp.second;
+  for (File *F = getFile(SrcMgr, Decomp.first); F;
+       Offset = F->ParentOffset, F = F->Parent) {
+    if (!F->StateTransitions.empty() &&
+        F->StateTransitions.back().Offset > Offset)
+      return false;
+  }
+  return true;
 }
 
 void DiagnosticsEngine::DiagStateMap::append(SourceManager &SrcMgr,
@@ -636,32 +652,39 @@ bool DiagnosticsEngine::isSuppressedViaMapping(diag::kind DiagId,
                                                   getSourceManager());
 }
 
-void DiagnosticsEngine::suppressGroupAtLine(diag::Group Group, FileID FID,
-                                            unsigned Line) {
-  if (FID.isInvalid() || Line == 0)
+void DiagnosticsEngine::beginLineSuppress(ArrayRef<diag::Group> Groups,
+                                          SourceLocation Loc) {
+  if (Loc.isInvalid() || !SourceMgr || Groups.empty())
     return;
+  if (!DiagStatesByLoc.canAppend(*SourceMgr, Loc))
+    return;
+  if (!SavedLineSuppressState)
+    SavedLineSuppressState = GetCurDiagState();
+  // Always allocate a fresh DiagState so we never mutate SavedLineSuppressState
+  // in place if Loc == CurDiagStateLoc.
+  DiagStates.push_back(*GetCurDiagState());
+  PushDiagStatePoint(&DiagStates.back(), Loc);
   SmallVector<diag::kind, 64> GroupDiags;
-  if (Diags->getDiagnosticsInGroup(
-          diag::Flavor::WarningOrError,
-          DiagnosticIDs::getWarningOptionForGroup(Group), GroupDiags))
-    return;
-  auto &Vec = SuppressedLineDiags[{FID, Line}];
-  for (diag::kind D : GroupDiags)
-    if (!llvm::is_contained(Vec, static_cast<unsigned>(D)))
-      Vec.push_back(static_cast<unsigned>(D));
+  for (diag::Group Group : Groups) {
+    GroupDiags.clear();
+    if (!Diags->getDiagnosticsInGroup(
+            diag::Flavor::WarningOrError,
+            DiagnosticIDs::getWarningOptionForGroup(Group), GroupDiags)) {
+      for (diag::kind Diag : GroupDiags)
+        setSeverity(Diag, diag::Severity::Ignored, Loc);
+    }
+  }
 }
 
-bool DiagnosticsEngine::isSuppressedAtLine(diag::kind DiagId,
-                                           SourceLocation DiagLoc) const {
-  if (SuppressedLineDiags.empty() || !hasSourceManager() || DiagLoc.isInvalid())
-    return false;
-  const SourceManager &SM = getSourceManager();
-  auto [FID, Off] = SM.getDecomposedExpansionLoc(DiagLoc);
-  unsigned Line = SM.getLineNumber(FID, Off);
-  auto It = SuppressedLineDiags.find({FID, Line});
-  if (It == SuppressedLineDiags.end())
-    return false;
-  return llvm::is_contained(It->second, static_cast<unsigned>(DiagId));
+void DiagnosticsEngine::endLineSuppress(SourceLocation Loc) {
+  if (!SavedLineSuppressState || Loc.isInvalid() || !SourceMgr)
+    return;
+  DiagState *Restore = SavedLineSuppressState;
+  SavedLineSuppressState = nullptr;
+  if (!DiagStatesByLoc.canAppend(*SourceMgr, Loc))
+    return;
+  DiagStates.push_back(*Restore);
+  PushDiagStatePoint(&DiagStates.back(), Loc);
 }
 
 bool DiagnosticsEngine::hasDiagSuppressionMappingFor(diag::kind DiagId) const {

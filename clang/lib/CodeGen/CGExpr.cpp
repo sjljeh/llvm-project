@@ -3451,7 +3451,7 @@ CodeGenFunction::EmitLoadOfReference(LValue RefLVal,
       Load->setMetadata(llvm::LLVMContext::MD_nonnull,
                         llvm::MDNode::get(Ctx, {}));
     // Emit !align metadata
-    if (PTy->isObjectType()) {
+    if (PTy->isObjectType() && !CGM.getCodeGenOpts().RelaxedAlignment) {
       auto AlignVal = Align.getQuantity();
       if (AlignVal > 1) {
         Load->setMetadata(

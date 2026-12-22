@@ -2714,8 +2714,11 @@ static llvm::FunctionCallee getDynTlsOnDemandInitFn(CodeGenModule &CGM) {
 static void emitTlsGuardCheck(CodeGenFunction &CGF, llvm::GlobalValue *TlsGuard,
                               llvm::BasicBlock *DynInitBB,
                               llvm::BasicBlock *ContinueBB) {
+  llvm::Value *TlsGuardPtr = TlsGuard;
+  if (CGF.CGM.getCodeGenOpts().FiberSafeTLS)
+    TlsGuardPtr = CGF.Builder.CreateThreadLocalAddress(TlsGuardPtr);
   llvm::LoadInst *TlsGuardValue =
-      CGF.Builder.CreateLoad(Address(TlsGuard, CGF.Int8Ty, CharUnits::One()));
+      CGF.Builder.CreateLoad(Address(TlsGuardPtr, CGF.Int8Ty, CharUnits::One()));
   llvm::Value *CmpResult =
       CGF.Builder.CreateICmpEQ(TlsGuardValue, CGF.Builder.getInt8(0));
   CGF.Builder.CreateCondBr(CmpResult, DynInitBB, ContinueBB);
@@ -2760,6 +2763,8 @@ LValue MicrosoftCXXABI::EmitThreadLocalVarDeclLValue(CodeGenFunction &CGF,
   // Emit the variable just like any regular global variable.
 
   llvm::Value *V = CGF.CGM.GetAddrOfGlobalVar(VD);
+  if (CGF.CGM.getCodeGenOpts().FiberSafeTLS)
+    V = CGF.Builder.CreateThreadLocalAddress(V);
   llvm::Type *RealVarTy = CGF.getTypes().ConvertTypeForMem(VD->getType());
 
   CharUnits Alignment = CGF.getContext().getDeclAlign(VD);
@@ -2833,10 +2838,17 @@ struct ResetGuardBit final : EHScopeStack::Cleanup {
     // Reset the bit in the mask so that the static variable may be
     // reinitialized.
     CGBuilderTy &Builder = CGF.Builder;
-    llvm::LoadInst *LI = Builder.CreateLoad(Guard);
+    Address GuardAddr = Guard;
+    if (CGF.CGM.getCodeGenOpts().FiberSafeTLS) {
+      if (auto *GV = dyn_cast<llvm::GlobalValue>(Guard.getBasePointer());
+          GV && GV->isThreadLocal())
+        GuardAddr = Guard.withPointer(Builder.CreateThreadLocalAddress(GV),
+                                      KnownNonNull);
+    }
+    llvm::LoadInst *LI = Builder.CreateLoad(GuardAddr);
     llvm::ConstantInt *Mask =
         llvm::ConstantInt::getSigned(CGF.IntTy, ~(1ULL << GuardNum));
-    Builder.CreateStore(Builder.CreateAnd(LI, Mask), Guard);
+    Builder.CreateStore(Builder.CreateAnd(LI, Mask), GuardAddr);
   }
 };
 
@@ -2948,8 +2960,12 @@ void MicrosoftCXXABI::EmitGuardedInit(CodeGenFunction &CGF, const VarDecl &D,
     // }
 
     // Test our bit from the guard variable.
+    Address AccessGuardAddr = GuardAddr;
+    if (D.getTLSKind() && CGM.getCodeGenOpts().FiberSafeTLS)
+      AccessGuardAddr = AccessGuardAddr.withPointer(
+          Builder.CreateThreadLocalAddress(GuardVar), KnownNonNull);
     llvm::ConstantInt *Bit = llvm::ConstantInt::get(GuardTy, 1ULL << GuardNum);
-    llvm::LoadInst *LI = Builder.CreateLoad(GuardAddr);
+    llvm::LoadInst *LI = Builder.CreateLoad(AccessGuardAddr);
     llvm::Value *NeedsInit =
         Builder.CreateICmpEQ(Builder.CreateAnd(LI, Bit), Zero);
     llvm::BasicBlock *InitBlock = CGF.createBasicBlock("init");
@@ -2960,7 +2976,7 @@ void MicrosoftCXXABI::EmitGuardedInit(CodeGenFunction &CGF, const VarDecl &D,
     // Set our bit in the guard variable and emit the initializer and add a global
     // destructor if appropriate.
     CGF.EmitBlock(InitBlock);
-    Builder.CreateStore(Builder.CreateOr(LI, Bit), GuardAddr);
+    Builder.CreateStore(Builder.CreateOr(LI, Bit), AccessGuardAddr);
     CGF.EHStack.pushCleanup<ResetGuardBit>(EHCleanup, GuardAddr, GuardNum);
     CGF.EmitCXXGlobalVarDeclInit(D, GV, PerformInit);
     CGF.PopCleanupBlock();
@@ -2984,8 +3000,12 @@ void MicrosoftCXXABI::EmitGuardedInit(CodeGenFunction &CGF, const VarDecl &D,
     // This BasicBLock determines whether or not we have any work to do.
     llvm::LoadInst *FirstGuardLoad = Builder.CreateLoad(GuardAddr);
     FirstGuardLoad->setOrdering(llvm::AtomicOrdering::Unordered);
-    llvm::LoadInst *InitThreadEpoch =
-        Builder.CreateLoad(getInitThreadEpochPtr(CGM));
+    Address EpochAddr = getInitThreadEpochPtr(CGM);
+    if (CGM.getCodeGenOpts().FiberSafeTLS)
+      EpochAddr = EpochAddr.withPointer(
+          Builder.CreateThreadLocalAddress(EpochAddr.getBasePointer()),
+          KnownNonNull);
+    llvm::LoadInst *InitThreadEpoch = Builder.CreateLoad(EpochAddr);
     llvm::Value *IsUninitialized =
         Builder.CreateICmpSGT(FirstGuardLoad, InitThreadEpoch);
     llvm::BasicBlock *AttemptInitBlock = CGF.createBasicBlock("init.attempt");
@@ -4822,6 +4842,11 @@ bool MicrosoftCXXABI::isPermittedToBeHomogeneousAggregate(
         return false;
     }
   }
+  // MSVC __declspec(intrin_type) SIMD unions (e.g. __n64/__n128) that pass
+  // C++ special-member checks above are treated as atomic vector types even
+  // if their internal layout includes an anonymous sub-struct.
+  if (Triple.isAArch64() && RD->isUnion() && RD->hasAttr<MSIntrinsicTypeAttr>())
+    return true;
   if (!Compat23) {
     for (const FieldDecl *FD : RD->fields()) {
       if ((Triple.isARM() || Triple.isThumb() || Triple.isAArch64() ||

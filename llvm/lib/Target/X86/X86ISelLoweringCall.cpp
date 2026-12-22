@@ -1334,6 +1334,11 @@ bool X86TargetLowering::mayBeEmittedAsTailCall(const CallInst *CI) const {
   return true;
 }
 
+static bool isMSVCVarArgCC(CallingConv::ID CC, bool Is64Bit) {
+  return Is64Bit ? (CC == CallingConv::C || CC == CallingConv::Win64)
+                 : (CC == CallingConv::C);
+}
+
 SDValue X86TargetLowering::LowerMemArgument(
     SDValue Chain, CallingConv::ID CallConv,
     const SmallVectorImpl<ISD::InputArg> &Ins, const SDLoc &dl,
@@ -1342,7 +1347,8 @@ SDValue X86TargetLowering::LowerMemArgument(
   // Create the nodes corresponding to a load from this parameter slot.
   ISD::ArgFlagsTy Flags = Ins[i].Flags;
   bool IsMSVarArg = DAG.getMachineFunction().getFunction().isVarArg() &&
-                    Subtarget.isTargetWindowsMSVC();
+                    Subtarget.isTargetWindowsMSVC() &&
+                    isMSVCVarArgCC(CallConv, Subtarget.is64Bit());
   bool AlwaysUseMutable =
       shouldGuaranteeTCO(CallConv,
                          DAG.getTarget().Options.GuaranteedTailCallOpt) ||
@@ -1563,7 +1569,8 @@ void VarArgsLoweringHelper::createVarArgAreaAndStoreRegisters(
   // can skip this if there are no va_start calls.
   if (is64Bit() || (CallConv != CallingConv::X86_FastCall &&
                     CallConv != CallingConv::X86_ThisCall)) {
-    bool IsMSVC = Subtarget.isTargetWindowsMSVC();
+    bool IsMSVC =
+        Subtarget.isTargetWindowsMSVC() && isMSVCVarArgCC(CallConv, is64Bit());
     FuncInfo->setVarArgsFrameIndex(FrameInfo.CreateFixedObject(
         1, StackSize, /*IsImmutable=*/!IsMSVC, /*isAliased=*/IsMSVC));
   }
@@ -1585,9 +1592,11 @@ void VarArgsLoweringHelper::createVarArgAreaAndStoreRegisters(
       // Get to the caller-allocated home save location.  Add 8 to account
       // for the return address.
       int HomeOffset = FrameLowering.getOffsetOfLocalArea() + 8;
+      bool IsMSVC = Subtarget.isTargetWindowsMSVC() &&
+                    isMSVCVarArgCC(CallConv, /*Is64Bit=*/true);
       FuncInfo->setRegSaveFrameIndex(FrameInfo.CreateFixedObject(
           1, NumIntRegs * 8 + HomeOffset, /*IsImmutable=*/false,
-          /*isAliased=*/true));
+          /*isAliased=*/IsMSVC));
       // Fixup to set vararg frame on shadow area (4 x i64).
       if (NumIntRegs < 4)
         FuncInfo->setVarArgsFrameIndex(FuncInfo->getRegSaveFrameIndex());
@@ -1782,7 +1791,8 @@ SDValue X86TargetLowering::LowerFormalArguments(
 
   SDValue ArgValue;
   SmallVector<SDValue, 8> MemArgChains;
-  bool TrackMemArgChains = IsVarArg && Subtarget.isTargetWindowsMSVC();
+  bool TrackMemArgChains = IsVarArg && Subtarget.isTargetWindowsMSVC() &&
+                           isMSVCVarArgCC(CallConv, Is64Bit);
   for (unsigned I = 0, InsIndex = 0, E = ArgLocs.size(); I != E;
        ++I, ++InsIndex) {
     assert(InsIndex < Ins.size() && "Invalid Ins index");

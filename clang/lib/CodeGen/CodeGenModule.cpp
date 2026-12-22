@@ -1248,6 +1248,69 @@ CodeGenModule::StackProtectorAttribute(const Decl *D) const {
   return std::nullopt;
 }
 
+static void updateCOFFSectionFlagsAttribute(const ASTContext &Context,
+                                            llvm::GlobalObject *GO,
+                                            StringRef SectionName,
+                                            bool AllowSEHHelperBaseFallback,
+                                            bool UpdateConstantness) {
+  auto It = Context.SectionInfos.find(SectionName);
+  if (It == Context.SectionInfos.end() && AllowSEHHelperBaseFallback &&
+      isa<llvm::Function>(GO) && SectionName.ends_with("$x")) {
+    StringRef BaseSec = SectionName.split('$').first;
+    if (!BaseSec.empty())
+      It = Context.SectionInfos.find(BaseSec);
+  }
+  if (It == Context.SectionInfos.end())
+    return;
+  unsigned SectionFlags = It->second.SectionFlags;
+  unsigned COFFFlags = 0;
+  if (SectionFlags & ASTContext::PSF_Execute)
+    COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_EXECUTE;
+  if (SectionFlags & ASTContext::PSF_Shared)
+    COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_SHARED;
+  if (SectionFlags & ASTContext::PSF_Discard)
+    COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_DISCARDABLE;
+  if (SectionFlags & ASTContext::PSF_NoPage)
+    COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_NOT_PAGED;
+  if (SectionFlags & ASTContext::PSF_NoCache)
+    COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_NOT_CACHED;
+  if (SectionFlags & ASTContext::PSF_Remove)
+    COFFFlags |= llvm::COFF::IMAGE_SCN_LNK_REMOVE;
+  if (auto *GV = dyn_cast<llvm::GlobalVariable>(GO)) {
+    if (UpdateConstantness) {
+      if ((SectionFlags & ASTContext::PSF_Write) == 0)
+        GV->setConstant(true);
+      else if (!(SectionFlags & ASTContext::PSF_Implicit))
+        GV->setConstant(false);
+    }
+    if ((SectionFlags & ASTContext::PSF_Implicit) &&
+        (SectionFlags & ASTContext::PSF_Execute))
+      COFFFlags |= llvm::COFF::IMAGE_SCN_CNT_CODE;
+    if ((SectionFlags & ASTContext::PSF_ZeroInit) && !GV->isConstant() &&
+        GV->hasInitializer() && GV->getInitializer()->isNullValue())
+      COFFFlags |= llvm::COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA;
+    if (COFFFlags) {
+      GV->addAttribute("coff-section-flags", llvm::utostr(COFFFlags));
+    } else if (GV->hasAttribute("coff-section-flags")) {
+      llvm::AttrBuilder AB(GV->getContext(), GV->getAttributes());
+      AB.removeAttribute("coff-section-flags");
+      GV->setAttributes(llvm::AttributeSet::get(GV->getContext(), AB));
+    }
+  } else if (auto *F = dyn_cast<llvm::Function>(GO)) {
+    // Functions already receive IMAGE_SCN_MEM_EXECUTE from SectionKind::Text.
+    COFFFlags &= ~llvm::COFF::IMAGE_SCN_MEM_EXECUTE;
+    // In MSVC, explicit #pragma section(...) emits IMAGE_SCN_CNT_INITIALIZED_DATA
+    // even for functions, matching data globals placed in the same explicit
+    // section (e.g. WDK INIT) without LNK4078 section attribute mismatches.
+    if (!(SectionFlags & ASTContext::PSF_Implicit))
+      COFFFlags |= llvm::COFF::IMAGE_SCN_CNT_INITIALIZED_DATA;
+    if (COFFFlags)
+      F->addFnAttr("coff-section-flags", llvm::utostr(COFFFlags));
+    else if (F->hasFnAttribute("coff-section-flags"))
+      F->removeFnAttr("coff-section-flags");
+  }
+}
+
 void CodeGenModule::Release() {
   Module *Primary = getContext().getCurrentNamedModule();
   if (CXX20ModuleInits && Primary && !Primary->isHeaderLikeModule())
@@ -1306,55 +1369,16 @@ void CodeGenModule::Release() {
     return L.LexOrder < R.LexOrder;
   });
   if (getTriple().isOSBinFormatCOFF() && !Context.SectionInfos.empty()) {
-    auto RefreshCOFFSectionFlags = [&](llvm::GlobalObject *GO) {
-      StringRef SecName = GO->getSection();
-      auto It = Context.SectionInfos.find(SecName);
-      if (It == Context.SectionInfos.end()) {
-        StringRef BaseSec = SecName.split('$').first;
-        if (BaseSec != SecName)
-          It = Context.SectionInfos.find(BaseSec);
-      }
-      if (It == Context.SectionInfos.end())
-        return;
-      unsigned SectionFlags = It->second.SectionFlags;
-      unsigned COFFFlags = 0;
-      if (SectionFlags & ASTContext::PSF_Execute)
-        COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_EXECUTE;
-      if (SectionFlags & ASTContext::PSF_Shared)
-        COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_SHARED;
-      if (SectionFlags & ASTContext::PSF_Discard)
-        COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_DISCARDABLE;
-      if (SectionFlags & ASTContext::PSF_NoPage)
-        COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_NOT_PAGED;
-      if (SectionFlags & ASTContext::PSF_NoCache)
-        COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_NOT_CACHED;
-      if (SectionFlags & ASTContext::PSF_Remove)
-        COFFFlags |= llvm::COFF::IMAGE_SCN_LNK_REMOVE;
-      if (auto *GV = dyn_cast<llvm::GlobalVariable>(GO)) {
-        if ((SectionFlags & ASTContext::PSF_Write) == 0)
-          GV->setConstant(true);
-        else if (!(SectionFlags & ASTContext::PSF_Implicit))
-          GV->setConstant(false);
-        if ((SectionFlags & ASTContext::PSF_Implicit) &&
-            (SectionFlags & ASTContext::PSF_Execute))
-          COFFFlags |= llvm::COFF::IMAGE_SCN_CNT_CODE;
-        if ((SectionFlags & ASTContext::PSF_ZeroInit) && !GV->isConstant() &&
-            GV->hasInitializer() && GV->getInitializer()->isNullValue())
-          COFFFlags |= llvm::COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA;
-        if (COFFFlags)
-          GV->addAttribute("coff-section-flags", llvm::utostr(COFFFlags));
-      } else if (auto *F = dyn_cast<llvm::Function>(GO)) {
-        COFFFlags &= ~llvm::COFF::IMAGE_SCN_MEM_EXECUTE;
-        if (COFFFlags)
-          F->addFnAttr("coff-section-flags", llvm::utostr(COFFFlags));
-      }
-    };
     for (llvm::Function &F : TheModule)
       if (!F.isDeclaration() && F.hasSection())
-        RefreshCOFFSectionFlags(&F);
+        updateCOFFSectionFlagsAttribute(Context, &F, F.getSection(),
+                                        /*AllowSEHHelperBaseFallback=*/true,
+                                        /*UpdateConstantness=*/false);
     for (llvm::GlobalVariable &GV : TheModule.globals())
       if (!GV.isDeclaration() && GV.hasSection())
-        RefreshCOFFSectionFlags(&GV);
+        updateCOFFSectionFlagsAttribute(Context, &GV, GV.getSection(),
+                                        /*AllowSEHHelperBaseFallback=*/false,
+                                        /*UpdateConstantness=*/true);
   }
 
   EmitCtorList(GlobalCtors, "llvm.global_ctors");
@@ -3331,8 +3355,10 @@ void CodeGenModule::SetLLVMFunctionAttributesForDefinition(GlobalDecl GD,
           StackProtectorAttribute(D)) {
     B.addAttribute(*Attr);
   } else if (D) {
-    if (const auto *NSPA = D->getAttr<NoStackProtectorAttr>();
-        NSPA && NSPA->isDeclspecAttribute())
+    if (llvm::any_of(D->specific_attrs<NoStackProtectorAttr>(),
+                     [](const NoStackProtectorAttr *NSPA) {
+                       return NSPA->isDeclspecAttribute();
+                     }))
       B.addAttribute("safebuffers");
   }
 
@@ -3360,6 +3386,13 @@ void CodeGenModule::SetLLVMFunctionAttributesForDefinition(GlobalDecl GD,
       B.addAttribute("aarch64_new_za");
     if (Attr->isNewZT0())
       B.addAttribute("aarch64_new_zt0");
+  }
+
+  for (const auto *Attr : D->specific_attrs<CFGuardAttr>()) {
+    if (Attr->getGuard() == CFGuardAttr::GuardArg::suppress) {
+      B.addAttribute("guard_suppress");
+      break;
+    }
   }
 
   // Track whether we need to add the optnone LLVM attribute,
@@ -3768,41 +3801,16 @@ bool CodeGenModule::GetCPUAndFeaturesAttributes(GlobalDecl GD,
   return AddedAttr;
 }
 
-static void setCOFFSectionFlagsAttribute(const ASTContext &Context,
-                                         llvm::GlobalObject *GO,
-                                         StringRef SectionName) {
-  auto It = Context.SectionInfos.find(SectionName);
-  if (It == Context.SectionInfos.end())
-    return;
-  unsigned SectionFlags = It->second.SectionFlags;
-  unsigned COFFFlags = 0;
-  if (SectionFlags & ASTContext::PSF_Execute)
-    COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_EXECUTE;
-  if (SectionFlags & ASTContext::PSF_Shared)
-    COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_SHARED;
-  if (SectionFlags & ASTContext::PSF_Discard)
-    COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_DISCARDABLE;
-  if (SectionFlags & ASTContext::PSF_NoPage)
-    COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_NOT_PAGED;
-  if (SectionFlags & ASTContext::PSF_NoCache)
-    COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_NOT_CACHED;
-  if (SectionFlags & ASTContext::PSF_Remove)
-    COFFFlags |= llvm::COFF::IMAGE_SCN_LNK_REMOVE;
-  if (auto *GV = dyn_cast<llvm::GlobalVariable>(GO)) {
-    if ((SectionFlags & ASTContext::PSF_Implicit) &&
-        (SectionFlags & ASTContext::PSF_Execute))
-      COFFFlags |= llvm::COFF::IMAGE_SCN_CNT_CODE;
-    if ((SectionFlags & ASTContext::PSF_ZeroInit) && !GV->isConstant() &&
-        GV->hasInitializer() && GV->getInitializer()->isNullValue())
-      COFFFlags |= llvm::COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA;
-    if (COFFFlags)
-      GV->addAttribute("coff-section-flags", llvm::utostr(COFFFlags));
-  } else if (auto *F = dyn_cast<llvm::Function>(GO)) {
-    // Functions already receive IMAGE_SCN_MEM_EXECUTE from SectionKind::Text.
-    COFFFlags &= ~llvm::COFF::IMAGE_SCN_MEM_EXECUTE;
-    if (COFFFlags)
-      F->addFnAttr("coff-section-flags", llvm::utostr(COFFFlags));
-  }
+StringRef CodeGenModule::getFunctionSection(const Decl *D) const {
+  if (!D)
+    return StringRef();
+  if (const auto *CSA = D->getAttr<CodeSegAttr>())
+    return CSA->getName();
+  if (const auto *SA = D->getAttr<SectionAttr>())
+    return SA->getName();
+  if (const auto *TSA = D->getAttr<PragmaClangTextSectionAttr>())
+    return TSA->getName();
+  return StringRef();
 }
 
 void CodeGenModule::setNonAliasAttributes(GlobalDecl GD,
@@ -3855,11 +3863,15 @@ void CodeGenModule::setSectionAndTargetAttributes(GlobalDecl GD,
     if (const auto *CSA = D->getAttr<CodeSegAttr>()) {
       GO->setSection(CSA->getName());
       if (getTriple().isOSBinFormatCOFF() && isa<llvm::Function>(GO))
-        setCOFFSectionFlagsAttribute(Context, GO, CSA->getName());
+        updateCOFFSectionFlagsAttribute(Context, GO, CSA->getName(),
+                                        /*AllowSEHHelperBaseFallback=*/false,
+                                        /*UpdateConstantness=*/false);
     } else if (const auto *SA = D->getAttr<SectionAttr>()) {
       GO->setSection(SA->getName());
       if (getTriple().isOSBinFormatCOFF() && isa<llvm::Function>(GO))
-        setCOFFSectionFlagsAttribute(Context, GO, SA->getName());
+        updateCOFFSectionFlagsAttribute(Context, GO, SA->getName(),
+                                        /*AllowSEHHelperBaseFallback=*/false,
+                                        /*UpdateConstantness=*/false);
     }
   }
 
@@ -4061,11 +4073,15 @@ void CodeGenModule::SetFunctionAttributes(GlobalDecl GD, llvm::Function *F,
   if (const auto *CSA = FD->getAttr<CodeSegAttr>()) {
     F->setSection(CSA->getName());
     if (getTriple().isOSBinFormatCOFF())
-      setCOFFSectionFlagsAttribute(Context, F, CSA->getName());
+      updateCOFFSectionFlagsAttribute(Context, F, CSA->getName(),
+                                      /*AllowSEHHelperBaseFallback=*/false,
+                                      /*UpdateConstantness=*/false);
   } else if (const auto *SA = FD->getAttr<SectionAttr>()) {
     F->setSection(SA->getName());
     if (getTriple().isOSBinFormatCOFF())
-      setCOFFSectionFlagsAttribute(Context, F, SA->getName());
+      updateCOFFSectionFlagsAttribute(Context, F, SA->getName(),
+                                      /*AllowSEHHelperBaseFallback=*/false,
+                                      /*UpdateConstantness=*/false);
   }
 
   if (const auto *EA = FD->getAttr<ErrorAttr>()) {
@@ -7041,7 +7057,9 @@ void CodeGenModule::EmitGlobalVarDefinition(const VarDecl *D,
       GV->setConstant(true);
     }
     if (getTriple().isOSBinFormatCOFF())
-      setCOFFSectionFlagsAttribute(Context, GV, SA->getName());
+      updateCOFFSectionFlagsAttribute(Context, GV, SA->getName(),
+                                      /*AllowSEHHelperBaseFallback=*/false,
+                                      /*UpdateConstantness=*/false);
   }
 
   CharUnits AlignVal = getContext().getDeclAlign(D);

@@ -1318,9 +1318,19 @@ def extloadv16f16 : PatFrag<(ops node:$ptr), (extloadvf16 node:$ptr)>;
 class alignedstore_frag<int Alignment>
     : PatFrags<(ops node:$val, node:$ptr),
                [(store node:$val, node:$ptr),
-                (atomic_store node:$val, node:$ptr)]> {
+                (atomic_store node:$val, node:$ptr)], [{
+  if (auto *St = dyn_cast<StoreSDNode>(N)) {
+    if (CurDAG->getMachineFunction().getFunction().hasRelaxedAlignment() &&
+        !isa<FrameIndexSDNode>(St->getBasePtr()))
+      return false;
+  }
+  return true;
+}]> {
   let IsStore = true;
   let MinAlignment = Alignment;
+  let GISelPredicateCode = [{
+    return !MI.getMF()->getFunction().hasRelaxedAlignment();
+  }];
 }
 def alignedstore128 : alignedstore_frag<16>;
 def alignedstore256 : alignedstore_frag<32>;
@@ -1328,9 +1338,16 @@ def alignedstore512 : alignedstore_frag<64>;
 
 // Like 'load', but always requires vector size alignment.
 class alignedload_frag<int Alignment>
-    : PatFrag<(ops node:$ptr), (load node:$ptr)> {
+    : PatFrag<(ops node:$ptr), (load node:$ptr), [{
+  auto *Ld = cast<LoadSDNode>(N);
+  return !CurDAG->getMachineFunction().getFunction().hasRelaxedAlignment() ||
+         isa<FrameIndexSDNode>(Ld->getBasePtr());
+}]> {
   let IsLoad = true;
   let MinAlignment = Alignment;
+  let GISelPredicateCode = [{
+    return !MI.getMF()->getFunction().hasRelaxedAlignment();
+  }];
 }
 def alignedload128 : alignedload_frag<16>;
 def alignedload256 : alignedload_frag<32>;

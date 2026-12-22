@@ -3759,14 +3759,8 @@ bool FunctionDecl::isGlobal() const {
   if (const auto *Method = dyn_cast<CXXMethodDecl>(this))
     return Method->isStatic();
 
-  if (getCanonicalDecl()->getStorageClass() == SC_Static)
+  if (hasStaticStorageClass(this, getASTContext()))
     return false;
-
-  if (getASTContext().getLangOpts().MicrosoftExt) {
-    for (const FunctionDecl *Prev = this; Prev; Prev = Prev->getPreviousDecl())
-      if (Prev->getStorageClass() == SC_Static)
-        return false;
-  }
 
   for (const DeclContext *DC = getDeclContext();
        DC->isNamespace();

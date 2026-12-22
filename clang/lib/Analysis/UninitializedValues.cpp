@@ -15,6 +15,7 @@
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclBase.h"
 #include "clang/AST/Expr.h"
+#include "clang/AST/ExprCXX.h"
 #include "clang/AST/OperationKinds.h"
 #include "clang/AST/Stmt.h"
 #include "clang/AST/StmtCXX.h"
@@ -32,6 +33,7 @@
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringSwitch.h"
 #include <algorithm>
 #include <cassert>
 #include <optional>
@@ -444,19 +446,37 @@ void ClassifyRefs::ignoreRefs(const Stmt *S) {
   }
 }
 
-static bool isMSVCScalarLaneMergeIntrinsic(const CallExpr *CE) {
+const DeclRefExpr *clang::getMSVCScalarLaneMergeArg0Ref(const CallExpr *CE) {
   if (CE->getNumArgs() != 2)
-    return false;
+    return nullptr;
   const FunctionDecl *FD = CE->getDirectCallee();
-  if (!FD)
-    return false;
+  if (!FD || !FD->getDeclContext()->getRedeclContext()->isTranslationUnit())
+    return nullptr;
   const IdentifierInfo *II = FD->getIdentifier();
   if (!II)
-    return false;
-  StringRef Name = II->getName();
-  return Name == "_mm_cvtss_sd" || Name == "_mm_cvtsd_ss" ||
-         Name == "_mm_cvtsi32_sd" || Name == "_mm_cvtsi32_ss" ||
-         Name == "_mm_move_ss";
+    return nullptr;
+  QualType Arg0Ty = CE->getArg(0)->getType().getCanonicalType();
+  bool IsSIMDType = Arg0Ty->isVectorType();
+  if (!IsSIMDType) {
+    if (const auto *RD = Arg0Ty->getAsRecordDecl())
+      IsSIMDType = RD->hasAttr<MSIntrinsicTypeAttr>();
+  }
+  if (!IsSIMDType)
+    return nullptr;
+  bool IsMergeIntrinsic =
+      llvm::StringSwitch<bool>(II->getName())
+          .Cases({"_mm_cvtss_sd", "_mm_cvtsd_ss", "_mm_cvtsi32_sd",
+                  "_mm_cvtsi32_ss", "_mm_move_ss", "_mm_cvt_si2ss"},
+                 true)
+          .Default(false);
+  if (!IsMergeIntrinsic)
+    return nullptr;
+  const Expr *Arg0 = CE->getArg(0)->IgnoreParenImpCasts();
+  if (const auto *CCE = dyn_cast<CXXConstructExpr>(Arg0);
+      CCE && CCE->getNumArgs() == 1 &&
+      CCE->getConstructor()->isCopyOrMoveConstructor())
+    Arg0 = CCE->getArg(0)->IgnoreParenImpCasts();
+  return dyn_cast<DeclRefExpr>(Arg0);
 }
 
 void ClassifyRefs::ignoreDiscardedVarExprStmts(const Stmt *Body) {
@@ -465,7 +485,8 @@ void ClassifyRefs::ignoreDiscardedVarExprStmts(const Stmt *Body) {
   auto checkDiscardedStmt = [&](const Stmt *Child) {
     if (const auto *E = dyn_cast_or_null<Expr>(Child)) {
       if (const auto *DRE = dyn_cast<DeclRefExpr>(E->IgnoreParenCasts()))
-        classify(DRE, Ignore);
+        if (!DRE->getDecl()->getType().isVolatileQualified())
+          classify(DRE, Ignore);
     }
   };
   SmallVector<const Stmt *, 16> Worklist = {Body};
@@ -566,11 +587,12 @@ void ClassifyRefs::VisitCallExpr(const CallExpr *CE) {
   }
 
   // In MSVC, two-operand SSE scalar lane-merge intrinsics overwrite the low
-  // lane of arg 0 and do not emit C4700 when arg 0 is uninitialized (arg 1 is
-  // still checked normally).
-  if (DC->getParentASTContext().getLangOpts().MSVCCompat &&
-      isMSVCScalarLaneMergeIntrinsic(CE))
-    ignoreRefs(CE->getArg(0));
+  // lane of arg 0 and do not emit C4700 when arg 0 is directly an uninitialized
+  // variable (nested subexpressions in arg 0 and arg 1 are still checked).
+  if (DC->getParentASTContext().getLangOpts().MSVCCompat) {
+    if (const auto *DRE = getMSVCScalarLaneMergeArg0Ref(CE))
+      classify(DRE, Ignore);
+  }
 
   // Classify arguments to std::move as used.
   if (CE->isCallToStdMove()) {
@@ -617,6 +639,11 @@ void ClassifyRefs::VisitCastExpr(const CastExpr *CE) {
 
 namespace {
 
+using SEHTryPredMap =
+    llvm::DenseMap<const CFGBlock *, llvm::SmallVector<const CFGBlock *, 4>>;
+using SEHTrySuccMap =
+    llvm::DenseMap<const CFGBlock *, llvm::SmallVector<const CFGBlock *, 2>>;
+
 class TransferFunctions : public ConstStmtVisitor<TransferFunctions> {
   CFGBlockValues &vals;
   const CFG &cfg;
@@ -625,15 +652,20 @@ class TransferFunctions : public ConstStmtVisitor<TransferFunctions> {
   const ClassifyRefs &classification;
   ObjCNoReturn objCNoRet;
   UninitVariablesHandler &handler;
+  const SEHTryPredMap &sehTryVirtualPreds;
+  const SEHTrySuccMap &sehTryDispatchTargets;
 
 public:
   TransferFunctions(CFGBlockValues &vals, const CFG &cfg,
                     const CFGBlock *block, AnalysisDeclContext &ac,
                     const ClassifyRefs &classification,
-                    UninitVariablesHandler &handler)
+                    UninitVariablesHandler &handler,
+                    const SEHTryPredMap &sehTryVirtualPreds,
+                    const SEHTrySuccMap &sehTryDispatchTargets)
       : vals(vals), cfg(cfg), block(block), ac(ac),
         classification(classification), objCNoRet(ac.getASTContext()),
-        handler(handler) {}
+        handler(handler), sehTryVirtualPreds(sehTryVirtualPreds),
+        sehTryDispatchTargets(sehTryDispatchTargets) {}
 
   void reportUse(const Expr *ex, const VarDecl *vd);
   void reportConstRefUse(const Expr *ex, const VarDecl *vd);
@@ -716,7 +748,12 @@ public:
     // Specify that we've already visited all successors of the starting block.
     // This has the dual purpose of ensuring we never add it to the queue, and
     // of marking it as not being a candidate element of the frontier.
-    SuccsVisited[block->getBlockID()] = block->succ_size();
+    auto virtualSuccCount = [&](const CFGBlock *Pred) -> unsigned {
+      auto It = sehTryDispatchTargets.find(Pred);
+      return It == sehTryDispatchTargets.end() ? 0 : It->second.size();
+    };
+    SuccsVisited[block->getBlockID()] =
+        block->succ_size() + virtualSuccCount(block);
     while (!Queue.empty()) {
       const CFGBlock *B = Queue.pop_back_val();
 
@@ -724,16 +761,14 @@ public:
       if (B == &cfg.getEntry())
         Use.setUninitAfterCall();
 
-      for (CFGBlock::const_pred_iterator I = B->pred_begin(), E = B->pred_end();
-           I != E; ++I) {
-        const CFGBlock *Pred = *I;
+      auto visitPred = [&](const CFGBlock *Pred) {
         if (!Pred)
-          continue;
+          return;
 
         Value AtPredExit = vals.getValue(Pred, vd);
         if (AtPredExit == Initialized)
           // This block initializes the variable.
-          continue;
+          return;
         if (AtPredExit == MayUninitialized &&
             vals.getValue(B, vd) == Uninitialized) {
           // This block declares the variable (uninitialized), and is reachable
@@ -742,7 +777,7 @@ public:
           // this code is intended to be reachable) so give a diagnostic here
           // and go no further down this path.
           Use.setUninitAfterDecl();
-          continue;
+          return;
         }
 
         unsigned &SV = SuccsVisited[Pred->getBlockID()];
@@ -756,11 +791,18 @@ public:
               ++SV;
         }
 
-        if (++SV == Pred->succ_size())
+        if (++SV == Pred->succ_size() + virtualSuccCount(Pred))
           // All paths from this block lead to the use and don't initialize the
           // variable.
           Queue.push_back(Pred);
-      }
+      };
+
+      for (CFGBlock::const_pred_iterator I = B->pred_begin(), E = B->pred_end();
+           I != E; ++I)
+        visitPred(*I);
+      if (auto It = sehTryVirtualPreds.find(B); It != sehTryVirtualPreds.end())
+        for (const CFGBlock *Pred : It->second)
+          visitPred(Pred);
     }
 
     // Scan the frontier, looking for blocks where the variable was
@@ -992,15 +1034,13 @@ void TransferFunctions::VisitObjCMessageExpr(const ObjCMessageExpr *ME) {
 // High-level "driver" logic for uninitialized values analysis.
 //====------------------------------------------------------------------------//
 
-using SEHTryPredMap =
-    llvm::DenseMap<const CFGBlock *, llvm::SmallVector<const CFGBlock *, 4>>;
-
 static bool runOnBlock(const CFGBlock *block, const CFG &cfg,
                        AnalysisDeclContext &ac, CFGBlockValues &vals,
                        const ClassifyRefs &classification,
                        llvm::BitVector &wasAnalyzed,
                        UninitVariablesHandler &handler,
-                       const SEHTryPredMap &sehTryVirtualPreds) {
+                       const SEHTryPredMap &sehTryVirtualPreds,
+                       const SEHTrySuccMap &sehTryDispatchTargets) {
   wasAnalyzed[block->getBlockID()] = true;
   vals.resetScratch();
   // Merge in values of predecessor blocks.
@@ -1025,7 +1065,8 @@ static bool runOnBlock(const CFGBlock *block, const CFG &cfg,
     }
   }
   // Apply the transfer function.
-  TransferFunctions tf(vals, cfg, block, ac, classification, handler);
+  TransferFunctions tf(vals, cfg, block, ac, classification, handler,
+                       sehTryVirtualPreds, sehTryDispatchTargets);
   for (const auto &I : *block) {
     if (std::optional<CFGStmt> cs = I.getAs<CFGStmt>())
       tf.Visit(const_cast<Stmt *>(cs->getStmt()));
@@ -1107,65 +1148,118 @@ void clang::runUninitializedVariablesAnalysis(
   // those implicit edges for uninitialized-variable dataflow without altering
   // the underlying CFG topology.
   SEHTryPredMap sehTryVirtualPreds;
-  llvm::DenseMap<const CFGBlock *, llvm::SmallVector<const CFGBlock *, 2>>
-      sehTryDispatchTargets;
-  for (const CFGBlock *TB : cfg.try_blocks()) {
-    if (!TB->pred_empty())
-      continue;
-    const auto *TS = dyn_cast_or_null<SEHTryStmt>(TB->getTerminatorStmt());
-    if (!TS || !TS->getTryBlock())
-      continue;
-
-    llvm::SmallPtrSet<const Stmt *, 32> TryStmts;
-    SmallVector<const Stmt *, 16> StmtWL = {TS->getTryBlock()};
-    while (!StmtWL.empty()) {
-      const Stmt *S = StmtWL.pop_back_val();
-      if (!S)
+  SEHTrySuccMap sehTryDispatchTargets;
+  if (!ac.getAddEHEdges()) {
+    llvm::DenseMap<const SEHTryStmt *, const CFGBlock *> SEHTryToTB;
+    llvm::SmallVector<const CFGBlock *, 4> SEHTryBlocks;
+    for (const CFGBlock *TB : cfg.try_blocks()) {
+      const auto *TS = dyn_cast_or_null<SEHTryStmt>(TB->getTerminatorStmt());
+      if (!TS || !TS->getTryBlock())
         continue;
-      TryStmts.insert(S);
-      llvm::append_range(StmtWL, S->children());
+      SEHTryToTB[TS] = TB;
+      SEHTryBlocks.push_back(TB);
     }
 
-    llvm::SmallPtrSet<const CFGBlock *, 8> TryBodyBlocks;
-    for (const CFGBlock *B : cfg) {
-      if (B == TB)
-        continue;
-      if (const Stmt *Term = B->getTerminatorStmt();
-          Term && isa<SEHTryStmt>(Term))
-        continue;
-      bool InTry = false;
-      if (const Stmt *Term = B->getTerminatorStmt();
-          Term && TryStmts.contains(Term))
-        InTry = true;
-      if (!InTry) {
-        for (const auto &Elem : *B) {
-          if (std::optional<CFGStmt> CS = Elem.getAs<CFGStmt>()) {
-            if (TryStmts.contains(CS->getStmt())) {
-              InTry = true;
-              break;
+    if (!SEHTryBlocks.empty() && ac.getBody()) {
+      // Single top-down AST walk to map each statement inside a __try body to
+      // its innermost enclosing SEH __try dispatch block and record nesting.
+      llvm::DenseMap<const Stmt *, const CFGBlock *> StmtToInnermostTB;
+      llvm::DenseMap<const CFGBlock *, const CFGBlock *> EnclosingTB;
+      llvm::DenseMap<const CFGBlock *, const Stmt *> PrevSiblingForEmptyTry;
+
+      struct WalkFrame {
+        const Stmt *S;
+        const CFGBlock *CurTB;
+      };
+      SmallVector<WalkFrame, 32> Stack;
+      Stack.push_back({ac.getBody(), nullptr});
+      while (!Stack.empty()) {
+        auto [S, CurTB] = Stack.pop_back_val();
+        if (!S)
+          continue;
+        if (CurTB)
+          StmtToInnermostTB[S] = CurTB;
+        if (const auto *TS = dyn_cast<SEHTryStmt>(S)) {
+          const CFGBlock *ThisTB = SEHTryToTB.lookup(TS);
+          if (ThisTB && CurTB)
+            EnclosingTB[ThisTB] = CurTB;
+          if (TS->getHandler())
+            Stack.push_back({TS->getHandler(), CurTB});
+          if (TS->getTryBlock())
+            Stack.push_back({TS->getTryBlock(), ThisTB ? ThisTB : CurTB});
+          continue;
+        }
+        if (const auto *CS = dyn_cast<CompoundStmt>(S)) {
+          const Stmt *PrevSub = nullptr;
+          for (const Stmt *Sub : CS->body()) {
+            if (const auto *TS = dyn_cast<SEHTryStmt>(Sub)) {
+              if (const CFGBlock *ThisTB = SEHTryToTB.lookup(TS);
+                  ThisTB && TS->getTryBlock() &&
+                  TS->getTryBlock()->body_empty())
+                PrevSiblingForEmptyTry[ThisTB] = PrevSub;
             }
+            PrevSub = Sub;
           }
         }
+        for (const Stmt *Child : S->children())
+          Stack.push_back({Child, CurTB});
       }
-      if (InTry)
-        TryBodyBlocks.insert(B);
-    }
 
-    auto &VPreds = sehTryVirtualPreds[TB];
-    llvm::SmallPtrSet<const CFGBlock *, 8> SeenPreds;
-    auto addVPred = [&](const CFGBlock *P) {
-      if (P && SeenPreds.insert(P).second) {
-        VPreds.push_back(P);
-        sehTryDispatchTargets[P].push_back(TB);
+      // Single pass over the CFG to bucket blocks by enclosing __try dispatch
+      // blocks and record Stmt -> CFGBlock for empty __try {} fallback lookup.
+      llvm::DenseMap<const CFGBlock *, llvm::SmallPtrSet<const CFGBlock *, 8>>
+          TryBodyBlocks;
+      llvm::DenseMap<const Stmt *, const CFGBlock *> StmtToBlock;
+      for (const CFGBlock *B : cfg) {
+        if (const Stmt *Term = B->getTerminatorStmt()) {
+          if (isa<SEHTryStmt>(Term))
+            continue;
+          StmtToBlock.try_emplace(Term, B);
+        }
+        const CFGBlock *InnerTB = nullptr;
+        if (const Stmt *Term = B->getTerminatorStmt())
+          InnerTB = StmtToInnermostTB.lookup(Term);
+        for (const auto &Elem : *B) {
+          if (std::optional<CFGStmt> CS = Elem.getAs<CFGStmt>()) {
+            StmtToBlock.try_emplace(CS->getStmt(), B);
+            if (!InnerTB)
+              InnerTB = StmtToInnermostTB.lookup(CS->getStmt());
+          }
+        }
+        for (const CFGBlock *TB = InnerTB; TB; TB = EnclosingTB.lookup(TB))
+          TryBodyBlocks[TB].insert(B);
       }
-    };
-    for (const CFGBlock *B : TryBodyBlocks) {
-      addVPred(B);
-      for (CFGBlock::const_pred_iterator I = B->pred_begin(),
-                                         E = B->pred_end();
-           I != E; ++I) {
-        if (const CFGBlock *P = *I; P && !TryBodyBlocks.contains(P))
-          addVPred(P);
+
+      for (const CFGBlock *TB : SEHTryBlocks) {
+        auto &VPreds = sehTryVirtualPreds[TB];
+        llvm::SmallPtrSet<const CFGBlock *, 8> SeenPreds;
+        auto addVPred = [&](const CFGBlock *P) {
+          if (P && P != TB && SeenPreds.insert(P).second) {
+            VPreds.push_back(P);
+            sehTryDispatchTargets[P].push_back(TB);
+          }
+        };
+        const auto &BodyBlocks = TryBodyBlocks[TB];
+        if (BodyBlocks.empty()) {
+          const CFGBlock *Fallback = nullptr;
+          if (const Stmt *PrevS = PrevSiblingForEmptyTry.lookup(TB))
+            Fallback = StmtToBlock.lookup(PrevS);
+          if (!Fallback)
+            Fallback = EnclosingTB.lookup(TB);
+          if (!Fallback)
+            Fallback = &cfg.getEntry();
+          addVPred(Fallback);
+          continue;
+        }
+        for (const CFGBlock *B : BodyBlocks) {
+          addVPred(B);
+          for (CFGBlock::const_pred_iterator I = B->pred_begin(),
+                                             E = B->pred_end();
+               I != E; ++I) {
+            if (const CFGBlock *P = *I; P && !BodyBlocks.contains(P))
+              addVPred(P);
+          }
+        }
       }
     }
   }
@@ -1188,7 +1282,7 @@ void clang::runUninitializedVariablesAnalysis(
 
     // Did the block change?
     bool changed = runOnBlock(block, cfg, ac, vals, classification, wasAnalyzed,
-                              PBH, sehTryVirtualPreds);
+                              PBH, sehTryVirtualPreds, sehTryDispatchTargets);
     ++stats.NumBlockVisits;
     if (changed || !previouslyVisited[block->getBlockID()]) {
       worklist.enqueueSuccessors(block);
@@ -1208,7 +1302,7 @@ void clang::runUninitializedVariablesAnalysis(
   for (const auto *block : cfg)
     if (PBH.hadUse[block->getBlockID()]) {
       runOnBlock(block, cfg, ac, vals, classification, wasAnalyzed, handler,
-                 sehTryVirtualPreds);
+                 sehTryVirtualPreds, sehTryDispatchTargets);
       ++stats.NumBlockVisits;
     }
 }

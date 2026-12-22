@@ -472,7 +472,19 @@ ABIArgInfo AArch64ABIInfo::classifyArgumentType(QualType Ty, bool IsVariadicFn,
   // no special handling of HFAs/HVAs.
   if (!IsWinVariadic && isHomogeneousAggregate(Ty, Base, Members)) {
     NSRN = std::min(NSRN + Members, uint64_t(8));
-    llvm::Type *BaseIRTy = CGT.ConvertType(QualType(Base, 0));
+    auto GetBaseIRTy = [&]() -> llvm::Type * {
+      if (getTarget().getTriple().isWindowsMSVCEnvironment()) {
+        if (const auto *VT = dyn_cast<VectorType>(Base)) {
+          uint64_t Bits = getContext().getTypeSize(VT);
+          if (Bits == 16)
+            return llvm::Type::getHalfTy(getVMContext());
+          if (Bits == 32)
+            return llvm::Type::getFloatTy(getVMContext());
+        }
+      }
+      return CGT.ConvertType(QualType(Base, 0));
+    };
+    llvm::Type *BaseIRTy = GetBaseIRTy();
     if (Kind != AArch64ABIKind::AAPCS) {
       if (Members == 1 && Ty->getAsRecordDecl() &&
           !getHomogeneousAggregateRecordBaseType(Ty->getAsRecordDecl())
@@ -604,7 +616,7 @@ ABIArgInfo AArch64ABIInfo::classifyReturnType(QualType RetTy,
     // On Windows AArch64, coerce MSVC __declspec(intrin_type) vector unions
     // (and HVAs containing them) to their SIMD/FP IR representation so they
     // return in v0..v3 / d0..d3 rather than GPRs.
-    if (getTarget().getTriple().isOSWindows()) {
+    if (getTarget().getTriple().isWindowsMSVCEnvironment()) {
       auto ContainsMSIntrinUnion = [&](const auto &Self, QualType T) -> bool {
         if (const auto *AT = getContext().getAsConstantArrayType(T))
           return Self(Self, AT->getElementType());
@@ -624,6 +636,13 @@ ABIArgInfo AArch64ABIInfo::classifyReturnType(QualType RetTy,
       };
       if (ContainsMSIntrinUnion(ContainsMSIntrinUnion, RetTy)) {
         llvm::Type *BaseIRTy = CGT.ConvertType(QualType(Base, 0));
+        if (const auto *VT = dyn_cast<VectorType>(Base)) {
+          uint64_t Bits = getContext().getTypeSize(VT);
+          if (Bits == 16)
+            BaseIRTy = llvm::Type::getHalfTy(getVMContext());
+          else if (Bits == 32)
+            BaseIRTy = llvm::Type::getFloatTy(getVMContext());
+        }
         return ABIArgInfo::getDirect(
             Members == 1 ? BaseIRTy : llvm::ArrayType::get(BaseIRTy, Members));
       }
@@ -741,19 +760,27 @@ bool AArch64ABIInfo::isHomogeneousAggregateBaseType(QualType Ty) const {
 
 QualType AArch64ABIInfo::getHomogeneousAggregateRecordBaseType(
     const RecordDecl *RD) const {
-  if (isSoftFloat() || !getTarget().getTriple().isOSWindows())
+  if (isSoftFloat() || !getTarget().getTriple().isWindowsMSVCEnvironment())
     return QualType();
   if (!RD->isUnion() || !RD->hasAttr<MSIntrinsicTypeAttr>() ||
       !RD->isCompleteDefinition())
     return QualType();
 
+  // Represent all MSVC __n8/__n16/__n32/__n64/__n128 SIMD unions as vector
+  // base types so they pass in SIMD registers and never combine with scalar
+  // float/double fields into an HFA (matching MSVC ARM64).
   uint64_t Size =
       getContext().getTypeSize(getContext().getCanonicalTagType(RD));
   switch (Size) {
+  case 8:
+    return getContext().getVectorType(getContext().UnsignedCharTy, 1,
+                                      VectorKind::Generic);
   case 16:
-    return getContext().Float16Ty;
+    return getContext().getVectorType(getContext().UnsignedShortTy, 1,
+                                      VectorKind::Generic);
   case 32:
-    return getContext().FloatTy;
+    return getContext().getVectorType(getContext().UnsignedIntTy, 1,
+                                      VectorKind::Generic);
   case 64:
     return getContext().getVectorType(getContext().UnsignedLongLongTy, 1,
                                       VectorKind::Generic);

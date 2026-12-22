@@ -570,12 +570,6 @@ public:
                             CGBuilderTy &Builder,
                             const bool UsePointerValue = false);
 
-  /// Emit a \c dbg.value record binding an SSA value directly to a variable
-  /// declaration (e.g. a reloaded captured `this` pointer in an outlined SEH
-  /// helper).
-  llvm::DILocalVariable *EmitDbgValue(const VarDecl *Decl, llvm::Value *Val,
-                                      CGBuilderTy &Builder);
-
   /// Emit call to \c llvm.dbg.label for an label.
   void EmitLabel(const LabelDecl *D, CGBuilderTy &Builder);
 

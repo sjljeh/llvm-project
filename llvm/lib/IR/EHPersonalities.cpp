@@ -91,6 +91,19 @@ bool llvm::mayThrowInMSVCXXNoexcept(const CallBase &CB) {
   return !Callee || (!Callee->isIntrinsic() && !Callee->doesNotThrow());
 }
 
+bool llvm::isMSVCCatchByRefObjectUse(const Use &U) {
+  const auto *CPI = dyn_cast<CatchPadInst>(U.getUser());
+  if (!CPI || CPI->arg_size() != 3 || U.getOperandNo() != 2)
+    return false;
+  const Function *Fn = CPI->getFunction();
+  if (!Fn->hasPersonalityFn() ||
+      classifyEHPersonality(Fn->getPersonalityFn()) != EHPersonality::MSVC_CXX)
+    return false;
+  const auto *Adj = dyn_cast<ConstantInt>(CPI->getArgOperand(1));
+  return Adj && Adj->getBitWidth() <= 64 &&
+         (Adj->getZExtValue() & WinEHHTIsReference) != 0;
+}
+
 StringRef llvm::getEHPersonalityName(EHPersonality Pers) {
   switch (Pers) {
   case EHPersonality::GNU_Ada:

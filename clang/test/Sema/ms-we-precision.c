@@ -22,8 +22,14 @@
 // RUN: not %clang_cl -m64 /TC /W3 /we4090 /DNEG_4090_OUTER_PP /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-4090 %s
 // RUN: not %clang_cl -m64 /TC /W3 /we4090 -fms-compatibility-version=19.29 /DNEG_4090_NESTED_VS2019 /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-4090 %s
 // RUN: %clang_cl -m64 /TC /W3 /we4090 -fms-compatibility-version=19.33 /DNEG_4090_NESTED_VS2019 /Zs -- %s
+// RUN: not %clang_cl -m64 /TC /W3 /we4090 -fms-compatibility-version=19.29 /DNEG_4090_NESTED_VOLATILE /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-4090 %s
+// RUN: %clang_cl -m64 /TC /W3 /we4090 -fms-compatibility-version=19.33 /DNEG_4090_NESTED_VOLATILE /Zs -- %s
+// RUN: not %clang_cl -m64 /TC /W3 /we4090 /DNEG_4090_PRETTY_FUNC /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-4090 %s
+// RUN: not %clang_cl -m64 /TP /W3 /we4101 -fms-compatibility-version=19.33 /DNEG_4101_DEF_CTOR /Zs -- %s 2>&1 | FileCheck -check-prefix=ERR-4101-DEF %s
+// RUN: %clang_cl -m64 /TP /W3 /we4189 /wd4101 -fms-compatibility-version=19.33 /DNEG_4101_DEF_CTOR /Zs -- %s
 
 // ERR-4101: unused variable 'uninit_local'
+// ERR-4101-DEF: unused variable 'def_ctor_local'
 // ERR-4189: unused variable
 // ERR-4311: cast to smaller integer type 'unsigned long' from 'void *'
 // ERR-4305: cast to smaller integer type 'unsigned char' from 'void *'
@@ -150,4 +156,21 @@ void neg_4090_outer(char *const *p) { take_pp(p); }
 #ifdef NEG_4090_NESTED_VS2019
 void take_pp2(char **p);
 void neg_4090_nested(const char **p) { take_pp2(p); }
+#endif
+
+#ifdef NEG_4090_NESTED_VOLATILE
+void take_pp_vol(char **p);
+void neg_4090_nested_vol(volatile char **p) { take_pp_vol(p); }
+#endif
+
+#ifdef NEG_4090_PRETTY_FUNC
+void neg_4090_pretty_func(void) { take_pchar(__PRETTY_FUNCTION__); }
+#endif
+
+#ifdef NEG_4101_DEF_CTOR
+struct HasDefArgCtor {
+  int v;
+  constexpr HasDefArgCtor(int x = 0) : v(x) {}
+};
+void neg_4101_def_ctor(void) { HasDefArgCtor def_ctor_local; }
 #endif

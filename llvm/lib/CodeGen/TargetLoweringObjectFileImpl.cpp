@@ -1830,9 +1830,15 @@ MCSection *TargetLoweringObjectFileCOFF::getExplicitSectionGlobal(
   if (!ExtraFlagsStr.empty()) {
     unsigned ExtraFlags = 0;
     if (!ExtraFlagsStr.getAsInteger(0, ExtraFlags)) {
-      if (ExtraFlags & (COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA |
-                        COFF::IMAGE_SCN_CNT_CODE))
-        Characteristics &= ~COFF::IMAGE_SCN_CNT_INITIALIZED_DATA;
+      if (ExtraFlags & COFF::IMAGE_SCN_CNT_CODE)
+        Characteristics &= ~(COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+                             COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA);
+      else if (ExtraFlags & COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA)
+        Characteristics &= ~(COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+                             COFF::IMAGE_SCN_CNT_CODE);
+      else if (ExtraFlags & COFF::IMAGE_SCN_CNT_INITIALIZED_DATA)
+        Characteristics &= ~(COFF::IMAGE_SCN_CNT_CODE |
+                             COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA);
       Characteristics |= ExtraFlags;
     }
   }

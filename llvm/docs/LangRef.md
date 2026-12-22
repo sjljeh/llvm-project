@@ -3199,10 +3199,13 @@ are grouped into a single {ref}`attribute group <attrgrp>`.
     additional COFF ``IMAGE_SCN_*`` section characteristics flags (such as
     ``IMAGE_SCN_MEM_SHARED``, ``IMAGE_SCN_MEM_NOT_PAGED``,
     ``IMAGE_SCN_MEM_NOT_CACHED``, ``IMAGE_SCN_MEM_DISCARDABLE``,
-    ``IMAGE_SCN_LNK_REMOVE``, or ``IMAGE_SCN_CNT_UNINITIALIZED_DATA``) to be
-    ORed into the explicit COFF section's characteristics when lowered by the
-    COFF backend. When ``IMAGE_SCN_CNT_UNINITIALIZED_DATA`` is set in the mask,
-    ``IMAGE_SCN_CNT_INITIALIZED_DATA`` is cleared.
+    ``IMAGE_SCN_LNK_REMOVE``, ``IMAGE_SCN_CNT_CODE``,
+    ``IMAGE_SCN_CNT_INITIALIZED_DATA``, or
+    ``IMAGE_SCN_CNT_UNINITIALIZED_DATA``) to be ORed into the explicit COFF
+    section's characteristics when lowered by the COFF backend. When one of the
+    content flags (``IMAGE_SCN_CNT_CODE``, ``IMAGE_SCN_CNT_INITIALIZED_DATA``,
+    or ``IMAGE_SCN_CNT_UNINITIALIZED_DATA``) is set in the mask, the other
+    default content flags are cleared.
 
 (opbundles)=
 

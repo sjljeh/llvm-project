@@ -1149,18 +1149,24 @@ private:
   bool setThumbBit;
 };
 
-// Table which contains symbol RVAs with flags. Used for /guard:ehcont.
+// Table which contains symbol RVAs with flags. Used for /guard:cf export
+// suppression and /guard:ehcont.
 class RVAFlagTableChunk : public NonSectionChunk {
 public:
-  explicit RVAFlagTableChunk(SymbolRVASet s, bool setThumbBit = false)
-      : syms(std::move(s)), setThumbBit(setThumbBit) {
+  explicit RVAFlagTableChunk(SymbolRVASet s, bool setThumbBit = false,
+                             SymbolRVASet suppressedSyms = {})
+      : syms(std::move(s)), suppressedSyms(std::move(suppressedSyms)),
+        setThumbBit(setThumbBit) {
     setAlignment(4);
   }
   size_t getSize() const override { return syms.size() * 5; }
   void writeTo(uint8_t *buf) const override;
+  void getFixups(const COFFLinkerContext &ctx,
+                 std::vector<llvm::pdb::FixupRecord> &out) const override;
 
 private:
   SymbolRVASet syms;
+  SymbolRVASet suppressedSyms;
   bool setThumbBit;
 };
 

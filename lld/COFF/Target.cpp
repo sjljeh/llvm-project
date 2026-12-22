@@ -132,7 +132,17 @@ static void applyRelX86(COFFLinkerContext &ctx, const SectionChunk &sec, uint8_t
   case IMAGE_REL_I386_DIR16:
     add16(off, s + imageBase);
     break;
-  case IMAGE_REL_I386_REL16:    add16(off, s - p - 2); break;
+  case IMAGE_REL_I386_REL16: {
+    int64_t val = static_cast<int16_t>(read16le(off)) +
+                  static_cast<int64_t>(s) - static_cast<int64_t>(p) - 2;
+    if (!isInt<16>(val)) {
+      error("relocation against symbol in " + toString(sec.file) +
+            " is out of range for IMAGE_REL_I386_REL16: " + Twine(val));
+      break;
+    }
+    write16le(off, static_cast<uint16_t>(val));
+    break;
+  }
   case IMAGE_REL_I386_DIR32:
     add32(off, s + imageBase);
     break;

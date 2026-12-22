@@ -1213,7 +1213,7 @@ Value *InstCombinerImpl::SimplifyDemandedUseBits(Instruction *I,
   }
   }
 
-  if (I->getType()->isPointerTy()) {
+  if (I->getType()->isPointerTy() && !I->getFunction()->hasRelaxedAlignment()) {
     Align Alignment = I->getPointerAlignment(DL);
     Known.Zero.setLowBits(Log2(Alignment));
   }

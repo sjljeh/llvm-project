@@ -920,7 +920,12 @@ public:
   ///
   /// Before the PrologueEpilogueInserter has placed the CSR spill code, this
   /// method always returns an empty set.
-  LLVM_ABI BitVector getPristineRegs(const MachineFunction &MF) const;
+  ///
+  /// When \p MBB is non-null, targets that emit per-funclet CSR saves may
+  /// report additional callee-saved registers as pristine within \p MBB.
+  LLVM_ABI BitVector
+  getPristineRegs(const MachineFunction &MF,
+                  const MachineBasicBlock *MBB = nullptr) const;
 
   /// Used by the MachineFunction printer to print information about
   /// stack objects. Implemented in MachineFunction.cpp.

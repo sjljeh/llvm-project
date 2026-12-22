@@ -56,6 +56,14 @@
 # RUN: llvm-readobj --sections %t.exe | FileCheck -check-prefix=SET-BAR %s
 
 # RUN: lld-link /out:%t.exe /entry:main /subsystem:console /force \
+# RUN:   /section:.bar,!dp %t.obj
+# RUN: llvm-readobj --sections %t.exe | FileCheck -check-prefix=BAR-NOT-DP %s
+
+# RUN: lld-link /out:%t.exe /entry:main /subsystem:console /force \
+# RUN:   /section:.bar,r!w %t.obj
+# RUN: llvm-readobj --sections %t.exe | FileCheck -check-prefix=BAR-R-NOT-W %s
+
+# RUN: lld-link /out:%t.exe /entry:main /subsystem:console /force \
 # RUN:   /section:.foo,!!r %t.obj
 # RUN: llvm-readobj --sections %t.exe | FileCheck -check-prefix=R %s
 # RUN: lld-link /out:%t.exe /entry:main /subsystem:console /force \
@@ -209,6 +217,20 @@
 # SET-BAR-NEXT:   IMAGE_SCN_MEM_SHARED
 # SET-BAR-NEXT:   IMAGE_SCN_MEM_WRITE
 # SET-BAR-NEXT: ]
+
+# BAR-NOT-DP:      Name: .bar
+# BAR-NOT-DP:      Characteristics [
+# BAR-NOT-DP-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA
+# BAR-NOT-DP-NEXT:   IMAGE_SCN_MEM_NOT_PAGED
+# BAR-NOT-DP-NEXT:   IMAGE_SCN_MEM_READ
+# BAR-NOT-DP-NEXT:   IMAGE_SCN_MEM_WRITE
+# BAR-NOT-DP-NEXT: ]
+
+# BAR-R-NOT-W:      Name: .bar
+# BAR-R-NOT-W:      Characteristics [
+# BAR-R-NOT-W-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA
+# BAR-R-NOT-W-NEXT:   IMAGE_SCN_MEM_READ
+# BAR-R-NOT-W-NEXT: ]
 
 # INVALID: /section: invalid argument:
 

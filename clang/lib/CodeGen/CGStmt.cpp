@@ -917,11 +917,14 @@ static bool isTriviallyEmptyStmt(const Stmt *S) {
 /// evaluation can be elided when used solely as the condition of an empty
 /// `if` statement in MSVC compatibility mode (matching MSVC `/Od`, which drops
 /// `if (extern_sym == -1) {}` without referencing `extern_sym`).
-static bool isSafeToElideMSDeadIfCond(const Expr *E, const ASTContext &Ctx) {
-  if (!E || E->HasSideEffects(Ctx))
+static bool isSafeToElideMSDeadIfCondRec(const Expr *E, bool AllowFP) {
+  if (!E)
     return false;
 
   E = E->IgnoreParens();
+  if (!AllowFP && E->getType()->isFloatingType())
+    return false;
+
   if (isa<IntegerLiteral, CharacterLiteral, CXXBoolLiteralExpr,
           FloatingLiteral, UnaryExprOrTypeTraitExpr, ConstantExpr>(E))
     return true;
@@ -931,7 +934,9 @@ static bool isSafeToElideMSDeadIfCond(const Expr *E, const ASTContext &Ctx) {
     if (!VD)
       return isa<EnumConstantDecl>(DRE->getDecl());
     if (VD->getType().isVolatileQualified() || VD->getType()->isAtomicType() ||
-        VD->getType()->isReferenceType())
+        VD->getType()->isReferenceType() ||
+        VD->getType().getAddressSpace() != LangAS::Default ||
+        VD->getTLSKind() == VarDecl::TLS_Dynamic)
       return false;
     return VD->getType()->isScalarType();
   }
@@ -946,7 +951,7 @@ static bool isSafeToElideMSDeadIfCond(const Expr *E, const ASTContext &Ctx) {
     case CK_PointerToBoolean:
     case CK_NullToPointer:
     case CK_BitCast:
-      return isSafeToElideMSDeadIfCond(CE->getSubExpr(), Ctx);
+      return isSafeToElideMSDeadIfCondRec(CE->getSubExpr(), AllowFP);
     default:
       return false;
     }
@@ -959,7 +964,7 @@ static bool isSafeToElideMSDeadIfCond(const Expr *E, const ASTContext &Ctx) {
     case UO_Not:
     case UO_LNot:
     case UO_Extension:
-      return isSafeToElideMSDeadIfCond(UO->getSubExpr(), Ctx);
+      return isSafeToElideMSDeadIfCondRec(UO->getSubExpr(), AllowFP);
     default:
       return false;
     }
@@ -983,19 +988,26 @@ static bool isSafeToElideMSDeadIfCond(const Expr *E, const ASTContext &Ctx) {
     case BO_Or:
     case BO_LAnd:
     case BO_LOr:
-      return isSafeToElideMSDeadIfCond(BO->getLHS(), Ctx) &&
-             isSafeToElideMSDeadIfCond(BO->getRHS(), Ctx);
+      return isSafeToElideMSDeadIfCondRec(BO->getLHS(), AllowFP) &&
+             isSafeToElideMSDeadIfCondRec(BO->getRHS(), AllowFP);
     default:
       return false;
     }
   }
 
   if (const auto *CO = dyn_cast<ConditionalOperator>(E))
-    return isSafeToElideMSDeadIfCond(CO->getCond(), Ctx) &&
-           isSafeToElideMSDeadIfCond(CO->getTrueExpr(), Ctx) &&
-           isSafeToElideMSDeadIfCond(CO->getFalseExpr(), Ctx);
+    return isSafeToElideMSDeadIfCondRec(CO->getCond(), AllowFP) &&
+           isSafeToElideMSDeadIfCondRec(CO->getTrueExpr(), AllowFP) &&
+           isSafeToElideMSDeadIfCondRec(CO->getFalseExpr(), AllowFP);
 
   return false;
+}
+
+static bool isSafeToElideMSDeadIfCond(const Expr *E, const ASTContext &Ctx,
+                                      bool AllowFP) {
+  if (!E || E->HasSideEffects(Ctx))
+    return false;
+  return isSafeToElideMSDeadIfCondRec(E, AllowFP);
 }
 
 void CodeGenFunction::EmitIfStmt(const IfStmt &S) {
@@ -1071,10 +1083,15 @@ void CodeGenFunction::EmitIfStmt(const IfStmt &S) {
   // `if (__globallocalestatus == -1) {}`) is elided even at -O0 so it does not
   // introduce an unresolved external symbol reference.
   if (getLangOpts().MSVCCompat && !S.getConditionVariable() &&
-      !CGM.getCodeGenOpts().CoverageMapping &&
-      !CGM.getCodeGenOpts().hasProfileClangInstr() &&
+      SanOpts.empty() && !CGM.getCodeGenOpts().CoverageMapping &&
+      !CGM.getCodeGenOpts().hasProfileInstr() &&
+      !CGM.getCodeGenOpts().hasProfileClangUse() &&
+      !CGM.getCodeGenOpts().hasProfileIRUse() &&
+      CGM.getCodeGenOpts().CoverageDataFile.empty() &&
+      CGM.getCodeGenOpts().CoverageNotesFile.empty() &&
       isTriviallyEmptyStmt(S.getThen()) && isTriviallyEmptyStmt(Else) &&
-      isSafeToElideMSDeadIfCond(S.getCond(), getContext()))
+      isSafeToElideMSDeadIfCond(S.getCond(), getContext(),
+                                !Builder.getIsFPConstrained()))
     return;
 
   auto HasSkip = hasSkipCounter(&S);
@@ -3334,6 +3351,12 @@ void AsmConstraintsInfo::HandleMSStyleAsmBlob() {
   if (!isa<MSAsmStmt>(&S))
     return;
 
+  if (llvm::BasicBlock *CurBB = CGF.Builder.GetInsertBlock())
+    CGF.MSAsmBlocks.insert(CurBB);
+
+  if (CGF.CurFuncDecl && CGF.CurFuncDecl->hasAttr<NakedAttr>())
+    return;
+
   const ABIArgInfo &RetAI = CGF.CurFnInfo->getReturnInfo();
   if (!RetAI.isDirect() && !RetAI.isExtend())
     return;
@@ -3487,8 +3510,8 @@ bool AsmConstraintsInfo::HandleClobbers() {
     }
 
     if (isa<MSAsmStmt>(&S)) {
-      if (Clobber == "eax" || Clobber == "edx") {
-        if (Constraints.find("=&A") != std::string::npos)
+      if (Clobber == "eax" || Clobber == "edx" || Clobber == "xmm0") {
+        if (Clobber != "xmm0" && Constraints.find("=&A") != std::string::npos)
           continue;
 
         std::string::size_type position1 =
@@ -3498,10 +3521,12 @@ bool AsmConstraintsInfo::HandleClobbers() {
           continue;
         }
 
-        std::string::size_type position2 = Constraints.find("=A");
-        if (position2 != std::string::npos) {
-          Constraints.insert(position2 + 1, "&");
-          continue;
+        if (Clobber != "xmm0") {
+          std::string::size_type position2 = Constraints.find("=A");
+          if (position2 != std::string::npos) {
+            Constraints.insert(position2 + 1, "&");
+            continue;
+          }
         }
       }
     }

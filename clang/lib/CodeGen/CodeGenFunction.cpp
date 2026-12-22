@@ -40,6 +40,7 @@
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Frontend/OpenMP/OMPIRBuilder.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/FPEnv.h"
@@ -1629,14 +1630,50 @@ void CodeGenFunction::GenerateCode(GlobalDecl GD, llvm::Function *Fn,
   } else
     llvm_unreachable("no definition for emitted function");
 
+  bool IsNaked = FD->hasAttr<NakedAttr>();
+  if (!MSAsmBlocks.empty() && !IsNaked) {
+    // MS inline assembly can implicitly consume incoming ABI registers
+    // (e.g. XMM0 in __vectorcall or ECX/EDX in __fastcall) without referencing
+    // the parameter in C or asm operand lists. Prevent IPO from dropping those
+    // arguments as dead or inlining the function away from its ABI boundary.
+    bool HasUnreferencedParam = llvm::any_of(
+        FD->parameters(),
+        [](const ParmVarDecl *PVD) { return !PVD->isReferenced(); });
+    if (HasUnreferencedParam) {
+      CurFn->addFnAttr(llvm::Attribute::NoIPA);
+      if (!FD->hasAttr<AlwaysInlineAttr>())
+        CurFn->addFnAttr(llvm::Attribute::NoInline);
+    }
+  }
+
+  bool HasReachableMSAsm = false;
+  if (SawAsmBlock && !IsNaked && !CurFnInfo->isNoReturn() &&
+      !FD->getReturnType()->isVoidType() && Builder.GetInsertBlock()) {
+    llvm::SmallPtrSet<const llvm::BasicBlock *, 16> Visited;
+    SmallVector<const llvm::BasicBlock *, 16> Worklist;
+    Worklist.push_back(Builder.GetInsertBlock());
+    Visited.insert(Builder.GetInsertBlock());
+    while (!Worklist.empty()) {
+      const llvm::BasicBlock *BB = Worklist.pop_back_val();
+      if (MSAsmBlocks.contains(BB)) {
+        HasReachableMSAsm = true;
+        break;
+      }
+      for (const llvm::BasicBlock *Pred : llvm::predecessors(BB))
+        if (Visited.insert(Pred).second)
+          Worklist.push_back(Pred);
+    }
+  }
+
   // C++11 [stmt.return]p2:
   //   Flowing off the end of a function [...] results in undefined behavior in
   //   a value-returning function.
   // C11 6.9.1p12:
   //   If the '}' that terminates a function is reached, and the value of the
   //   function call is used by the caller, the behavior is undefined.
-  if (getLangOpts().CPlusPlus && !FD->hasImplicitReturnZero() && !SawAsmBlock &&
-      !FD->getReturnType()->isVoidType() && Builder.GetInsertBlock()) {
+  if (getLangOpts().CPlusPlus && !FD->hasImplicitReturnZero() && !IsNaked &&
+      !HasReachableMSAsm && !FD->getReturnType()->isVoidType() &&
+      Builder.GetInsertBlock()) {
     bool ShouldEmitUnreachable =
         CGM.getCodeGenOpts().StrictReturn ||
         !CGM.MayDropFunctionReturn(FD->getASTContext(), FD->getReturnType());
@@ -1655,8 +1692,7 @@ void CodeGenFunction::GenerateCode(GlobalDecl GD, llvm::Function *Fn,
       Builder.CreateUnreachable();
       Builder.ClearInsertionPoint();
     }
-  } else if (SawAsmBlock && !FD->getReturnType()->isVoidType() &&
-             Builder.GetInsertBlock()) {
+  } else if (HasReachableMSAsm) {
     CGM.getTargetCodeGenInfo().emitMSAsmImplicitReturn(*this);
   }
 

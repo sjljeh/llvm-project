@@ -1837,9 +1837,14 @@ static void computeKnownBitsFromOperator(const Operator *I,
     computeKnownBits(I->getOperand(1), DemandedElts, Known2, Q, Depth + 1);
     Known = KnownBits::urem(Known, Known2);
     break;
-  case Instruction::Alloca:
-    Known.Zero.setLowBits(Log2(cast<AllocaInst>(I)->getAlign()));
+  case Instruction::Alloca: {
+    const Function *F = Q.getFunction();
+    if (!F)
+      F = cast<Instruction>(I)->getFunction();
+    if (!F || !F->hasRelaxedAlignment())
+      Known.Zero.setLowBits(Log2(cast<AllocaInst>(I)->getAlign()));
     break;
+  }
   case Instruction::GetElementPtr: {
     // Analyze all of the subscripts of this getelementptr instruction
     // to determine if we can prove known low zero bits.
@@ -2798,8 +2803,17 @@ void computeKnownBits(const Value *V, const APInt &DemandedElts,
 
   // Aligned pointers have trailing zeros - refine Known.Zero set
   if (isa<PointerType>(V->getType())) {
-    Align Alignment = V->getPointerAlignment(Q.DL);
-    Known.Zero.setLowBits(Log2(Alignment));
+    const Function *F = Q.getFunction();
+    if (!F) {
+      if (const auto *I = dyn_cast<Instruction>(V))
+        F = I->getFunction();
+      else if (const auto *A = dyn_cast<Argument>(V))
+        F = A->getParent();
+    }
+    if (isa<ConstantExpr>(V) || !F || !F->hasRelaxedAlignment()) {
+      Align Alignment = V->getPointerAlignment(Q.DL);
+      Known.Zero.setLowBits(Log2(Alignment));
+    }
   }
 
   // computeKnownBitsFromContext strictly refines Known.

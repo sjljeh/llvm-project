@@ -144,13 +144,18 @@ bool MacroArgs::invokedWithVariadicArgument(const MacroInfo *const MI,
 /// by pre-expansion, return false.  Otherwise, conservatively return true.
 bool MacroArgs::ArgNeedsPreexpansion(const Token *ArgTok) {
   // If there are no identifiers in the argument list, or if the identifiers are
-  // known to not be macros, pre-expansion won't modify it.
-  for (; ArgTok->isNot(tok::eof); ++ArgTok)
+  // known to not be macros, pre-expansion won't modify it. In MSVC traditional
+  // preprocessor mode, string/char literals with a ud-suffix may also expand
+  // the suffix as a macro during argument pre-expansion.
+  for (; ArgTok->isNot(tok::eof); ++ArgTok) {
+    if (ArgTok->hasUDSuffix())
+      return true;
     if (IdentifierInfo *II = ArgTok->getIdentifierInfo())
       if (II->hasMacroDefinition())
         // Return true even though the macro could be a function-like macro
         // without a following '(' token, or could be disabled, or not visible.
         return true;
+  }
   return false;
 }
 

@@ -182,8 +182,10 @@ private:
   void addBlockLiveOuts(const MachineBasicBlock &MBB);
 
   /// Adds pristine registers. Pristine registers are callee saved registers
-  /// that are unused in the function.
-  void addPristines(const MachineFunction &MF);
+  /// that are unused in the function (or in \p MBB's scope when \p MBB is
+  /// provided).
+  void addPristines(const MachineFunction &MF,
+                    const MachineBasicBlock *MBB = nullptr);
 };
 
 inline raw_ostream &operator<<(raw_ostream &OS, const LivePhysRegs& LR) {

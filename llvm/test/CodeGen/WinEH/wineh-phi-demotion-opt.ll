@@ -118,3 +118,41 @@ catch:
 done:
   ret i32 0
 }
+
+; Verify async-EH (/EHa / SEH) entry-block PHI spills are placed AFTER all
+; static entry allocas (including the newly created %.wineh.spillslot), never
+; emitting a store before the alloca definition.
+define i32 @async_eh_entry_arg_phi(i32 %arg, ptr %p) "trapping-eh" personality ptr @__C_specific_handler {
+; CHECK-LABEL: define i32 @async_eh_entry_arg_phi(
+; CHECK-LABEL: entry:
+; CHECK:   %x.eh.wineh.spillslot = alloca i32
+; CHECK-NEXT: %local = alloca i32
+; CHECK-NEXT: store i32 %arg, ptr %x.eh.wineh.spillslot
+; CHECK-NEXT: store volatile i32 1, ptr %local
+; CHECK-NEXT: invoke void @may_throw()
+entry:
+  %local = alloca i32, align 4
+  store volatile i32 1, ptr %local, align 4
+  invoke void @may_throw()
+          to label %cont unwind label %dispatch
+
+cont:
+  invoke void @may_throw()
+          to label %done unwind label %dispatch
+
+dispatch:
+  %x.eh = phi i32 [ %arg, %entry ], [ 42, %cont ]
+  %cs = catchswitch within none [label %catch] unwind to caller
+
+catch:
+  %cp = catchpad within %cs [ptr null]
+  catchret from %cp to label %catch.body
+
+catch.body:
+  ret i32 %x.eh
+
+done:
+  ret i32 0
+}
+
+declare i32 @__C_specific_handler(...)

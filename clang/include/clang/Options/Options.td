@@ -2241,8 +2241,8 @@ defm define_target_os_macros : OptInCC1FFlag<"define-target-os-macros",
   [ClangOption, CC1Option]>;
 defm define_clang_macros : BoolFOption<"define-clang-macros",
   LangOpts<"DefineClangMacros">, DefaultTrue,
-  PosFlag<SetTrue, [], [ClangOption, CLOption], "Define">,
-  NegFlag<SetFalse, [], [ClangOption, CLOption, CC1Option], "Do not define">,
+  PosFlag<SetTrue, [], [], "Define">,
+  NegFlag<SetFalse, [], [CC1Option], "Do not define">,
   BothFlags<[], [ClangOption, CLOption],
             " predefined __clang__ version macros">>;
 def fparse_all_comments : Flag<["-"], "fparse-all-comments">, Group<f_clang_Group>,
@@ -4202,6 +4202,9 @@ def fno_stack_protector : Flag<["-"], "fno-stack-protector">, Group<f_Group>,
 def fno_strict_aliasing : Flag<["-"], "fno-strict-aliasing">, Group<f_Group>,
   Visibility<[ClangOption, CLOption, DXCOption]>,
   HelpText<"Disable optimizations based on strict aliasing rules">;
+def fno_strict_alignment : Flag<["-"], "fno-strict-alignment">, Group<f_Group>,
+  Visibility<[ClangOption, CLOption, DXCOption]>,
+  HelpText<"Disable optimizations based on strict pointer alignment rules">;
 def fstruct_path_tbaa : Flag<["-"], "fstruct-path-tbaa">, Group<f_Group>;
 def fno_struct_path_tbaa : Flag<["-"], "fno-struct-path-tbaa">, Group<f_Group>;
 def fno_strict_enums : Flag<["-"], "fno-strict-enums">, Group<f_Group>;
@@ -4794,6 +4797,9 @@ def fno_debug_macro : Flag<["-"], "fno-debug-macro">, Group<f_Group>,
 def fstrict_aliasing : Flag<["-"], "fstrict-aliasing">, Group<f_Group>,
   Visibility<[ClangOption, CLOption, DXCOption]>,
   HelpText<"Enable optimizations based on strict aliasing rules">;
+def fstrict_alignment : Flag<["-"], "fstrict-alignment">, Group<f_Group>,
+  Visibility<[ClangOption, CLOption, DXCOption]>,
+  HelpText<"Enable optimizations based on strict pointer alignment rules">;
 def fstrict_bool : Flag<["-"], "fstrict-bool">, Group<f_Group>,
   Visibility<[ClangOption]>,
   HelpText<"Enable optimizations based on bool bit patterns never being "
@@ -8561,6 +8567,9 @@ def fuse_register_sized_bitfield_access: Flag<["-"], "fuse-register-sized-bitfie
 def relaxed_aliasing : Flag<["-"], "relaxed-aliasing">,
   HelpText<"Turn off Type Based Alias Analysis">,
   MarshallingInfoFlag<CodeGenOpts<"RelaxedAliasing">>;
+def relaxed_alignment : Flag<["-"], "relaxed-alignment">,
+  HelpText<"Do not assume pointer alignment implies undefined behavior">,
+  MarshallingInfoFlag<CodeGenOpts<"RelaxedAlignment">>;
 defm pointer_tbaa: BoolOption<"", "pointer-tbaa", CodeGenOpts<"PointerTBAA">,
 DefaultTrue,
   PosFlag<SetTrue, [], [ClangOption], "Enable">,

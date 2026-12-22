@@ -452,7 +452,8 @@ bool X86WinCOFFTargetStreamer::emitFPOData(const MCSymbol *ProcSym, SMLoc L) {
       // until the next state change or PrologueEnd so the function body gets
       // accurate LocalSize and PrologSize == 0.
       if (FSM.FrameReg) {
-        PendingRecord = true;
+        if (Inst.RegOrOffset != 0)
+          PendingRecord = true;
         continue;
       }
       break;

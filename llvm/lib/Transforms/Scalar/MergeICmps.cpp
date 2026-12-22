@@ -971,7 +971,8 @@ static bool runImpl(Function &F, const TargetLibraryInfo &TLI,
     return false;
 
   // Make sure we can emit calls to memcmp().
-  if (!isLibFuncEmittable(F.getParent(), &TLI, LibFunc_memcmp))
+  if (!isLibFuncEmittable(F.getParent(), &TLI, LibFunc_memcmp) ||
+      mayRecurseViaLibFunc(&F, TLI.getName(LibFunc_memcmp)))
     return false;
 
   DomTreeUpdater DTU(DT, /*PostDominatorTree*/ nullptr,

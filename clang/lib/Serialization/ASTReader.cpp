@@ -4782,11 +4782,16 @@ llvm::Error ASTReader::ReadASTBlock(ModuleFile &F,
         return llvm::createStringError(std::errc::illegal_byte_sequence,
                                        "invalid ms section infos record");
       unsigned Idx = 0;
+      auto ReadCheckedStr = [&](std::string &Out) -> bool {
+        if (Idx >= Record.size() || Record[Idx] > Record.size() - Idx - 1)
+          return false;
+        Out = ReadString(Record, Idx);
+        return true;
+      };
       unsigned NumEntries = Record[Idx++];
       for (unsigned I = 0; I < NumEntries; ++I) {
         PendingSectionInfo Entry;
-        Entry.Name = ReadString(Record, Idx);
-        if (Idx + 3 > Record.size())
+        if (!ReadCheckedStr(Entry.Name) || Idx + 3 > Record.size())
           return llvm::createStringError(std::errc::illegal_byte_sequence,
                                          "truncated ms section infos record");
         Entry.DeclID = ReadDeclID(F, Record, Idx);
@@ -4799,14 +4804,21 @@ llvm::Error ASTReader::ReadASTBlock(ModuleFile &F,
 
     case MS_SEG_PRAGMA_OPTIONS: {
       unsigned Idx = 0;
+      auto ReadCheckedStr = [&](std::string &Out) -> bool {
+        if (Idx >= Record.size() || Record[Idx] > Record.size() - Idx - 1)
+          return false;
+        Out = ReadString(Record, Idx);
+        return true;
+      };
       auto ReadOptStr = [&](std::optional<std::string> &StrOut,
                             SourceLocation &LocOut) -> bool {
         if (Idx >= Record.size())
           return false;
         if (Record[Idx++]) {
-          StrOut = ReadString(Record, Idx);
-          if (Idx >= Record.size())
+          std::string S;
+          if (!ReadCheckedStr(S) || Idx >= Record.size())
             return false;
+          StrOut = std::move(S);
           LocOut = ReadSourceLocation(F, Record[Idx++]);
         } else {
           StrOut.reset();
@@ -4830,7 +4842,9 @@ llvm::Error ASTReader::ReadASTBlock(ModuleFile &F,
                                            "truncated ms seg pragma record");
           Entry.Location = ReadSourceLocation(F, Record[Idx++]);
           Entry.PushLocation = ReadSourceLocation(F, Record[Idx++]);
-          Entry.SlotLabel = ReadString(Record, Idx);
+          if (!ReadCheckedStr(Entry.SlotLabel))
+            return llvm::createStringError(std::errc::illegal_byte_sequence,
+                                           "truncated ms seg pragma record");
           S.Stack.push_back(std::move(Entry));
         }
       }
@@ -4843,12 +4857,17 @@ llvm::Error ASTReader::ReadASTBlock(ModuleFile &F,
         return llvm::createStringError(std::errc::illegal_byte_sequence,
                                        "invalid ms alloc_text pragma record");
       unsigned Idx = 0;
+      auto ReadCheckedStr = [&](std::string &Out) -> bool {
+        if (Idx >= Record.size() || Record[Idx] > Record.size() - Idx - 1)
+          return false;
+        Out = ReadString(Record, Idx);
+        return true;
+      };
       unsigned NumEntries = Record[Idx++];
       for (unsigned I = 0; I < NumEntries; ++I) {
         PendingMSAllocTextEntry Entry;
-        Entry.FuncName = ReadString(Record, Idx);
-        Entry.Section = ReadString(Record, Idx);
-        if (Idx >= Record.size())
+        if (!ReadCheckedStr(Entry.FuncName) || !ReadCheckedStr(Entry.Section) ||
+            Idx >= Record.size())
           return llvm::createStringError(
               std::errc::illegal_byte_sequence,
               "truncated ms alloc_text pragma record");
@@ -4859,25 +4878,31 @@ llvm::Error ASTReader::ReadASTBlock(ModuleFile &F,
     }
 
     case MS_VTORDISP_PRAGMA_OPTIONS: {
-      if (Record.size() < 3)
+      if (Record.size() < 3 ||
+          Record[0] > static_cast<uint64_t>(MSVtorDispMode::ForVFTable))
         return llvm::createStringError(std::errc::illegal_byte_sequence,
                                        "invalid ms vtordisp pragma record");
-      PendingVtorDispCurrentValue = static_cast<MSVtorDispMode>(Record[0]);
-      PendingVtorDispCurrentLocation = ReadSourceLocation(F, Record[1]);
+      PendingMSPragmaStack<MSVtorDispMode> State;
+      State.CurrentValue = static_cast<MSVtorDispMode>(Record[0]);
+      State.CurrentLocation = ReadSourceLocation(F, Record[1]);
       unsigned NumEntries = Record[2];
       unsigned Idx = 3;
-      PendingVtorDispStack.clear();
       for (unsigned I = 0; I < NumEntries; ++I) {
-        if (Idx + 3 > Record.size())
+        if (Idx + 3 > Record.size() ||
+            Record[Idx] > static_cast<uint64_t>(MSVtorDispMode::ForVFTable))
           return llvm::createStringError(std::errc::illegal_byte_sequence,
                                          "truncated ms vtordisp pragma record");
-        PendingVtorDispEntry Entry;
+        PendingMSPragmaStackEntry<MSVtorDispMode> Entry;
         Entry.Value = static_cast<MSVtorDispMode>(Record[Idx++]);
         Entry.Location = ReadSourceLocation(F, Record[Idx++]);
         Entry.PushLocation = ReadSourceLocation(F, Record[Idx++]);
+        if (Idx >= Record.size() || Record[Idx] > Record.size() - Idx - 1)
+          return llvm::createStringError(std::errc::illegal_byte_sequence,
+                                         "truncated ms vtordisp pragma record");
         Entry.SlotLabel = ReadString(Record, Idx);
-        PendingVtorDispStack.push_back(std::move(Entry));
+        State.Stack.push_back(std::move(Entry));
       }
+      PendingVtorDisp = std::move(State);
       break;
     }
 
@@ -4886,23 +4911,28 @@ llvm::Error ASTReader::ReadASTBlock(ModuleFile &F,
         return llvm::createStringError(
             std::errc::illegal_byte_sequence,
             "invalid ms strict_gs_check pragma record");
-      PendingStrictGSCheckCurrentValue = Record[0] != 0;
-      PendingStrictGSCheckCurrentLocation = ReadSourceLocation(F, Record[1]);
+      PendingMSPragmaStack<bool> State;
+      State.CurrentValue = Record[0] != 0;
+      State.CurrentLocation = ReadSourceLocation(F, Record[1]);
       unsigned NumEntries = Record[2];
       unsigned Idx = 3;
-      PendingStrictGSCheckStack.clear();
       for (unsigned I = 0; I < NumEntries; ++I) {
         if (Idx + 3 > Record.size())
           return llvm::createStringError(
               std::errc::illegal_byte_sequence,
               "truncated ms strict_gs_check pragma record");
-        PendingStrictGSCheckEntry Entry;
+        PendingMSPragmaStackEntry<bool> Entry;
         Entry.Value = Record[Idx++] != 0;
         Entry.Location = ReadSourceLocation(F, Record[Idx++]);
         Entry.PushLocation = ReadSourceLocation(F, Record[Idx++]);
+        if (Idx >= Record.size() || Record[Idx] > Record.size() - Idx - 1)
+          return llvm::createStringError(
+              std::errc::illegal_byte_sequence,
+              "truncated ms strict_gs_check pragma record");
         Entry.SlotLabel = ReadString(Record, Idx);
-        PendingStrictGSCheckStack.push_back(std::move(Entry));
+        State.Stack.push_back(std::move(Entry));
       }
+      PendingStrictGSCheck = std::move(State);
       break;
     }
 
@@ -4913,6 +4943,9 @@ llvm::Error ASTReader::ReadASTBlock(ModuleFile &F,
       unsigned Idx = 0;
       PendingMSInitSegState State;
       if (Record[Idx++]) {
+        if (Idx >= Record.size() || Record[Idx] > Record.size() - Idx - 1)
+          return llvm::createStringError(std::errc::illegal_byte_sequence,
+                                         "truncated ms init_seg pragma record");
         State.Segment = ReadString(Record, Idx);
         if (Idx >= Record.size())
           return llvm::createStringError(std::errc::illegal_byte_sequence,
@@ -6107,6 +6140,7 @@ void ASTReader::InitializeContext() {
   }
 
   ReadPragmaDiagnosticMappings(Context.getDiagnostics());
+  applyPendingSectionInfos();
 
   // If there were any CUDA special declarations, deserialize them.
   if (!CUDASpecialDeclRefs.empty()) {
@@ -9700,6 +9734,29 @@ void ASTReader::InitializeSema(Sema &S) {
   UpdateSema();
 }
 
+void ASTReader::applyPendingSectionInfos() {
+  if (!ContextObj || PendingSectionInfos.empty())
+    return;
+  for (const auto &Entry : PendingSectionInfos) {
+    NamedDecl *ND = Entry.DeclID.isValid()
+                        ? dyn_cast_or_null<NamedDecl>(GetDecl(Entry.DeclID))
+                        : nullptr;
+    auto [It, Inserted] = ContextObj->SectionInfos.try_emplace(
+        Entry.Name, ND, Entry.PragmaSectionLocation, Entry.SectionFlags);
+    if (!Inserted) {
+      // Keep an existing explicit #pragma section over a later implicit one.
+      bool ExistingExplicit =
+          (It->second.SectionFlags & ASTContext::PSF_Implicit) == 0;
+      bool IncomingImplicit =
+          (Entry.SectionFlags & ASTContext::PSF_Implicit) != 0;
+      if (!(ExistingExplicit && IncomingImplicit))
+        It->second = ASTContext::SectionInfo(ND, Entry.PragmaSectionLocation,
+                                             Entry.SectionFlags);
+    }
+  }
+  PendingSectionInfos.clear();
+}
+
 void ASTReader::UpdateSema() {
   assert(SemaObj && "no Sema to update");
 
@@ -9826,26 +9883,7 @@ void ASTReader::UpdateSema() {
                                  /*Pascal=*/false, StrTy, Loc);
   };
 
-  if (!PendingSectionInfos.empty()) {
-    for (const auto &Entry : PendingSectionInfos) {
-      NamedDecl *ND = Entry.DeclID.isValid()
-                          ? dyn_cast_or_null<NamedDecl>(GetDecl(Entry.DeclID))
-                          : nullptr;
-      auto [It, Inserted] = ContextObj->SectionInfos.try_emplace(
-          Entry.Name, ND, Entry.PragmaSectionLocation, Entry.SectionFlags);
-      if (!Inserted) {
-        // Keep an existing explicit #pragma section over a later implicit one.
-        bool ExistingExplicit =
-            (It->second.SectionFlags & ASTContext::PSF_Implicit) == 0;
-        bool IncomingImplicit =
-            (Entry.SectionFlags & ASTContext::PSF_Implicit) != 0;
-        if (!(ExistingExplicit && IncomingImplicit))
-          It->second = ASTContext::SectionInfo(ND, Entry.PragmaSectionLocation,
-                                               Entry.SectionFlags);
-      }
-    }
-    PendingSectionInfos.clear();
-  }
+  applyPendingSectionInfos();
 
   if (PendingMSSegPragmas) {
     Sema::PragmaStack<StringLiteral *> *Stacks[4] = {
@@ -9857,11 +9895,12 @@ void ASTReader::UpdateSema() {
     for (unsigned I = 0; I < 4; ++I) {
       const auto &Pending = (*PendingMSSegPragmas)[I];
       auto &Dest = *Stacks[I];
+      Dest.Stack.clear();
       bool DropFirst = false;
       if (!Pending.Stack.empty() && Pending.Stack.front().Location.isInvalid() &&
           !Pending.Stack.front().Value) {
         Dest.Stack.emplace_back(CopyStrToCtx(Pending.Stack.front().SlotLabel),
-                                Dest.CurrentValue, Dest.CurrentPragmaLocation,
+                                Dest.DefaultValue, SourceLocation(),
                                 Pending.Stack.front().PushLocation);
         DropFirst = true;
       }
@@ -9871,11 +9910,9 @@ void ASTReader::UpdateSema() {
                                 MakeOptStrLit(Entry.Value, Entry.ValueLoc),
                                 Entry.Location, Entry.PushLocation);
       }
-      if (Pending.CurrentLocation.isValid() || Pending.CurrentValue) {
-        Dest.CurrentValue =
-            MakeOptStrLit(Pending.CurrentValue, Pending.CurrentValueLoc);
-        Dest.CurrentPragmaLocation = Pending.CurrentLocation;
-      }
+      Dest.CurrentValue =
+          MakeOptStrLit(Pending.CurrentValue, Pending.CurrentValueLoc);
+      Dest.CurrentPragmaLocation = Pending.CurrentLocation;
     }
     PendingMSSegPragmas.reset();
   }
@@ -9888,58 +9925,31 @@ void ASTReader::UpdateSema() {
     PendingMSAllocText.clear();
   }
 
-  if (PendingVtorDispCurrentValue) {
+  auto ApplySimpleMSPragmaStack = [&](auto &PendingOpt, auto &Dest) {
+    if (!PendingOpt)
+      return;
+    const auto &Pending = *PendingOpt;
+    Dest.Stack.clear();
     bool DropFirst = false;
-    if (!PendingVtorDispStack.empty() &&
-        PendingVtorDispStack.front().Location.isInvalid()) {
-      SemaObj->VtorDispStack.Stack.emplace_back(
-          CopyStrToCtx(PendingVtorDispStack.front().SlotLabel),
-          SemaObj->VtorDispStack.CurrentValue,
-          SemaObj->VtorDispStack.CurrentPragmaLocation,
-          PendingVtorDispStack.front().PushLocation);
+    if (!Pending.Stack.empty() && Pending.Stack.front().Location.isInvalid()) {
+      Dest.Stack.emplace_back(CopyStrToCtx(Pending.Stack.front().SlotLabel),
+                              Dest.DefaultValue, SourceLocation(),
+                              Pending.Stack.front().PushLocation);
       DropFirst = true;
     }
     for (const auto &Entry :
-         llvm::ArrayRef(PendingVtorDispStack).drop_front(DropFirst ? 1 : 0)) {
-      SemaObj->VtorDispStack.Stack.emplace_back(
-          CopyStrToCtx(Entry.SlotLabel), Entry.Value, Entry.Location,
-          Entry.PushLocation);
+         llvm::ArrayRef(Pending.Stack).drop_front(DropFirst ? 1 : 0)) {
+      Dest.Stack.emplace_back(CopyStrToCtx(Entry.SlotLabel), Entry.Value,
+                              Entry.Location, Entry.PushLocation);
     }
-    if (PendingVtorDispCurrentLocation.isValid()) {
-      SemaObj->VtorDispStack.CurrentValue = *PendingVtorDispCurrentValue;
-      SemaObj->VtorDispStack.CurrentPragmaLocation =
-          PendingVtorDispCurrentLocation;
-    }
-    PendingVtorDispCurrentValue.reset();
-    PendingVtorDispStack.clear();
-  }
+    Dest.CurrentValue = Pending.CurrentValue;
+    Dest.CurrentPragmaLocation = Pending.CurrentLocation;
+    PendingOpt.reset();
+  };
 
-  if (PendingStrictGSCheckCurrentValue) {
-    bool DropFirst = false;
-    if (!PendingStrictGSCheckStack.empty() &&
-        PendingStrictGSCheckStack.front().Location.isInvalid()) {
-      SemaObj->StrictGuardStackCheckStack.Stack.emplace_back(
-          CopyStrToCtx(PendingStrictGSCheckStack.front().SlotLabel),
-          SemaObj->StrictGuardStackCheckStack.CurrentValue,
-          SemaObj->StrictGuardStackCheckStack.CurrentPragmaLocation,
-          PendingStrictGSCheckStack.front().PushLocation);
-      DropFirst = true;
-    }
-    for (const auto &Entry : llvm::ArrayRef(PendingStrictGSCheckStack)
-                                 .drop_front(DropFirst ? 1 : 0)) {
-      SemaObj->StrictGuardStackCheckStack.Stack.emplace_back(
-          CopyStrToCtx(Entry.SlotLabel), Entry.Value, Entry.Location,
-          Entry.PushLocation);
-    }
-    if (PendingStrictGSCheckCurrentLocation.isValid()) {
-      SemaObj->StrictGuardStackCheckStack.CurrentValue =
-          *PendingStrictGSCheckCurrentValue;
-      SemaObj->StrictGuardStackCheckStack.CurrentPragmaLocation =
-          PendingStrictGSCheckCurrentLocation;
-    }
-    PendingStrictGSCheckCurrentValue.reset();
-    PendingStrictGSCheckStack.clear();
-  }
+  ApplySimpleMSPragmaStack(PendingVtorDisp, SemaObj->VtorDispStack);
+  ApplySimpleMSPragmaStack(PendingStrictGSCheck,
+                           SemaObj->StrictGuardStackCheckStack);
 
   if (PendingMSInitSeg) {
     SemaObj->CurInitSeg.Segment =

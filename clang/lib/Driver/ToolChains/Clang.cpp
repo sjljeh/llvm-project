@@ -6384,6 +6384,12 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
                     options::OPT_fno_strict_aliasing,
                     !IsWindowsMSVC && !IsUEFI))
     CmdArgs.push_back("-relaxed-aliasing");
+  // MSVC does not treat misaligned pointer accesses, reference/this
+  // parameters, or memcpy/memmove/memset pointee types as proving pointer
+  // alignment for UB-based optimizations or faulting aligned vector ops.
+  if (!Args.hasFlag(options::OPT_fstrict_alignment,
+                    options::OPT_fno_strict_alignment, !IsWindowsMSVC))
+    CmdArgs.push_back("-relaxed-alignment");
   if (Args.hasFlag(options::OPT_fno_pointer_tbaa, options::OPT_fpointer_tbaa,
                    false))
     CmdArgs.push_back("-no-pointer-tbaa");
@@ -6924,32 +6930,34 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
   Args.AddAllArgs(CmdArgs, options::OPT_R_Group);
 
   unsigned CLWarningLevel = 1; // MSVC defaults to /W1.
-  for (const Arg *A : Args.filtered(options::OPT_W_Group, options::OPT_w)) {
-    const Arg *Orig = A->getAlias() ? A->getAlias() : &A->getBaseArg();
-    switch (Orig->getOption().getID()) {
-    case options::OPT__SLASH_W0:
-    case options::OPT__SLASH_w_flag:
-    case options::OPT_w:
-      CLWarningLevel = 0;
-      break;
-    case options::OPT__SLASH_W1:
-      CLWarningLevel = 1;
-      break;
-    case options::OPT__SLASH_W2:
-      CLWarningLevel = 2;
-      break;
-    case options::OPT__SLASH_W3:
-      CLWarningLevel = 3;
-      break;
-    case options::OPT__SLASH_W4:
-    case options::OPT_WCL4:
-      CLWarningLevel = 4;
-      break;
-    case options::OPT__SLASH_Wall:
-      CLWarningLevel = 5;
-      break;
-    default:
-      break;
+  if (D.IsCLMode()) {
+    for (const Arg *A : Args.filtered(options::OPT_W_Group, options::OPT_w)) {
+      const Arg *Orig = A->getAlias() ? A->getAlias() : &A->getBaseArg();
+      switch (Orig->getOption().getID()) {
+      case options::OPT__SLASH_W0:
+      case options::OPT__SLASH_w_flag:
+      case options::OPT_w:
+        CLWarningLevel = 0;
+        break;
+      case options::OPT__SLASH_W1:
+        CLWarningLevel = 1;
+        break;
+      case options::OPT__SLASH_W2:
+        CLWarningLevel = 2;
+        break;
+      case options::OPT__SLASH_W3:
+        CLWarningLevel = 3;
+        break;
+      case options::OPT__SLASH_W4:
+      case options::OPT_WCL4:
+        CLWarningLevel = 4;
+        break;
+      case options::OPT__SLASH_Wall:
+        CLWarningLevel = 5;
+        break;
+      default:
+        break;
+      }
     }
   }
 
@@ -6994,7 +7002,7 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
       continue;
     }
     A->render(Args, CmdArgs);
-    if (D.IsCLMode()) {
+    if (D.IsCLMode() && CLWarningLevel >= 1 && CLWarningLevel <= 3) {
       const Arg *OrigArg = A->getAlias() ? A->getAlias() : &A->getBaseArg();
       unsigned OrigID = OrigArg->getOption().getID();
       if (OrigID == options::OPT__SLASH_W1 ||
@@ -7109,7 +7117,8 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
   if (Args.hasFlag(options::OPT_pedantic, options::OPT_no_pedantic, false))
     CmdArgs.push_back("-pedantic");
   Args.AddLastArg(CmdArgs, options::OPT_pedantic_errors);
-  Args.AddLastArg(CmdArgs, options::OPT_w);
+  if (!D.IsCLMode() || CLWarningLevel == 0)
+    Args.AddLastArg(CmdArgs, options::OPT_w);
 
   Args.addOptInFlag(CmdArgs, options::OPT_ffixed_point,
                     options::OPT_fno_fixed_point);

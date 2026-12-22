@@ -85,7 +85,8 @@ void checkTargetFeatures(ASTContext &Ctx, DiagnosticsEngine &Diags,
   if (BuiltinID) {
     StringRef FeatureList(Ctx.BuiltinInfo.getRequiredFeatures(BuiltinID));
     bool AllowMSVCScalarSSEThunk = false;
-    if (Ctx.getTargetInfo().getTriple().isWindowsMSVCEnvironment() &&
+    if (LangOpts.MSVCCompat &&
+        Ctx.getTargetInfo().getTriple().isWindowsMSVCEnvironment() &&
         Ctx.getTargetInfo().getTriple().isX86()) {
       switch (BuiltinID) {
       case X86::BI_mm_getcsr:

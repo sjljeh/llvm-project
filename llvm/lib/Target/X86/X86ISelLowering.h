@@ -462,6 +462,10 @@ namespace llvm {
     std::pair<SDValue, SDValue>
     LowerFiberSafeTLSAddress(SDValue Chain, const GlobalValue *GV, SDLoc DL,
                              SelectionDAG &DAG) const override;
+    std::pair<SDValue, SDValue>
+    LowerWindowsGlobalTLSAddress(SDValue Chain, const GlobalValue *GV,
+                                 int64_t Offset, EVT PtrVT, SDLoc DL,
+                                 SelectionDAG &DAG, bool IsVolatile) const;
 
     /// Return true if the specified immediate is legal
     /// icmp immediate, that is the target has icmp instructions which can

@@ -26,11 +26,22 @@
 // W3-SAME: "-Wshift-op-parentheses"
 // W3-SAME: "-Wno-sometimes-uninitialized"
 
-// /W4 must still map to -WCL4 without the /W3 suppressions.
+// /W4 must still map to -WCL4 without the /W3 suppressions, including when
+// overriding an earlier /W3 (/W3 /W4 and /W3 /Wall).
 // RUN: %clang_cl /W4 -### -- %s 2>&1 | FileCheck -check-prefix=W4 %s
+// RUN: %clang_cl /W3 /W4 -### -- %s 2>&1 | FileCheck -check-prefix=W4 %s
+// RUN: %clang_cl /W3 /Wall -### -- %s 2>&1 | FileCheck -check-prefix=WALL %s
 // W4: "-WCL4"
 // W4-NOT: "-Wno-unused-function"
 // W4-NOT: "-Wno-pointer-sign"
+// WALL: "-Weverything"
+// WALL-NOT: "-Wno-unused-function"
+// WALL-NOT: "-Wno-pointer-sign"
+
+// /W0 /W3 must not emit trailing -w disabling warnings.
+// RUN: %clang_cl /W0 /W3 -### -- %s 2>&1 | FileCheck -check-prefix=W0W3 %s
+// W0W3: "-Wall"
+// W0W3-NOT: "-w"
 
 // Explicit /we and /w1..3 flags after /W3 override the /W3 suppressions.
 // RUN: %clang_cl /W3 /we4505 /w14057 -### -- %s 2>&1 | FileCheck -check-prefix=OVERRIDE %s

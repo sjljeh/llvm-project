@@ -94,6 +94,11 @@ void TargetFrameLowering::getCalleeSaves(const MachineFunction &MF,
     CalleeSaves.set(Info.getReg());
 }
 
+ArrayRef<CalleeSavedInfo> TargetFrameLowering::getCalleeSavedInfoForBlock(
+    const MachineFunction &MF, const MachineBasicBlock &MBB) const {
+  return MF.getFrameInfo().getCalleeSavedInfo();
+}
+
 const MCPhysReg *
 TargetFrameLowering::getMustPreserveRegisters(const MachineFunction &MF) const {
   const TargetRegisterInfo &TRI = *MF.getSubtarget().getRegisterInfo();

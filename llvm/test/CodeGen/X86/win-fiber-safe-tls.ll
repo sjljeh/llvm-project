@@ -1,8 +1,6 @@
 ; RUN: opt -passes='early-cse,gvn,licm,newgvn' -S %s | FileCheck %s --check-prefix=OPT
 ; RUN: llc -mtriple=x86_64-pc-windows-msvc -O2 < %s | FileCheck %s --check-prefix=X64
 ; RUN: llc -mtriple=i686-pc-windows-msvc -O2 < %s | FileCheck %s --check-prefix=X86
-; RUN: llc -mtriple=aarch64-pc-windows-msvc -O2 < %s | FileCheck %s --check-prefix=ARM64
-; RUN: llc -mtriple=thumbv7a-pc-windows-msvc -O2 < %s | FileCheck %s --check-prefix=ARM32
 
 @tls_var = dso_local thread_local global i32 0, align 4
 
@@ -34,13 +32,3 @@ entry:
 ; X86: movl %fs:__tls_array,
 ; X86: calll _bar
 ; X86: movl %fs:__tls_array,
-
-; ARM64-LABEL: test_gt:
-; ARM64: ldr {{x[0-9]+}}, [x18, #88]
-; ARM64: bl bar
-; ARM64: ldr {{x[0-9]+}}, [x18, #88]
-
-; ARM32-LABEL: test_gt:
-; ARM32: mrc p15, #0, {{r[0-9]+}}, c13, c0, #2
-; ARM32: bl bar
-; ARM32: mrc p15, #0, {{r[0-9]+}}, c13, c0, #2

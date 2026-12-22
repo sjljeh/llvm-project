@@ -2079,19 +2079,83 @@ Parser::TPResult Parser::isTemplateArgumentList(unsigned TokensToSkip) {
   return TPResult::False;
 }
 
-bool Parser::isUndeclaredTemplateArgList(unsigned TokensToSkip) {
+bool Parser::isUndeclaredTemplateArgList(unsigned TokensToSkip,
+                                         bool IsUnqualified) {
   TPResult TPR = isTemplateArgumentList(TokensToSkip);
   if (TPR == TPResult::False)
     return false;
   // In MSVC delayed-template-parsing mode inside a class template with
   // dependent bases, an unqualified name followed by '<' is likely a member
-  // of a dependent base compared with '<' rather than an undeclared function
-  // template unless the following tokens are unambiguously a template argument
-  // list (e.g. `fn_tmpl<int>(...)`).
-  if (TPR == TPResult::Ambiguous && getLangOpts().MSVCCompat &&
-      getLangOpts().DelayedTemplateParsing &&
-      Actions.isInClassWithDependentBases())
-    return false;
+  // of a dependent base compared with '<' (e.g. `*_format_it < '0' ||
+  // *_format_it > '9'`) rather than an undeclared template unless the tokens
+  // look like a template-id (an unambiguous template argument list, or
+  // '<...>' with no top-level logical/conditional operators immediately
+  // followed by '(' or '::').
+  if (TPR == TPResult::Ambiguous && IsUnqualified &&
+      getLangOpts().MSVCCompat && getLangOpts().DelayedTemplateParsing &&
+      Actions.isInClassWithDependentBases()) {
+    RevertingTentativeParsingAction PA(*this);
+    while (TokensToSkip) {
+      ConsumeAnyToken();
+      --TokensToSkip;
+    }
+    if (!TryConsumeToken(tok::less))
+      return false;
+    unsigned AngleDepth = 1;
+    while (AngleDepth > 0 && !Tok.isOneOf(tok::eof, tok::semi)) {
+      if (Tok.is(tok::l_paren)) {
+        ConsumeParen();
+        SkipUntil(tok::r_paren, StopAtSemi);
+        continue;
+      }
+      if (Tok.is(tok::l_square)) {
+        ConsumeBracket();
+        SkipUntil(tok::r_square, StopAtSemi);
+        continue;
+      }
+      if (Tok.is(tok::l_brace)) {
+        ConsumeBrace();
+        SkipUntil(tok::r_brace, StopAtSemi);
+        continue;
+      }
+      if (Tok.isOneOf(tok::ampamp, tok::pipepipe, tok::question))
+        return false;
+      if (Tok.is(tok::less)) {
+        ++AngleDepth;
+        ConsumeToken();
+        continue;
+      }
+      if (Tok.is(tok::greater)) {
+        --AngleDepth;
+        ConsumeToken();
+        continue;
+      }
+      if (Tok.is(tok::greatergreater)) {
+        if (AngleDepth <= 2) {
+          AngleDepth = 0;
+          ConsumeToken();
+          break;
+        }
+        AngleDepth -= 2;
+        ConsumeToken();
+        continue;
+      }
+      if (Tok.is(tok::greatergreatergreater)) {
+        if (AngleDepth <= 3) {
+          AngleDepth = 0;
+          ConsumeToken();
+          break;
+        }
+        AngleDepth -= 3;
+        ConsumeToken();
+        continue;
+      }
+      ConsumeAnyToken();
+    }
+    if (AngleDepth != 0)
+      return false;
+    return Tok.isOneOf(tok::l_paren, tok::coloncolon);
+  }
   return true;
 }
 

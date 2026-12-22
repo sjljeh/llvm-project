@@ -562,9 +562,15 @@ static bool unswitchTrivialBranch(const ScalarOptions &Opts, Loop &L,
   // side effects and don't have any convergent instructions.
   if (LatchIdx && areLoopExitPHIsTrivial(L, *LoopLatch, *ULExit) &&
       !llvm::any_of(*LoopLatch, [](Instruction &I) {
-        if (const auto *CB = dyn_cast<CallBase>(&I))
+        if (const auto *CB = dyn_cast<CallBase>(&I)) {
           if (CB->isConvergent())
             return true;
+          if (const auto *II = dyn_cast<IntrinsicInst>(CB);
+              II && II->getIntrinsicID() == Intrinsic::threadlocal_address &&
+              (II->getFunction()->isPresplitCoroutine() ||
+               II->getFunction()->hasFnAttribute("fiber-safe-tls")))
+            return true;
+        }
         return I.mayHaveSideEffects();
       })) {
 
@@ -1150,9 +1156,15 @@ static bool unswitchAllTrivialConditions(const ScalarOptions &Opts, Loop &L,
         if (!isa<MemoryPhi>(*Defs->begin()) || (++Defs->begin() != Defs->end()))
           return Changed;
     if (llvm::any_of(*CurrentBB, [](Instruction &I) {
-          if (const auto *CB = dyn_cast<CallBase>(&I))
+          if (const auto *CB = dyn_cast<CallBase>(&I)) {
             if (CB->isConvergent())
               return true;
+            if (const auto *II = dyn_cast<IntrinsicInst>(CB);
+                II && II->getIntrinsicID() == Intrinsic::threadlocal_address &&
+                (II->getFunction()->isPresplitCoroutine() ||
+                 II->getFunction()->hasFnAttribute("fiber-safe-tls")))
+              return true;
+          }
           return I.mayHaveSideEffects() && !I.isDroppable();
         }))
       return Changed;

@@ -114,3 +114,46 @@ catch2:
 done:
   ret double %fsum
 }
+
+declare void @use_i64_5(i64, i64, i64, i64, i64)
+
+; Verify 5 outgoing args (MaxCallFrameSize == 40) + XMM6/XMM7 save in a funclet:
+; XMM saves must start at alignTo(40, 16) = 48 (0x30), disjoint from arg 5 at 32(%rsp),
+; and when 1 GPR CSR is also pushed, stack alloc leaves room so XMMs never overlap the pushed GPR.
+define double @funclet_5args_xmm_no_overlap(double %x, i32 %k) personality ptr @__CxxFrameHandler4 {
+; ASM-LABEL: funclet_5args_xmm_no_overlap:
+; ASM-LABEL: "?catch$2@?0?funclet_5args_xmm_no_overlap@4HA":
+; ASM: pushq %rbp
+; ASM: pushq %{{[a-z0-9]+}}
+; ASM: subq $88, %rsp
+; ASM: .seh_savexmm %xmm{{[0-9]+}}, 48
+; ASM: .seh_savexmm %xmm{{[0-9]+}}, 64
+; ASM: .seh_endprologue
+; ASM: movq $5, 32(%rsp)
+; ASM: callq use_i64_5
+; ASM: addq $88, %rsp
+; ASM: popq %{{[a-z0-9]+}}
+; ASM: popq %rbp
+; ASM: retq # CATCHRET
+entry:
+  %f1 = call double @get_dbl(double %x)
+  invoke void @may_throw()
+          to label %done unwind label %dispatch
+
+dispatch:
+  %cs = catchswitch within none [label %catch] unwind to caller
+
+catch:
+  %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+  %g = call i32 @get_i32() [ "funclet"(token %cp) ]
+  %v1 = call double @get_dbl(double 1.0) [ "funclet"(token %cp) ]
+  %v2 = call double @get_dbl(double %v1) [ "funclet"(token %cp) ]
+  call void @use_i64_5(i64 1, i64 2, i64 3, i64 4, i64 5) [ "funclet"(token %cp) ]
+  %v3 = fadd double %v1, %v2
+  %v4 = call double @get_dbl(double %v3) [ "funclet"(token %cp) ]
+  call void @use_i32s(i32 %g, i32 %g, i32 %g, i32 %g) [ "funclet"(token %cp) ]
+  catchret from %cp to label %done
+
+done:
+  ret double %f1
+}

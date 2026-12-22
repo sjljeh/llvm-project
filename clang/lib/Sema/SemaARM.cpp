@@ -1338,14 +1338,6 @@ bool SemaARM::CheckARMBuiltinFunctionCall(const TargetInfo &TI,
 
 namespace {
 
-struct MSVCAArch64NeonInfo {
-  unsigned NumArgs = 0;
-  int ImmArgIdx = -1;
-  int ImmMin = 0;
-  int ImmMax = 0;
-  bool NeedsIntrinType = true; // At least one param or return is __n* union
-};
-
 bool isMSVCNeonUnion(const ASTContext &Ctx, QualType Ty,
                      unsigned ExpectedBits = 0) {
   const RecordDecl *RD = Ty->getAsRecordDecl();
@@ -1358,47 +1350,138 @@ bool isMSVCNeonUnion(const ASTContext &Ctx, QualType Ty,
   return Bits == 8 || Bits == 16 || Bits == 32 || Bits == 64 || Bits == 128;
 }
 
+enum class MSVCNeonArgKind : uint8_t {
+  None,
+  Void,
+  Vec64,
+  Vec128,
+  Ptr,
+  Int,
+  Int32,
+  Int64,
+  Flt32,
+  Flt64,
+  Ret8,   // __n8 or 8-bit scalar
+  Ret16,  // __n16 or 16-bit scalar
+  Ret32,  // __n32, float, or 32-bit int
+  Ret64,  // __n64, double, or 64-bit int
+};
+
+struct MSVCAArch64NeonInfo {
+  unsigned NumArgs;
+  int ImmArgIdx;
+  int ImmMin;
+  int ImmMax;
+  MSVCNeonArgKind RetKind;
+  MSVCNeonArgKind ArgKinds[3];
+};
+
+static bool matchesMSVCNeonType(const ASTContext &Ctx, QualType Ty,
+                                MSVCNeonArgKind Kind) {
+  switch (Kind) {
+  case MSVCNeonArgKind::None:
+    return true;
+  case MSVCNeonArgKind::Void:
+    return Ty->isVoidType();
+  case MSVCNeonArgKind::Vec64:
+    return isMSVCNeonUnion(Ctx, Ty, 64);
+  case MSVCNeonArgKind::Vec128:
+    return isMSVCNeonUnion(Ctx, Ty, 128);
+  case MSVCNeonArgKind::Ptr:
+    return Ty->isPointerType();
+  case MSVCNeonArgKind::Int:
+    return Ty->isIntegerType();
+  case MSVCNeonArgKind::Int32:
+    return Ty->isIntegerType() && Ctx.getTypeSize(Ty) == 32;
+  case MSVCNeonArgKind::Int64:
+    return Ty->isIntegerType() && Ctx.getTypeSize(Ty) == 64;
+  case MSVCNeonArgKind::Flt32:
+    return Ty->isRealFloatingType() && Ctx.getTypeSize(Ty) == 32;
+  case MSVCNeonArgKind::Flt64:
+    return Ty->isRealFloatingType() && Ctx.getTypeSize(Ty) == 64;
+  case MSVCNeonArgKind::Ret8:
+    return isMSVCNeonUnion(Ctx, Ty, 8) ||
+           (Ty->isIntegerType() && Ctx.getTypeSize(Ty) == 8);
+  case MSVCNeonArgKind::Ret16:
+    return isMSVCNeonUnion(Ctx, Ty, 16) ||
+           ((Ty->isIntegerType() || Ty->isRealFloatingType()) &&
+            Ctx.getTypeSize(Ty) == 16);
+  case MSVCNeonArgKind::Ret32:
+    return isMSVCNeonUnion(Ctx, Ty, 32) ||
+           ((Ty->isIntegerType() || Ty->isRealFloatingType()) &&
+            Ctx.getTypeSize(Ty) == 32);
+  case MSVCNeonArgKind::Ret64:
+    return isMSVCNeonUnion(Ctx, Ty, 64) ||
+           ((Ty->isIntegerType() || Ty->isRealFloatingType()) &&
+            Ctx.getTypeSize(Ty) == 64);
+  }
+  return false;
+}
+
+static MSVCAArch64NeonInfo makeNeonInfo(
+    unsigned NumArgs, int ImmArgIdx, int ImmMin, int ImmMax,
+    MSVCNeonArgKind Ret, MSVCNeonArgKind A0 = MSVCNeonArgKind::None,
+    MSVCNeonArgKind A1 = MSVCNeonArgKind::None,
+    MSVCNeonArgKind A2 = MSVCNeonArgKind::None) {
+  return MSVCAArch64NeonInfo{NumArgs, ImmArgIdx, ImmMin, ImmMax, Ret,
+                             {A0, A1, A2}};
+}
+
 std::optional<MSVCAArch64NeonInfo> parseMSVCAArch64NeonInfo(StringRef Name) {
   if (!Name.starts_with("neon_"))
     return std::nullopt;
   StringRef S = Name.drop_front(5);
+  using K = MSVCNeonArgKind;
 
-  if (S == "combine" || S == "and" || S == "andq" || S == "bic" ||
-      S == "bicq" || S == "eor" || S == "eorq" || S == "orn" || S == "ornq" ||
-      S == "orr" || S == "orrq" || S == "aese" || S == "aesd" ||
+  if (S == "combine")
+    return makeNeonInfo(2, -1, 0, 0, K::Vec128, K::Vec64, K::Vec64);
+  if (S == "and" || S == "bic" || S == "eor" || S == "orn" || S == "orr" ||
       S == "addp32" || S == "smaxp32" || S == "sminp32" || S == "umaxp32" ||
-      S == "uminp32" || S == "faddpsq32" || S == "tbl1_8" || S == "tbl1_q8" ||
-      S == "tbl1_qq8" || S == "pmull_8" || S == "pmull2_8" ||
-      S == "pmull_64" || S == "pmull2_64" || S == "sha1su1" ||
-      S == "sha256su0" || S == "sha512su0")
-    return MSVCAArch64NeonInfo{2, -1, 0, 0, true};
+      S == "uminp32" || S == "tbl1_8")
+    return makeNeonInfo(2, -1, 0, 0, K::Vec64, K::Vec64, K::Vec64);
+  if (S == "andq" || S == "bicq" || S == "eorq" || S == "ornq" || S == "orrq" ||
+      S == "aese" || S == "aesd" || S == "tbl1_qq8" || S == "pmull2_8" ||
+      S == "pmull2_64" || S == "sha1su1" || S == "sha256su0" ||
+      S == "sha512su0")
+    return makeNeonInfo(2, -1, 0, 0, K::Vec128, K::Vec128, K::Vec128);
+  if (S == "tbl1_q8")
+    return makeNeonInfo(2, -1, 0, 0, K::Vec64, K::Vec128, K::Vec64);
+  if (S == "pmull_8" || S == "pmull_64")
+    return makeNeonInfo(2, -1, 0, 0, K::Vec128, K::Vec64, K::Vec64);
+  if (S == "faddpsq32")
+    return makeNeonInfo(2, -1, 0, 0, K::Ret32, K::Vec128, K::Vec128);
 
-  if (S == "not" || S == "notq" || S == "aesmc" || S == "aesimc" ||
-      S == "addps64" || S == "faddps32" || S == "faddpsq64" ||
-      S == "fmaxps32" || S == "fmaxps64" || S == "fminps32" ||
-      S == "fminps64" || S == "fmaxv" || S == "fminv" || S == "rev16" ||
-      S == "rev16q" || S == "rev32_8" || S == "rev32_16" || S == "rev32q_8" ||
-      S == "rev32q_16" || S == "rev64_8" || S == "rev64_16" ||
-      S == "rev64_32" || S == "rev64q_8" || S == "rev64q_16" ||
-      S == "rev64q_32")
-    return MSVCAArch64NeonInfo{1, -1, 0, 0, true};
+  if (S == "not" || S == "rev16" || S == "rev32_8" || S == "rev32_16" ||
+      S == "rev64_8" || S == "rev64_16" || S == "rev64_32")
+    return makeNeonInfo(1, -1, 0, 0, K::Vec64, K::Vec64);
+  if (S == "notq" || S == "aesmc" || S == "aesimc" || S == "rev16q" ||
+      S == "rev32q_8" || S == "rev32q_16" || S == "rev64q_8" ||
+      S == "rev64q_16" || S == "rev64q_32")
+    return makeNeonInfo(1, -1, 0, 0, K::Vec128, K::Vec128);
+  if (S == "addps64" || S == "faddpsq64" || S == "fmaxps64" || S == "fminps64")
+    return makeNeonInfo(1, -1, 0, 0, K::Ret64, K::Vec128);
+  if (S == "faddps32" || S == "fmaxps32" || S == "fminps32")
+    return makeNeonInfo(1, -1, 0, 0, K::Ret32, K::Vec64);
+  if (S == "fmaxv" || S == "fminv")
+    return makeNeonInfo(1, -1, 0, 0, K::Ret32, K::Vec128);
 
   if (S == "sha1hui")
-    return MSVCAArch64NeonInfo{1, -1, 0, 0, false};
-
-  if (S == "sha1cui" || S == "sha1mui" || S == "sha1pui" || S == "sha1su0" ||
-      S == "sha256h" || S == "sha256h2" || S == "sha256su1" ||
+    return makeNeonInfo(1, -1, 0, 0, K::Int32, K::Int32);
+  if (S == "sha1cui" || S == "sha1mui" || S == "sha1pui")
+    return makeNeonInfo(3, -1, 0, 0, K::Vec128, K::Vec128, K::Int32, K::Vec128);
+  if (S == "sha1su0" || S == "sha256h" || S == "sha256h2" || S == "sha256su1" ||
       S == "sha512h" || S == "sha512h2" || S == "sha512su1")
-    return MSVCAArch64NeonInfo{3, -1, 0, 0, true};
+    return makeNeonInfo(3, -1, 0, 0, K::Vec128, K::Vec128, K::Vec128,
+                        K::Vec128);
 
   if (S == "dups32")
-    return MSVCAArch64NeonInfo{2, 1, 0, 1, true};
+    return makeNeonInfo(2, 1, 0, 1, K::Ret32, K::Vec64, K::Int);
   if (S == "dups32q")
-    return MSVCAArch64NeonInfo{2, 1, 0, 3, true};
+    return makeNeonInfo(2, 1, 0, 3, K::Ret32, K::Vec128, K::Int);
   if (S == "dups64")
-    return MSVCAArch64NeonInfo{2, 1, 0, 0, true};
+    return makeNeonInfo(2, 1, 0, 0, K::Ret64, K::Vec64, K::Int);
   if (S == "dups64q")
-    return MSVCAArch64NeonInfo{2, 1, 0, 1, true};
+    return makeNeonInfo(2, 1, 0, 1, K::Ret64, K::Vec128, K::Int);
 
   size_t Underscore = S.find('_');
   if (Underscore != StringRef::npos) {
@@ -1417,22 +1500,37 @@ std::optional<MSVCAArch64NeonInfo> parseMSVCAArch64NeonInfo(StringRef Name) {
     if (!W)
       return std::nullopt;
     unsigned Lanes = (IsQ ? 128 : 64) / W;
+    K VecK = IsQ ? K::Vec128 : K::Vec64;
 
+    if (Pfx == "smov64" && W <= 32)
+      return makeNeonInfo(2, 1, 0, static_cast<int>(Lanes - 1), K::Int64, VecK,
+                          K::Int);
     if (Pfx == "ld1m" || Pfx == "ld1r")
-      return MSVCAArch64NeonInfo{1, -1, 0, 0, true};
-    if (Pfx == "ld1s" || Pfx == "st1s")
-      return MSVCAArch64NeonInfo{3, 2, 0, static_cast<int>(Lanes - 1), true};
-    if (Pfx == "st1m" || Pfx == "trn1" || Pfx == "trn2" || Pfx == "uzp1" ||
-        Pfx == "uzp2" || Pfx == "zip1" || Pfx == "zip2")
-      return MSVCAArch64NeonInfo{2, -1, 0, 0, true};
+      return makeNeonInfo(1, -1, 0, 0, VecK, K::Ptr);
+    if (Pfx == "ld1s")
+      return makeNeonInfo(3, 2, 0, static_cast<int>(Lanes - 1), VecK, K::Ptr,
+                          VecK, K::Int);
+    if (Pfx == "st1m")
+      return makeNeonInfo(2, -1, 0, 0, K::Void, K::Ptr, VecK);
+    if (Pfx == "st1s")
+      return makeNeonInfo(3, 2, 0, static_cast<int>(Lanes - 1), K::Void, K::Ptr,
+                          VecK, K::Int);
+    if ((Pfx == "trn1" || Pfx == "trn2" || Pfx == "uzp1" || Pfx == "uzp2" ||
+         Pfx == "zip1" || Pfx == "zip2") &&
+        Lanes >= 2)
+      return makeNeonInfo(2, -1, 0, 0, VecK, VecK, VecK);
     if (!IsQ && W <= 32) {
-      if (Pfx == "smull" || Pfx == "smull2" || Pfx == "umull" ||
-          Pfx == "umull2")
-        return MSVCAArch64NeonInfo{2, -1, 0, 0, true};
-      if (Pfx == "smlal" || Pfx == "smlal2" || Pfx == "smlsl" ||
-          Pfx == "smlsl2" || Pfx == "umlal" || Pfx == "umlal2" ||
-          Pfx == "umlsl" || Pfx == "umlsl2")
-        return MSVCAArch64NeonInfo{3, -1, 0, 0, true};
+      if (Pfx == "smull" || Pfx == "umull")
+        return makeNeonInfo(2, -1, 0, 0, K::Vec128, K::Vec64, K::Vec64);
+      if (Pfx == "smull2" || Pfx == "umull2")
+        return makeNeonInfo(2, -1, 0, 0, K::Vec128, K::Vec128, K::Vec128);
+      if (Pfx == "smlal" || Pfx == "smlsl" || Pfx == "umlal" || Pfx == "umlsl")
+        return makeNeonInfo(3, -1, 0, 0, K::Vec128, K::Vec128, K::Vec64,
+                            K::Vec64);
+      if (Pfx == "smlal2" || Pfx == "smlsl2" || Pfx == "umlal2" ||
+          Pfx == "umlsl2")
+        return makeNeonInfo(3, -1, 0, 0, K::Vec128, K::Vec128, K::Vec128,
+                            K::Vec128);
     }
     return std::nullopt;
   }
@@ -1456,16 +1554,24 @@ std::optional<MSVCAArch64NeonInfo> parseMSVCAArch64NeonInfo(StringRef Name) {
   }
 
   if ((Stem == "duprf" || Stem == "dupqrf") && (W == 32 || W == 64))
-    return MSVCAArch64NeonInfo{1, -1, 0, 0, true};
+    return makeNeonInfo(1, -1, 0, 0, Stem.contains('q') ? K::Vec128 : K::Vec64,
+                        W == 32 ? K::Flt32 : K::Flt64);
   if (Stem == "dupr" || Stem == "dupqr")
-    return MSVCAArch64NeonInfo{1, -1, 0, 0, true};
+    return makeNeonInfo(1, -1, 0, 0, Stem.contains('q') ? K::Vec128 : K::Vec64,
+                        W == 64 ? K::Int64 : K::Int32);
   if ((Stem == "insrf" || Stem == "insqrf") && (W == 32 || W == 64)) {
-    unsigned Lanes = (Stem.contains('q') ? 128 : 64) / W;
-    return MSVCAArch64NeonInfo{3, 1, 0, static_cast<int>(Lanes - 1), true};
+    bool IsQ = Stem.contains('q');
+    K VecK = IsQ ? K::Vec128 : K::Vec64;
+    unsigned Lanes = (IsQ ? 128 : 64) / W;
+    return makeNeonInfo(3, 1, 0, static_cast<int>(Lanes - 1), VecK, VecK,
+                        K::Int, W == 32 ? K::Flt32 : K::Flt64);
   }
   if (Stem == "insr" || Stem == "insqr") {
-    unsigned Lanes = (Stem.contains('q') ? 128 : 64) / W;
-    return MSVCAArch64NeonInfo{3, 1, 0, static_cast<int>(Lanes - 1), true};
+    bool IsQ = Stem.contains('q');
+    K VecK = IsQ ? K::Vec128 : K::Vec64;
+    unsigned Lanes = (IsQ ? 128 : 64) / W;
+    return makeNeonInfo(3, 1, 0, static_cast<int>(Lanes - 1), VecK, VecK,
+                        K::Int, W == 64 ? K::Int64 : K::Int32);
   }
 
   bool IsQ = Stem.ends_with("q") && Stem != "cmeq" && Stem != "fcmeq";
@@ -1474,31 +1580,50 @@ std::optional<MSVCAArch64NeonInfo> parseMSVCAArch64NeonInfo(StringRef Name) {
               Stem == "sshris" || Stem == "ushris");
   StringRef Op = (IsQ || IsS) ? Stem.drop_back(1) : Stem;
   unsigned Lanes = (IsQ ? 128 : 64) / W;
+  K VecK = IsQ ? K::Vec128 : K::Vec64;
 
   if (Op == "add" || Op == "sub" || Op == "mul" || Op == "smax" ||
       Op == "smin" || Op == "umax" || Op == "umin" || Op == "cmeq" ||
-      Op == "cmge" || Op == "cmgt" || Op == "cmhi" || Op == "cmhs" ||
-      Op == "fadd" || Op == "fsub" || Op == "fmul" || Op == "fmax" ||
-      Op == "fmin" || Op == "fcmeq" || Op == "fcmge" || Op == "fcmgt")
-    return MSVCAArch64NeonInfo{2, -1, 0, 0, true};
+      Op == "cmge" || Op == "cmgt" || Op == "cmhi" || Op == "cmhs")
+    return makeNeonInfo(2, -1, 0, 0, VecK, VecK, VecK);
+
+  if ((Op == "fadd" || Op == "fsub" || Op == "fmul" || Op == "fmax" ||
+       Op == "fmin" || Op == "fcmeq" || Op == "fcmge" || Op == "fcmgt") &&
+      (W == 16 || W == 32 || W == 64))
+    return makeNeonInfo(2, -1, 0, 0, VecK, VecK, VecK);
 
   if (Op == "mla" || Op == "mls")
-    return MSVCAArch64NeonInfo{3, -1, 0, 0, true};
+    return makeNeonInfo(3, -1, 0, 0, VecK, VecK, VecK, VecK);
 
-  if (Op == "addv" || Op == "smaxv" || Op == "sminv" || Op == "umaxv" ||
-      Op == "uminv" || Op == "cmeqz" || Op == "cmgez" || Op == "cmgtz" ||
-      Op == "cmlez" || Op == "cmltz" || Op == "fcmeqz" || Op == "fcmgez" ||
-      Op == "fcmgtz" || Op == "fcmlez" || Op == "fcmltz")
-    return MSVCAArch64NeonInfo{1, -1, 0, 0, true};
+  if ((Op == "addv" || Op == "smaxv" || Op == "sminv" || Op == "umaxv" ||
+       Op == "uminv") &&
+      W <= 32 && Lanes >= 4) {
+    K RetK = (W == 8) ? K::Ret8 : (W == 16 ? K::Ret16 : K::Ret32);
+    return makeNeonInfo(1, -1, 0, 0, RetK, VecK);
+  }
+
+  if (Op == "cmeqz" || Op == "cmgez" || Op == "cmgtz" || Op == "cmlez" ||
+      Op == "cmltz")
+    return makeNeonInfo(1, -1, 0, 0, VecK, VecK);
+
+  if ((Op == "fcmeqz" || Op == "fcmgez" || Op == "fcmgtz" || Op == "fcmlez" ||
+       Op == "fcmltz") &&
+      (W == 16 || W == 32 || W == 64))
+    return makeNeonInfo(1, -1, 0, 0, VecK, VecK);
 
   if (Op == "shli")
-    return MSVCAArch64NeonInfo{2, 1, 0, static_cast<int>(W - 1), true};
+    return makeNeonInfo(2, 1, 0, static_cast<int>(W - 1), VecK, VecK, K::Int);
   if (Op == "sshri" || Op == "ushri")
-    return MSVCAArch64NeonInfo{2, 1, 1, static_cast<int>(W), true};
+    return makeNeonInfo(2, 1, 1, static_cast<int>(W), VecK, VecK, K::Int);
   if (Op == "ext")
-    return MSVCAArch64NeonInfo{3, 2, 0, static_cast<int>(Lanes - 1), true};
-  if (Op == "smov" || Op == "umov")
-    return MSVCAArch64NeonInfo{2, 1, 0, static_cast<int>(Lanes - 1), true};
+    return makeNeonInfo(3, 2, 0, static_cast<int>(Lanes - 1), VecK, VecK, VecK,
+                        K::Int);
+  if (Op == "smov" || Op == "umov") {
+    K RetK = (W == 8) ? K::Ret8
+                      : (W == 16 ? K::Ret16 : (W == 32 ? K::Ret32 : K::Ret64));
+    return makeNeonInfo(2, 1, 0, static_cast<int>(Lanes - 1), RetK, VecK,
+                        K::Int);
+  }
 
   return std::nullopt;
 }
@@ -1518,18 +1643,13 @@ bool SemaARM::isMSVCAArch64NeonIntrinsicDecl(const FunctionDecl *FD) const {
     return false;
 
   ASTContext &Ctx = getASTContext();
-  if (!Info->NeedsIntrinType) {
-    // neon_sha1hui: unsigned int(unsigned int)
-    return FPT->getReturnType()->isIntegerType() &&
-           Ctx.getTypeSize(FPT->getReturnType()) == 32 &&
-           FPT->getParamType(0)->isIntegerType() &&
-           Ctx.getTypeSize(FPT->getParamType(0)) == 32;
+  if (!matchesMSVCNeonType(Ctx, FPT->getReturnType(), Info->RetKind))
+    return false;
+  for (unsigned I = 0; I < Info->NumArgs; ++I) {
+    if (!matchesMSVCNeonType(Ctx, FPT->getParamType(I), Info->ArgKinds[I]))
+      return false;
   }
-
-  bool SawIntrinUnion = isMSVCNeonUnion(Ctx, FPT->getReturnType());
-  for (QualType PT : FPT->param_types())
-    SawIntrinUnion |= isMSVCNeonUnion(Ctx, PT);
-  return SawIntrinUnion;
+  return true;
 }
 
 bool SemaARM::CheckAArch64BuiltinFunctionCall(const TargetInfo &TI,
@@ -1541,8 +1661,10 @@ bool SemaARM::CheckAArch64BuiltinFunctionCall(const TargetInfo &TI,
       return true;
     std::optional<MSVCAArch64NeonInfo> Info =
         parseMSVCAArch64NeonInfo(FD->getName());
-    if (!Info)
+    if (!Info) {
+      SemaRef.Diag(TheCall->getBeginLoc(), diag::err_builtin_target_unsupported);
       return true;
+    }
     if (Info->ImmArgIdx >= 0 &&
         static_cast<unsigned>(Info->ImmArgIdx) < TheCall->getNumArgs())
       return SemaRef.BuiltinConstantArgRange(TheCall, Info->ImmArgIdx,

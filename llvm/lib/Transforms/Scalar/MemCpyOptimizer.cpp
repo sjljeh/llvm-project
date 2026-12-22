@@ -1721,6 +1721,10 @@ bool MemCpyOptPass::performStackMoveOptzn(Instruction *Load, Instruction *Store,
         UseCaptureInfo CI = DetermineUseCaptureKind(U, AI);
         if (capturesAnyProvenance(CI.UseCC))
           return false;
+        // WinEH catchpad requires its catch-object slot to remain a direct
+        // static alloca (not rewritten to a GEP or overaligned via merging).
+        if (isa<CatchPadInst>(UI))
+          return false;
         AddressCaptured |= capturesAddress(CI.UseCC);
 
         if (UI->mayReadOrWriteMemory()) {

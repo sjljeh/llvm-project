@@ -427,6 +427,7 @@ private:
     MCSymbol *Symbol;
   };
   struct ProcedureContext {
+    std::string Name;
     StringMap<ProcedureSymbol> Symbols;
     SmallVector<std::string, 4> SymbolOrder;
     MasmCallingConv CallingConv = MasmCallingConv::None;
@@ -508,26 +509,43 @@ private:
   StringMap<std::string> AssumedSegments;
   bool HasExplicitSegAssume = false;
 
-  /// Stack of active MASM SEGMENT names (lowercase).
+  /// Stack of active MASM SEGMENT names (lowercase) and CODE segment names.
   SmallVector<std::string, 4> SegmentNameStack;
+  SmallVector<std::string, 4> CodeSegmentStack;
 
   /// Maps symbols explicitly defined or declared EXTERN inside a SEGMENT to
   /// that segment's lowercase name, plus tracks EXTERN symbols declared
-  /// outside any SEGMENT.
+  /// outside any SEGMENT and procedure-scoped placeholder symbol names.
   DenseMap<const MCSymbol *, std::string> SymbolSegments;
   DenseSet<const MCSymbol *> ExternalSymbolsOutsideSeg;
+  DenseMap<const MCSymbol *, std::string> ProcPlaceholderNames;
 
-  /// Tracks colon-defined labels (and their MCSymbols) so bare references
-  /// emit immediates instead of memory loads, matching ml.exe / ml64.exe.
+  /// Tracks global colon-defined labels (and all colon-label MCSymbols) so
+  /// bare references emit immediates instead of memory loads, matching ml/ml64.
   StringSet<> DefinedCodeLabels;
   DenseSet<const MCSymbol *> DefinedCodeLabelSyms;
 
-  /// Forward-scanned symbol -> lowercase segment name and forward-scanned
-  /// code labels (colon labels, PROCs, NEAR/FAR labels, EXTERN :PROC).
+  /// Real source file buffer IDs (main file + INCLUDEd files), excluding
+  /// macro/repeat expansion buffers so forward scanning stays linear-time.
+  SmallVector<unsigned, 8> SourceFileBufferIDs;
+
+  /// Unified forward-scanned declarations across source file buffers:
+  ///   - ForwardSymSegments: symbol key -> lowercase segment name
+  ///   - ForwardCodeLabels: global code labels (::, top-level :, PROC, EXTERN :PROC)
+  ///   - ForwardProcLocalLabels: proc key -> local single-colon label keys
+  ///   - ForwardVarTypes: variable key -> {type name, element count}
+  struct ForwardVarInfo {
+    std::string TypeName;
+    unsigned Length = 1;
+  };
   mutable StringMap<std::string> ForwardSymSegments;
   mutable StringSet<> ForwardCodeLabels;
-  mutable unsigned ForwardSegScannedBufCount = 0;
-  void scanForwardSegmentSymbols() const;
+  mutable StringMap<StringSet<>> ForwardProcLocalLabels;
+  mutable StringMap<ForwardVarInfo> ForwardVarTypes;
+  mutable size_t ForwardScannedFileCount = 0;
+  mutable size_t ForwardScannedTypeCount = 0;
+  mutable size_t ForwardScannedVarCount = 0;
+  void scanForwardDecls() const;
 
   /// Maps canonical procedure names to PROTO/PROC metadata for INVOKE.
   StringMap<MasmProtoInfo> Prototypes;
@@ -541,11 +559,6 @@ private:
   /// Maps data location names to types.
   StringMap<AsmTypeInfo> KnownType;
 
-  /// Forward-scanned variable -> struct/typedef type names for resolving
-  /// forward-referenced struct variable fields (e.g. `Var.Field`).
-  mutable StringMap<std::string> ForwardVarTypeNames;
-  mutable unsigned ForwardVarScannedBufCount = 0;
-  void scanForwardStructVarDecls() const;
   bool findKnownOrForwardType(StringRef Name, AsmTypeInfo &Info) const;
 
   /// Stack of active macro instantiations.
@@ -807,6 +820,7 @@ public:
     std::string LowerSeg = SegName.lower();
     SegmentNameStack.push_back(LowerSeg);
     if (IsCode) {
+      CodeSegmentStack.push_back(LowerSeg);
       auto It = AssumedSegments.find("cs");
       if (It == AssumedSegments.end() || It->second != "flat") {
         AssumedSegments["cs"] = LowerSeg;
@@ -815,8 +829,16 @@ public:
     }
   }
   void popSegment() override {
-    if (!SegmentNameStack.empty())
-      SegmentNameStack.pop_back();
+    if (SegmentNameStack.empty())
+      return;
+    std::string Popped = SegmentNameStack.pop_back_val();
+    if (!CodeSegmentStack.empty() && CodeSegmentStack.back() == Popped) {
+      CodeSegmentStack.pop_back();
+      auto It = AssumedSegments.find("cs");
+      if (!CodeSegmentStack.empty() &&
+          (It == AssumedSegments.end() || It->second != "flat"))
+        AssumedSegments["cs"] = CodeSegmentStack.back();
+    }
   }
   StringRef getCurrentSegmentName() const override {
     return SegmentNameStack.empty() ? StringRef()
@@ -829,8 +851,14 @@ public:
       return It->second;
     if (Sym->isInSection())
       return Sym->getSection().getName().lower();
-    scanForwardSegmentSymbols();
-    if (auto It = ForwardSymSegments.find(identifierKey(Sym->getName()));
+    StringRef LookupName = Sym->getName();
+    if (auto It = ProcPlaceholderNames.find(Sym);
+        It != ProcPlaceholderNames.end())
+      LookupName = It->second;
+    if (LookupName.empty())
+      return "";
+    scanForwardDecls();
+    if (auto It = ForwardSymSegments.find(identifierKey(LookupName));
         It != ForwardSymSegments.end())
       return It->second;
     return "";
@@ -846,7 +874,16 @@ public:
       return true;
     if (DefinedCodeLabels.contains(Key) || DeclaredProcs.contains(Key))
       return true;
-    scanForwardSegmentSymbols();
+    scanForwardDecls();
+    if (!ProcedureContexts.empty() && ScopedLabels) {
+      if (auto It = ForwardProcLocalLabels.find(ProcedureContexts.back().Name);
+          It != ForwardProcLocalLabels.end() && It->second.contains(Key))
+        return true;
+    } else if (!ScopedLabels) {
+      for (const auto &Entry : ForwardProcLocalLabels)
+        if (Entry.second.contains(Key))
+          return true;
+    }
     return ForwardCodeLabels.contains(Key);
   }
 
@@ -1374,6 +1411,7 @@ MasmParser::MasmParser(SourceMgr &SM, MCContext &Ctx, MCStreamer &Out,
   SavedDiagContext = SrcMgr.getDiagContext();
   // Set our own handler which calls the saved handler.
   SrcMgr.setDiagHandler(DiagHandler, this);
+  SourceFileBufferIDs.push_back(CurBuffer);
   Lexer.setBuffer(SrcMgr.getMemoryBuffer(CurBuffer)->getBuffer());
   EndStatementAtEOFStack.push_back(true);
 
@@ -1738,15 +1776,19 @@ MCSymbol *MasmParser::getProcedureSymbol(StringRef Name, bool IsDefinition) {
                          ? getContext().createTempSymbol()
                          : getContext().createLocalSymbol(Name);
   if (Procedure.Symbols.try_emplace(Key, ProcedureSymbol{Name.str(), Symbol})
-          .second)
+          .second) {
     Procedure.SymbolOrder.push_back(Key);
+    ProcPlaceholderNames[Symbol] = Name.str();
+  }
   return Symbol;
 }
 
 void MasmParser::enterProcedure(MCSymbol *Symbol, StringRef DisplayName,
                                 SMLoc Loc) {
   ProcedureContexts.emplace_back();
-  DeclaredProcs.insert(identifierKey(DisplayName));
+  std::string ProcKey = identifierKey(DisplayName);
+  ProcedureContexts.back().Name = ProcKey;
+  DeclaredProcs.insert(ProcKey);
   if (Symbol) {
     DefinedCodeLabelSyms.insert(Symbol);
     if (!SegmentNameStack.empty())
@@ -2086,6 +2128,7 @@ bool MasmParser::enterIncludeFile(const std::string &Filename) {
     return true;
 
   CurBuffer = NewBuf;
+  SourceFileBufferIDs.push_back(NewBuf);
   Lexer.setBuffer(SrcMgr.getMemoryBuffer(CurBuffer)->getBuffer());
   EndStatementAtEOFStack.push_back(true);
   return false;
@@ -3326,7 +3369,8 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
       Out.emitLabel(Sym, IDLoc);
       if (!SegmentNameStack.empty())
         SymbolSegments[Sym] = SegmentNameStack.back();
-      DefinedCodeLabels.insert(identifierKey(IDVal));
+      if (IsGlobal || ProcedureContexts.empty())
+        DefinedCodeLabels.insert(identifierKey(IDVal));
       DefinedCodeLabelSyms.insert(Sym);
     }
     return false;
@@ -8307,31 +8351,35 @@ bool MasmParser::lookUpField(StringRef Name, AsmFieldInfo &Info) const {
   return lookUpField(Base, Member, Info);
 }
 
-void MasmParser::scanForwardStructVarDecls() const {
-  unsigned NumBufs = SrcMgr.getNumBuffers();
-  if (ForwardVarScannedBufCount == NumBufs)
+void MasmParser::scanForwardDecls() const {
+  size_t FileCount = SourceFileBufferIDs.size();
+  size_t TypeCount = Structs.size() + Typedefs.size();
+  size_t VarCount = Variables.size();
+  if (ForwardScannedFileCount == FileCount &&
+      ForwardScannedTypeCount == TypeCount &&
+      ForwardScannedVarCount == VarCount)
     return;
-  ForwardVarScannedBufCount = NumBufs;
-  ForwardVarTypeNames.clear();
+  ForwardScannedFileCount = FileCount;
+  ForwardScannedTypeCount = TypeCount;
+  ForwardScannedVarCount = VarCount;
+
+  ForwardVarTypes.clear();
+  ForwardSymSegments.clear();
+  ForwardCodeLabels.clear();
+  ForwardProcLocalLabels.clear();
+
+  const bool Is64Bit = Ctx.getTargetTriple().isArch64Bit();
 
   auto StripComment = [](StringRef Line) -> StringRef {
-    bool InSingle = false;
-    bool InDouble = false;
+    bool InSingle = false, InDouble = false;
     for (size_t I = 0, E = Line.size(); I < E; ++I) {
       char C = Line[I];
-      if (InSingle) {
-        if (C == '\'')
-          InSingle = false;
-      } else if (InDouble) {
-        if (C == '"')
-          InDouble = false;
-      } else if (C == '\'') {
-        InSingle = true;
-      } else if (C == '"') {
-        InDouble = true;
-      } else if (C == ';') {
+      if (C == '\'' && !InDouble)
+        InSingle = !InSingle;
+      else if (C == '"' && !InSingle)
+        InDouble = !InDouble;
+      else if (C == ';' && !InSingle && !InDouble)
         return Line.slice(0, I);
-      }
     }
     return Line;
   };
@@ -8354,201 +8402,26 @@ void MasmParser::scanForwardStructVarDecls() const {
     return Tok;
   };
 
-  auto IsBlockStart = [](StringRef First) {
-    return First.equals_insensitive("repeat") ||
-           First.equals_insensitive("rept") ||
-           First.equals_insensitive("for") ||
-           First.equals_insensitive("forc") ||
-           First.equals_insensitive("irp") ||
-           First.equals_insensitive("irpc") ||
-           First.equals_insensitive("while");
-  };
-
-  // Pass 1: collect all STRUCT/STRUC/UNION/TYPEDEF names across loaded buffers.
-  StringSet<> KnownTypeNames;
-  for (const auto &Entry : Structs)
-    KnownTypeNames.insert(Entry.getKey());
-  for (const auto &Entry : Typedefs)
-    KnownTypeNames.insert(Entry.getKey());
-
-  for (unsigned BufID = 1; BufID <= NumBufs; ++BufID) {
-    const MemoryBuffer *Buf = SrcMgr.getMemoryBuffer(BufID);
-    if (!Buf)
-      continue;
-    StringRef Data = Buf->getBuffer();
-    unsigned StructDepth = 0;
-    unsigned MacroDepth = 0;
-    while (!Data.empty()) {
-      auto [RawLine, Rest] = Data.split('\n');
-      Data = Rest;
-      StringRef Line = StripComment(RawLine).trim();
-      if (Line.empty())
-        continue;
-      StringRef S = Line;
-      StringRef T0 = NextWord(S);
-      StringRef T1 = NextWord(S);
-      if (T0.equals_insensitive("endm")) {
-        if (MacroDepth > 0)
-          --MacroDepth;
-        continue;
-      }
-      if (T1.equals_insensitive("macro") || IsBlockStart(T0)) {
-        ++MacroDepth;
-        continue;
-      }
-      if (MacroDepth > 0)
-        continue;
-      if (T1.equals_insensitive("struct") || T1.equals_insensitive("struc") ||
-          T1.equals_insensitive("union")) {
-        if (StructDepth == 0 && !T0.empty())
-          KnownTypeNames.insert(identifierKey(T0));
-        ++StructDepth;
-      } else if (T1.equals_insensitive("ends")) {
-        if (StructDepth > 0)
-          --StructDepth;
-      } else if (StructDepth == 0 && T1.equals_insensitive("typedef") &&
-                 !T0.empty()) {
-        KnownTypeNames.insert(identifierKey(T0));
-      }
-    }
-  }
-
-  if (KnownTypeNames.empty())
-    return;
-
-  // Pass 2: collect top-level typed struct variable declarations.
-  auto IsLangType = [](StringRef W) {
-    return W.equals_insensitive("c") || W.equals_insensitive("syscall") ||
-           W.equals_insensitive("stdcall") || W.equals_insensitive("pascal") ||
-           W.equals_insensitive("fortran") || W.equals_insensitive("basic");
-  };
-
-  for (unsigned BufID = 1; BufID <= NumBufs; ++BufID) {
-    const MemoryBuffer *Buf = SrcMgr.getMemoryBuffer(BufID);
-    if (!Buf)
-      continue;
-    StringRef Data = Buf->getBuffer();
-    unsigned StructDepth = 0;
-    unsigned MacroDepth = 0;
-    while (!Data.empty()) {
-      auto [RawLine, Rest] = Data.split('\n');
-      Data = Rest;
-      StringRef Line = StripComment(RawLine).trim();
-      if (Line.empty())
-        continue;
-      StringRef S = Line;
-      StringRef T0 = NextWord(S);
-      StringRef T1 = NextWord(S);
-      if (T0.equals_insensitive("endm")) {
-        if (MacroDepth > 0)
-          --MacroDepth;
-        continue;
-      }
-      if (T1.equals_insensitive("macro") || IsBlockStart(T0)) {
-        ++MacroDepth;
-        continue;
-      }
-      if (MacroDepth > 0)
-        continue;
-      if (T1.equals_insensitive("struct") || T1.equals_insensitive("struc") ||
-          T1.equals_insensitive("union")) {
-        ++StructDepth;
-        continue;
-      }
-      if (T1.equals_insensitive("ends")) {
-        if (StructDepth > 0)
-          --StructDepth;
-        continue;
-      }
-      if (StructDepth > 0)
-        continue;
-
-      if (T0.equals_insensitive("extern") || T0.equals_insensitive("extrn") ||
-          T0.equals_insensitive("externdef")) {
-        StringRef Rem = Line.drop_front(T0.size()).ltrim(" \t");
-        SmallVector<StringRef, 4> Items;
-        Rem.split(Items, ',');
-        for (StringRef Item : Items) {
-          size_t Colon = Item.find(':');
-          if (Colon == StringRef::npos)
-            continue;
-          StringRef LHS = Item.slice(0, Colon).trim();
-          StringRef RHS = Item.substr(Colon + 1).trim();
-          // Skip optional calling-convention langtype before the symbol name.
-          StringRef TmpL = LHS;
-          StringRef W0 = NextWord(TmpL);
-          StringRef W1 = NextWord(TmpL);
-          StringRef SymName = (!W1.empty() && IsLangType(W0)) ? W1 : W0;
-          StringRef TypeName = NextWord(RHS);
-          if (!SymName.empty() && !TypeName.empty() &&
-              KnownTypeNames.contains(identifierKey(TypeName)))
-            ForwardVarTypeNames.try_emplace(identifierKey(SymName),
-                                            TypeName.str());
-        }
-        continue;
-      }
-
-      if (T0.empty() || T0.ends_with(':') || T1.empty())
-        continue;
-
-      if (T1.equals_insensitive("label")) {
-        StringRef T2 = NextWord(S);
-        if (!T2.empty() && KnownTypeNames.contains(identifierKey(T2)))
-          ForwardVarTypeNames.try_emplace(identifierKey(T0), T2.str());
-      } else if (KnownTypeNames.contains(identifierKey(T1))) {
-        ForwardVarTypeNames.try_emplace(identifierKey(T0), T1.str());
-      }
-    }
-  }
-}
-
-void MasmParser::scanForwardSegmentSymbols() const {
-  unsigned NumBufs = SrcMgr.getNumBuffers();
-  if (ForwardSegScannedBufCount == NumBufs)
-    return;
-  ForwardSegScannedBufCount = NumBufs;
-  ForwardSymSegments.clear();
-  ForwardCodeLabels.clear();
-
-  auto StripComment = [](StringRef Line) -> StringRef {
-    bool InSingle = false, InDouble = false;
-    for (size_t I = 0, E = Line.size(); I < E; ++I) {
-      char C = Line[I];
-      if (C == '\'' && !InDouble)
-        InSingle = !InSingle;
-      else if (C == '"' && !InSingle)
-        InDouble = !InDouble;
-      else if (C == ';' && !InSingle && !InDouble)
-        return Line.slice(0, I);
-    }
-    return Line;
-  };
-  auto NextWord = [](StringRef &S) -> StringRef {
-    S = S.ltrim(" \t");
-    size_t I = 0;
-    while (I < S.size() && S[I] != ' ' && S[I] != '\t' && S[I] != '\r')
-      ++I;
-    StringRef Tok = S.slice(0, I);
-    S = S.drop_front(I);
-    return Tok;
-  };
   auto IsBlockStart = [](StringRef W) {
     return W.equals_insensitive("repeat") || W.equals_insensitive("rept") ||
-           W.equals_insensitive("for") || W.equals_insensitive("irp") ||
-           W.equals_insensitive("forc") || W.equals_insensitive("irpc") ||
+           W.equals_insensitive("for") || W.equals_insensitive("forc") ||
+           W.equals_insensitive("irp") || W.equals_insensitive("irpc") ||
            W.equals_insensitive("while");
   };
+
   auto IsLangType = [](StringRef W) {
     return W.equals_insensitive("c") || W.equals_insensitive("syscall") ||
            W.equals_insensitive("stdcall") || W.equals_insensitive("pascal") ||
            W.equals_insensitive("fortran") || W.equals_insensitive("basic");
   };
+
   auto IsCodeLabelType = [](StringRef W) {
     return W.equals_insensitive("proc") || W.equals_insensitive("near") ||
            W.equals_insensitive("far") || W.equals_insensitive("near16") ||
            W.equals_insensitive("near32") || W.equals_insensitive("far16") ||
            W.equals_insensitive("far32");
   };
+
   auto IsDataDir = [](StringRef W) {
     return W.equals_insensitive("db") || W.equals_insensitive("dw") ||
            W.equals_insensitive("dd") || W.equals_insensitive("df") ||
@@ -8561,116 +8434,567 @@ void MasmParser::scanForwardSegmentSymbols() const {
            W.equals_insensitive("real4") || W.equals_insensitive("real8") ||
            W.equals_insensitive("real10") || W.equals_insensitive("xmmword") ||
            W.equals_insensitive("ymmword") || W.equals_insensitive("zmmword") ||
-           W.equals_insensitive("oword") || W.equals_insensitive("label") ||
-           W.equals_insensitive("proc");
+           W.equals_insensitive("oword");
   };
 
-  for (unsigned BufID = 1; BufID <= NumBufs; ++BufID) {
-    const MemoryBuffer *Buf = SrcMgr.getMemoryBuffer(BufID);
-    if (!Buf)
-      continue;
-    StringRef Data = Buf->getBuffer();
-    unsigned StructDepth = 0;
-    unsigned MacroDepth = 0;
-    std::string CurSeg;
-    while (!Data.empty()) {
-      auto [RawLine, Rest] = Data.split('\n');
-      Data = Rest;
-      StringRef Line = StripComment(RawLine).trim();
-      if (Line.empty())
+  auto IsRegisterName = [Is64Bit](StringRef W) -> bool {
+    std::string Lower = W.lower();
+    bool IsCommonReg =
+        StringSwitch<bool>(Lower)
+            .Cases({"al", "bl", "cl", "dl", "ah", "bh", "ch", "dh", "ax", "bx",
+                    "cx", "dx", "si", "di", "bp", "sp", "eax", "ebx", "ecx",
+                    "edx", "esi", "edi", "ebp", "esp", "cs", "ds", "es", "fs",
+                    "gs", "ss", "cr0", "cr2", "cr3", "cr4", "dr0", "dr1", "dr2",
+                    "dr3", "dr6", "dr7", "st", "mm0", "mm1", "mm2", "mm3",
+                    "mm4", "mm5", "mm6", "mm7", "xmm0", "xmm1", "xmm2", "xmm3",
+                    "xmm4", "xmm5", "xmm6", "xmm7", "ymm0", "ymm1", "ymm2",
+                    "ymm3", "ymm4", "ymm5", "ymm6", "ymm7"},
+                   true)
+            .Default(false);
+    if (IsCommonReg)
+      return true;
+    if (!Is64Bit)
+      return false;
+    return StringSwitch<bool>(Lower)
+        .Cases({"rax",  "rbx",  "rcx",  "rdx",  "rsi",  "rdi",  "rbp",  "rsp",
+                "rip",  "spl",  "bpl",  "sil",  "dil",  "r8",   "r9",   "r10",
+                "r11",  "r12",  "r13",  "r14",  "r15",  "r8b",  "r9b",  "r10b",
+                "r11b", "r12b", "r13b", "r14b", "r15b", "r8w",  "r9w",  "r10w",
+                "r11w", "r12w", "r13w", "r14w", "r15w", "r8d",  "r9d",  "r10d",
+                "r11d", "r12d", "r13d", "r14d", "r15d", "cr8",  "xmm8", "xmm9",
+                "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "ymm8",
+                "ymm9", "ymm10", "ymm11", "ymm12", "ymm13", "ymm14", "ymm15"},
+               true)
+        .Default(false);
+  };
+
+  auto ParseSimpleInt = [&](StringRef Tok, int64_t &Out) -> bool {
+    Tok = Tok.trim();
+    if (Tok.empty())
+      return false;
+    bool Neg = false;
+    if (Tok.starts_with("-")) {
+      Neg = true;
+      Tok = Tok.drop_front(1).ltrim();
+    } else if (Tok.starts_with("+")) {
+      Tok = Tok.drop_front(1).ltrim();
+    }
+    if (Tok.empty())
+      return false;
+    uint64_t UVal = 0;
+    if (Tok.ends_with_insensitive("h") && Tok.size() > 1 &&
+        isHexDigit(Tok[0]) && !Tok.drop_back(1).getAsInteger(16, UVal)) {
+      Out = Neg ? -static_cast<int64_t>(UVal) : static_cast<int64_t>(UVal);
+      return true;
+    }
+    if ((Tok.starts_with_insensitive("0x")) && Tok.size() > 2 &&
+        !Tok.drop_front(2).getAsInteger(16, UVal)) {
+      Out = Neg ? -static_cast<int64_t>(UVal) : static_cast<int64_t>(UVal);
+      return true;
+    }
+    if (!Tok.getAsInteger(10, UVal)) {
+      Out = Neg ? -static_cast<int64_t>(UVal) : static_cast<int64_t>(UVal);
+      return true;
+    }
+    auto LookupSymRO = [&](StringRef Name) -> const MCSymbol * {
+      if (auto It = DecoratedSymbols.find(identifierKey(Name));
+          It != DecoratedSymbols.end())
+        return It->second;
+      return Ctx.lookupSymbol(Name);
+    };
+    if (const MCSymbol *Sym = LookupSymRO(Tok)) {
+      if (Sym->isVariable()) {
+        int64_t V = 0;
+        if (Sym->getVariableValue()->evaluateAsAbsolute(V)) {
+          Out = Neg ? -V : V;
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  // Count top-level struct/typedef initializer items, supporting nested
+  // `N DUP (...)` and comma-separated `<...>, <...>` lists.
+  std::function<unsigned(StringRef)> CountInitItems =
+      [&](StringRef Rest) -> unsigned {
+    Rest = Rest.trim();
+    if (Rest.empty())
+      return 1;
+    SmallVector<StringRef, 4> Items;
+    unsigned AngleDepth = 0, BraceDepth = 0, ParenDepth = 0;
+    bool InSingle = false, InDouble = false;
+    size_t Start = 0;
+    for (size_t I = 0, E = Rest.size(); I < E; ++I) {
+      char C = Rest[I];
+      if (InSingle) {
+        if (C == '\'')
+          InSingle = false;
+      } else if (InDouble) {
+        if (C == '"')
+          InDouble = false;
+      } else if (C == '\'') {
+        InSingle = true;
+      } else if (C == '"') {
+        InDouble = true;
+      } else if (C == '<') {
+        ++AngleDepth;
+      } else if (C == '>' && AngleDepth > 0) {
+        --AngleDepth;
+      } else if (C == '{') {
+        ++BraceDepth;
+      } else if (C == '}' && BraceDepth > 0) {
+        --BraceDepth;
+      } else if (C == '(') {
+        ++ParenDepth;
+      } else if (C == ')' && ParenDepth > 0) {
+        --ParenDepth;
+      } else if (C == ',' && AngleDepth == 0 && BraceDepth == 0 &&
+                 ParenDepth == 0) {
+        Items.push_back(Rest.slice(Start, I).trim());
+        Start = I + 1;
+      }
+    }
+    Items.push_back(Rest.substr(Start).trim());
+
+    unsigned Total = 0;
+    for (StringRef Item : Items) {
+      if (Item.empty())
         continue;
-      StringRef S = Line;
-      StringRef T0 = NextWord(S);
-      StringRef T1 = NextWord(S);
-      if (T0.equals_insensitive("endm")) {
+      StringRef Tmp = Item;
+      StringRef First = NextWord(Tmp);
+      StringRef Second = NextWord(Tmp);
+      int64_t RepeatCount = 0;
+      if (!First.empty() && Second.equals_insensitive("dup") &&
+          ParseSimpleInt(First, RepeatCount) && RepeatCount > 0) {
+        Tmp = Tmp.ltrim(" \t\r");
+        if (Tmp.starts_with("(") && Tmp.ends_with(")")) {
+          StringRef Inner = Tmp.drop_front(1).drop_back(1);
+          Total += static_cast<unsigned>(RepeatCount) * CountInitItems(Inner);
+          continue;
+        }
+      }
+      ++Total;
+    }
+    return Total > 0 ? Total : 1;
+  };
+
+  struct CondState {
+    bool ParentActive;
+    bool BranchTaken;
+    bool CurrentActive;
+  };
+
+  auto EvalCond = [&](StringRef Dir, StringRef Rest,
+                      const StringSet<> &ScanDefined) -> std::optional<bool> {
+    if (Dir.equals_insensitive("if") || Dir.equals_insensitive("ife") ||
+        Dir.equals_insensitive("elseif") || Dir.equals_insensitive("elseife")) {
+      int64_t V = 0;
+      if (ParseSimpleInt(Rest, V))
+        return (Dir.equals_insensitive("ife") ||
+                Dir.equals_insensitive("elseife"))
+                   ? (V == 0)
+                   : (V != 0);
+      return std::nullopt;
+    }
+    if (Dir.equals_insensitive("ifdef") || Dir.equals_insensitive("ifndef") ||
+        Dir.equals_insensitive("elseifdef") ||
+        Dir.equals_insensitive("elseifndef")) {
+      StringRef Tmp = Rest;
+      StringRef SymName = NextWord(Tmp);
+      if (SymName.empty())
+        return std::nullopt;
+      std::string Key = identifierKey(SymName);
+      bool IsDef = IsRegisterName(SymName) ||
+                   BuiltinSymbolMap.contains(SymName.lower()) ||
+                   Variables.contains(Key) || Structs.contains(Key) ||
+                   Typedefs.contains(Key) || KnownType.contains(Key) ||
+                   ScanDefined.contains(Key) ||
+                   Ctx.lookupMacro(Key) != nullptr;
+      if (!IsDef) {
+        if (PendingPublics.contains(Key) || PendingExternDefs.contains(Key)) {
+          IsDef = true;
+        } else {
+          const MCSymbol *Sym = nullptr;
+          if (auto It = DecoratedSymbols.find(Key);
+              It != DecoratedSymbols.end())
+            Sym = It->second;
+          else
+            Sym = Ctx.lookupSymbol(SymName);
+          if (Sym)
+            IsDef = !Sym->isUndefined() || isCOFFSymbolExternal(Ctx, Sym);
+        }
+      }
+      bool WantUndef = Dir.equals_insensitive("ifndef") ||
+                       Dir.equals_insensitive("elseifndef");
+      return WantUndef ? !IsDef : IsDef;
+    }
+    return std::nullopt;
+  };
+
+  auto IsIfDirective = [](StringRef W) {
+    return W.equals_insensitive("if") || W.equals_insensitive("ife") ||
+           W.equals_insensitive("ifdef") || W.equals_insensitive("ifndef") ||
+           W.equals_insensitive("ifb") || W.equals_insensitive("ifnb") ||
+           W.equals_insensitive("ifidn") || W.equals_insensitive("ifdif") ||
+           W.equals_insensitive("ifidni") || W.equals_insensitive("ifdifi") ||
+           W.equals_insensitive("if1") || W.equals_insensitive("if2");
+  };
+
+  auto IsElseIfDirective = [](StringRef W) {
+    return W.equals_insensitive("elseif") || W.equals_insensitive("elseife") ||
+           W.equals_insensitive("elseifdef") ||
+           W.equals_insensitive("elseifndef") ||
+           W.equals_insensitive("elseifb") ||
+           W.equals_insensitive("elseifnb") ||
+           W.equals_insensitive("elseifidn") ||
+           W.equals_insensitive("elseifdif") ||
+           W.equals_insensitive("elseifidni") ||
+           W.equals_insensitive("elseifdifi");
+  };
+
+  auto ScanSourceBuffers = [&](auto &&HandleLine) {
+    for (unsigned BufID : SourceFileBufferIDs) {
+      const MemoryBuffer *Buf = SrcMgr.getMemoryBuffer(BufID);
+      if (!Buf)
+        continue;
+      StringRef Data = Buf->getBuffer();
+      unsigned StructDepth = 0;
+      unsigned MacroDepth = 0;
+      char CommentDelim = 0;
+      SmallVector<CondState, 8> CondStack;
+      StringSet<> ScanDefined;
+      std::string CurSeg;
+      std::string CurProc;
+      std::string JoinedBuf;
+
+      while (!Data.empty()) {
+        auto [FirstLine, Rest] = Data.split('\n');
+        Data = Rest;
+        StringRef RawLine = FirstLine.rtrim("\r");
+
+        // Handle MASM multi-line COMMENT <delim> ... <delim> blocks before
+        // stripping ';' comments so a semicolon cannot hide the closing delim.
+        if (CommentDelim != 0) {
+          if (RawLine.contains(CommentDelim))
+            CommentDelim = 0;
+          continue;
+        }
+
+        // Join backslash line continuations.
+        if (RawLine.ends_with("\\") && !Data.empty()) {
+          JoinedBuf.assign(RawLine.drop_back(1).begin(),
+                           RawLine.drop_back(1).end());
+          while (!Data.empty()) {
+            auto [ContLine, NextRest] = Data.split('\n');
+            Data = NextRest;
+            StringRef ContTrim = ContLine.rtrim("\r");
+            if (ContTrim.ends_with("\\") && !Data.empty()) {
+              JoinedBuf.push_back(' ');
+              JoinedBuf.append(ContTrim.drop_back(1).begin(),
+                               ContTrim.drop_back(1).end());
+            } else {
+              JoinedBuf.push_back(' ');
+              JoinedBuf.append(ContTrim.begin(), ContTrim.end());
+              break;
+            }
+          }
+          RawLine = JoinedBuf;
+        }
+
+        StringRef Line = StripComment(RawLine).trim();
+        if (Line.empty())
+          continue;
+        StringRef S = Line;
+        StringRef T0 = NextWord(S);
+        StringRef T1 = NextWord(S);
+
+        // Start of COMMENT <delim> ... <delim> block (checked on RawLine).
+        if (T0.equals_insensitive("comment")) {
+          StringRef TrimmedRaw = RawLine.ltrim(" \t");
+          StringRef AfterKw = TrimmedRaw.drop_front(T0.size()).ltrim(" \t");
+          if (!AfterKw.empty()) {
+            char Delim = AfterKw[0];
+            if (!AfterKw.drop_front(1).contains(Delim))
+              CommentDelim = Delim;
+          }
+          continue;
+        }
+
+        // Track macro/repeat definitions regardless of conditional directives.
+        if (T0.equals_insensitive("endm")) {
+          if (MacroDepth > 0)
+            --MacroDepth;
+          continue;
+        }
+        if (T1.equals_insensitive("macro") || IsBlockStart(T0)) {
+          ++MacroDepth;
+          continue;
+        }
         if (MacroDepth > 0)
-          --MacroDepth;
-        continue;
-      }
-      if (T1.equals_insensitive("macro") || IsBlockStart(T0)) {
-        ++MacroDepth;
-        continue;
-      }
-      if (MacroDepth > 0)
-        continue;
-      if (T1.equals_insensitive("struct") || T1.equals_insensitive("struc") ||
-          T1.equals_insensitive("union")) {
-        ++StructDepth;
-        continue;
-      }
-      if (T1.equals_insensitive("ends")) {
+          continue;
+
+        // Track conditional assembly (IF / IFDEF / ELSEIF / ELSE / ENDIF).
+        if (IsIfDirective(T0)) {
+          bool ParentActive =
+              CondStack.empty() || CondStack.back().CurrentActive;
+          if (!ParentActive) {
+            CondStack.push_back({false, true, false});
+          } else {
+            StringRef CondRest = Line.drop_front(T0.size()).trim();
+            bool Taken = EvalCond(T0, CondRest, ScanDefined).value_or(true);
+            CondStack.push_back({true, Taken, Taken});
+          }
+          continue;
+        }
+        if (IsElseIfDirective(T0)) {
+          if (!CondStack.empty()) {
+            CondState &Top = CondStack.back();
+            if (!Top.ParentActive || Top.BranchTaken) {
+              Top.CurrentActive = false;
+            } else {
+              StringRef CondRest = Line.drop_front(T0.size()).trim();
+              bool Taken = EvalCond(T0, CondRest, ScanDefined).value_or(true);
+              Top.BranchTaken = Taken;
+              Top.CurrentActive = Taken;
+            }
+          }
+          continue;
+        }
+        if (T0.equals_insensitive("else")) {
+          if (!CondStack.empty()) {
+            CondState &Top = CondStack.back();
+            Top.CurrentActive = Top.ParentActive && !Top.BranchTaken;
+            Top.BranchTaken = true;
+          }
+          continue;
+        }
+        if (T0.equals_insensitive("endif")) {
+          if (!CondStack.empty())
+            CondStack.pop_back();
+          continue;
+        }
+        if (!CondStack.empty() && !CondStack.back().CurrentActive)
+          continue;
+
+        // Track STRUCT / STRUC / UNION nesting (both `Name STRUCT` and nested
+        // `STRUCT [Name]` / `UNION [Name]`, closed by `Name ENDS` or bare
+        // `ENDS`).
+        if (T0.equals_insensitive("struct") || T0.equals_insensitive("struc") ||
+            T0.equals_insensitive("union")) {
+          ++StructDepth;
+          continue;
+        }
+        if (T1.equals_insensitive("struct") || T1.equals_insensitive("struc") ||
+            T1.equals_insensitive("union")) {
+          if (StructDepth == 0 && !T0.empty()) {
+            HandleLine(Line, T0, T1, S, StructDepth, CurSeg, CurProc,
+                       ScanDefined, /*IsStructStart=*/true);
+          }
+          ++StructDepth;
+          continue;
+        }
+        if (T0.equals_insensitive("ends") || T1.equals_insensitive("ends")) {
+          if (StructDepth > 0)
+            --StructDepth;
+          else if (T1.equals_insensitive("ends"))
+            CurSeg.clear();
+          continue;
+        }
         if (StructDepth > 0)
-          --StructDepth;
-        else
-          CurSeg.clear();
-        continue;
-      }
-      if (StructDepth > 0)
-        continue;
-      if (T1.equals_insensitive("segment") && !T0.empty()) {
-        CurSeg = T0.lower();
-        continue;
-      }
-      if (T0.empty())
-        continue;
-      if (T0.equals_insensitive("extern") || T0.equals_insensitive("extrn") ||
-          T0.equals_insensitive("externdef")) {
-        StringRef Rem = Line.drop_front(T0.size()).ltrim(" \t");
-        SmallVector<StringRef, 4> Items;
-        Rem.split(Items, ',');
-        for (StringRef Item : Items) {
-          size_t Colon = Item.find(':');
-          if (Colon == StringRef::npos)
-            continue;
-          StringRef LHS = Item.slice(0, Colon).trim();
-          StringRef RHS = Item.substr(Colon + 1).trim();
-          StringRef TmpL = LHS;
-          StringRef W0 = NextWord(TmpL);
-          StringRef W1 = NextWord(TmpL);
-          StringRef SymName = (!W1.empty() && IsLangType(W0)) ? W1 : W0;
-          StringRef TmpR = RHS;
-          StringRef TypeName = NextWord(TmpR);
-          StringRef NextTok = NextWord(TmpR);
-          if (!SymName.empty() && IsCodeLabelType(TypeName) &&
-              !NextTok.equals_insensitive("ptr"))
-            ForwardCodeLabels.insert(identifierKey(SymName));
+          continue;
+
+        if (!T0.empty() && (T1 == "=" || T1.equals_insensitive("equ") ||
+                            T1.equals_insensitive("textequ"))) {
+          ScanDefined.insert(identifierKey(T0));
+          continue;
         }
-        continue;
+
+        HandleLine(Line, T0, T1, S, StructDepth, CurSeg, CurProc, ScanDefined,
+                   /*IsStructStart=*/false);
       }
-      if (T0.ends_with("::")) {
-        StringRef Lbl = T0.drop_back(2);
-        if (!Lbl.empty()) {
-          std::string Key = identifierKey(Lbl);
+    }
+  };
+
+  // Pass 1: collect all active STRUCT/STRUC/UNION/TYPEDEF type names.
+  StringSet<> KnownTypeNames;
+  for (const auto &Entry : Structs)
+    KnownTypeNames.insert(Entry.getKey());
+  for (const auto &Entry : Typedefs)
+    KnownTypeNames.insert(Entry.getKey());
+
+  ScanSourceBuffers([&](StringRef Line, StringRef T0, StringRef T1, StringRef S,
+                        unsigned StructDepth, std::string &CurSeg,
+                        std::string &CurProc, StringSet<> &ScanDefined,
+                        bool IsStructStart) {
+    if (IsStructStart) {
+      std::string Key = identifierKey(T0);
+      KnownTypeNames.insert(Key);
+      ScanDefined.insert(Key);
+    } else if (T1.equals_insensitive("typedef") && !T0.empty()) {
+      std::string Key = identifierKey(T0);
+      KnownTypeNames.insert(Key);
+      ScanDefined.insert(Key);
+    }
+  });
+
+  auto IsValidStructVarInit = [](StringRef Rest) -> bool {
+    Rest = Rest.ltrim(" \t\r");
+    if (Rest.empty())
+      return false;
+    char C = Rest[0];
+    if (C == '<' || C == '{' || C == '?' || C == '(' || C == '\'' || C == '"' ||
+        (C >= '0' && C <= '9') || C == '+' || C == '-')
+      return true;
+    // Allow symbolic repeat counts like `COUNT DUP (<>)`.
+    size_t I = 0;
+    while (I < Rest.size() && Rest[I] != ' ' && Rest[I] != '\t' &&
+           Rest[I] != '\r')
+      ++I;
+    StringRef AfterFirst = Rest.drop_front(I).ltrim(" \t\r");
+    return AfterFirst.starts_with_insensitive("dup") &&
+           (AfterFirst.size() == 3 || AfterFirst[3] == ' ' ||
+            AfterFirst[3] == '\t' || AfterFirst[3] == '(');
+  };
+
+  // Pass 2: collect active forward struct/typedef variables (with array
+  // lengths), segment memberships, and global / proc-local code labels.
+  ScanSourceBuffers([&](StringRef Line, StringRef T0, StringRef T1, StringRef S,
+                        unsigned StructDepth, std::string &CurSeg,
+                        std::string &CurProc, StringSet<> &ScanDefined,
+                        bool IsStructStart) {
+    if (IsStructStart) {
+      ScanDefined.insert(identifierKey(T0));
+      return;
+    }
+    if (T1.equals_insensitive("typedef") && !T0.empty()) {
+      ScanDefined.insert(identifierKey(T0));
+      return;
+    }
+    if (T1.equals_insensitive("segment") && !T0.empty()) {
+      CurSeg = T0.lower();
+      return;
+    }
+    if (T0.equals_insensitive(".code")) {
+      CurSeg = T1.empty() ? "_text" : T1.lower();
+      return;
+    }
+    if (T0.equals_insensitive(".data")) {
+      CurSeg = "_data";
+      return;
+    }
+    if (T0.equals_insensitive(".data?")) {
+      CurSeg = "_bss";
+      return;
+    }
+    if (T0.equals_insensitive(".const")) {
+      CurSeg = "const";
+      return;
+    }
+    if (T0.equals_insensitive("endp") || T1.equals_insensitive("endp")) {
+      CurProc.clear();
+      return;
+    }
+    if (T0.empty())
+      return;
+
+    if (T0.equals_insensitive("extern") || T0.equals_insensitive("extrn") ||
+        T0.equals_insensitive("externdef")) {
+      StringRef Rem = Line.drop_front(T0.size()).ltrim(" \t");
+      SmallVector<StringRef, 4> Items;
+      Rem.split(Items, ',');
+      for (StringRef Item : Items) {
+        size_t Colon = Item.find(':');
+        if (Colon == StringRef::npos)
+          continue;
+        StringRef LHS = Item.slice(0, Colon).trim();
+        StringRef RHS = Item.substr(Colon + 1).trim();
+        StringRef TmpL = LHS;
+        StringRef W0 = NextWord(TmpL);
+        StringRef W1 = NextWord(TmpL);
+        StringRef SymName = (!W1.empty() && IsLangType(W0)) ? W1 : W0;
+        StringRef TmpR = RHS;
+        StringRef TypeName = NextWord(TmpR);
+        StringRef NextTok = NextWord(TmpR);
+        if (SymName.empty() || TypeName.empty())
+          continue;
+        std::string Key = identifierKey(SymName);
+        if (IsCodeLabelType(TypeName) && !NextTok.equals_insensitive("ptr"))
           ForwardCodeLabels.insert(Key);
-          if (!CurSeg.empty())
-            ForwardSymSegments.try_emplace(Key, CurSeg);
-        }
-      } else if (T0.ends_with(':')) {
-        StringRef Lbl = T0.drop_back(1);
-        if (!Lbl.empty()) {
-          std::string Key = identifierKey(Lbl);
-          ForwardCodeLabels.insert(Key);
-          if (!CurSeg.empty())
-            ForwardSymSegments.try_emplace(Key, CurSeg);
-        }
-      } else if (T1.equals_insensitive("proc")) {
-        std::string Key = identifierKey(T0);
+        else if (KnownTypeNames.contains(identifierKey(TypeName)))
+          ForwardVarTypes.try_emplace(Key, ForwardVarInfo{TypeName.str(), 1});
+        if (!CurSeg.empty())
+          ForwardSymSegments.try_emplace(Key, CurSeg);
+      }
+      return;
+    }
+
+    if (T0.ends_with("::")) {
+      StringRef Lbl = T0.drop_back(2);
+      if (!Lbl.empty()) {
+        std::string Key = identifierKey(Lbl);
         ForwardCodeLabels.insert(Key);
         if (!CurSeg.empty())
           ForwardSymSegments.try_emplace(Key, CurSeg);
-      } else if (T1.equals_insensitive("label")) {
-        StringRef T2 = NextWord(S);
-        StringRef T3 = NextWord(S);
-        std::string Key = identifierKey(T0);
-        if (IsCodeLabelType(T2) && !T3.equals_insensitive("ptr"))
+      }
+      return;
+    }
+    if (T0.ends_with(':')) {
+      StringRef Lbl = T0.drop_back(1);
+      if (!Lbl.empty()) {
+        std::string Key = identifierKey(Lbl);
+        if (CurProc.empty())
           ForwardCodeLabels.insert(Key);
+        else
+          ForwardProcLocalLabels[CurProc].insert(Key);
         if (!CurSeg.empty())
           ForwardSymSegments.try_emplace(Key, CurSeg);
-      } else if (!CurSeg.empty() && IsDataDir(T1)) {
-        ForwardSymSegments.try_emplace(identifierKey(T0), CurSeg);
       }
+      return;
     }
-  }
+    if (T1.empty())
+      return;
+
+    if (T1.equals_insensitive("proc")) {
+      std::string Key = identifierKey(T0);
+      CurProc = Key;
+      ForwardCodeLabels.insert(Key);
+      ScanDefined.insert(Key);
+      if (!CurSeg.empty())
+        ForwardSymSegments.try_emplace(Key, CurSeg);
+      return;
+    }
+    if (T1.equals_insensitive("label")) {
+      StringRef T2 = NextWord(S);
+      StringRef T3 = NextWord(S);
+      std::string Key = identifierKey(T0);
+      if (IsCodeLabelType(T2) && !T3.equals_insensitive("ptr"))
+        ForwardCodeLabels.insert(Key);
+      else if (!T2.empty() && KnownTypeNames.contains(identifierKey(T2)))
+        ForwardVarTypes.try_emplace(Key, ForwardVarInfo{T2.str(), 1});
+      if (!CurSeg.empty())
+        ForwardSymSegments.try_emplace(Key, CurSeg);
+      return;
+    }
+
+    // Reject MASM directives / keywords in T0 (e.g. PUBLIC MYSTRUCT).
+    if (DirectiveKindMap.contains(T0.lower()))
+      return;
+
+    if (IsDataDir(T1)) {
+      if (!CurSeg.empty())
+        ForwardSymSegments.try_emplace(identifierKey(T0), CurSeg);
+      return;
+    }
+
+    if (KnownTypeNames.contains(identifierKey(T1)) && IsValidStructVarInit(S)) {
+      std::string Key = identifierKey(T0);
+      unsigned Len = CountInitItems(S);
+      ForwardVarTypes.try_emplace(Key, ForwardVarInfo{T1.str(), Len});
+      if (!CurSeg.empty())
+        ForwardSymSegments.try_emplace(Key, CurSeg);
+    }
+  });
 }
 
 bool MasmParser::findKnownOrForwardType(StringRef Name,
@@ -8681,20 +9005,25 @@ bool MasmParser::findKnownOrForwardType(StringRef Name,
     Info = TypeIt->second;
     return true;
   }
-  scanForwardStructVarDecls();
-  auto FwdIt = ForwardVarTypeNames.find(Key);
-  if (FwdIt == ForwardVarTypeNames.end())
+  scanForwardDecls();
+  auto FwdIt = ForwardVarTypes.find(Key);
+  if (FwdIt == ForwardVarTypes.end())
     return false;
-  if (const StructInfo *StructPtr = findStruct(FwdIt->second)) {
+  if (const StructInfo *StructPtr = findStruct(FwdIt->second.TypeName)) {
+    unsigned Len = FwdIt->second.Length;
     Info.Name = StructPtr->Name;
-    Info.Size = StructPtr->Size;
     Info.ElementSize = StructPtr->Size;
-    Info.Length = 1;
+    Info.Length = Len;
+    Info.Size = StructPtr->Size * Len;
     return true;
   }
-  auto TDIt = Typedefs.find(identifierKey(FwdIt->second));
+  auto TDIt = Typedefs.find(identifierKey(FwdIt->second.TypeName));
   if (TDIt != Typedefs.end()) {
     Info = TDIt->second;
+    if (FwdIt->second.Length > 1) {
+      Info.Length *= FwdIt->second.Length;
+      Info.Size = Info.ElementSize * Info.Length;
+    }
     return true;
   }
   return false;

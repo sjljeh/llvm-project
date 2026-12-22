@@ -435,6 +435,10 @@ private:
     /// Add a new latest state point.
     void append(SourceManager &SrcMgr, SourceLocation Loc, DiagState *State);
 
+    /// Return true if \p Loc is monotonically ordered after existing state
+    /// transitions so append() can safely record a transition there.
+    bool canAppend(SourceManager &SrcMgr, SourceLocation Loc) const;
+
     /// Look up the diagnostic state at a given source location.
     DiagState *lookup(SourceManager &SrcMgr, SourceLocation Loc) const;
 
@@ -536,9 +540,8 @@ private:
   /// so we can get back at it when we 'pop'.
   std::vector<DiagState *> DiagStateOnPushStack;
 
-  /// Per-line diagnostic suppressions installed by `#pragma warning(suppress:)`.
-  llvm::DenseMap<std::pair<FileID, unsigned>, llvm::SmallVector<unsigned, 8>>
-      SuppressedLineDiags;
+  /// Saved DiagState prior to an active MSVC `#pragma warning(suppress:)`.
+  DiagState *SavedLineSuppressState = nullptr;
 
   DiagState *GetCurDiagState() const {
     return DiagStatesByLoc.getCurDiagState();
@@ -1052,10 +1055,11 @@ public:
   void setDiagSuppressionMapping(llvm::MemoryBuffer &Input);
   bool isSuppressedViaMapping(diag::kind DiagId, SourceLocation DiagLoc) const;
 
-  /// Suppress all diagnostics in \p Group on the given (FileID, Line) pair
-  /// (used for MSVC `#pragma warning(suppress: ...)`).
-  void suppressGroupAtLine(diag::Group Group, FileID FID, unsigned Line);
-  bool isSuppressedAtLine(diag::kind DiagId, SourceLocation DiagLoc) const;
+  /// Begin/end a one-line suppression for MSVC `#pragma warning(suppress: ...)`,
+  /// recorded directly in DiagStatesByLoc so it serializes in PCH/modules and
+  /// handles DefaultError extension warnings without hot-path overhead.
+  void beginLineSuppress(ArrayRef<diag::Group> Groups, SourceLocation Loc);
+  void endLineSuppress(SourceLocation Loc);
 
   /// Issue the message to the client.
   ///

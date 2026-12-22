@@ -1191,6 +1191,10 @@ public:
            (!getLangOpts().isTargetDevice() || !getTriple().isGPU());
   }
 
+  /// Return the explicit section name for a function declaration, if any,
+  /// matching setSectionAndTargetAttributes precedence.
+  StringRef getFunctionSection(const Decl *D) const;
+
   /// Get the address of the RTTI descriptor for the given type.
   llvm::Constant *GetAddrOfRTTIDescriptor(QualType Ty, bool ForEH = false);
 

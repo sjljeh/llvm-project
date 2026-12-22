@@ -1006,12 +1006,78 @@ bool Preprocessor::HandleIdentifier(Token &Identifier) {
   return true;
 }
 
+void Preprocessor::flushMSWarningSuppressIfLineChanged(SourceLocation Loc) {
+  if (!HasActiveMSWarningSuppress)
+    return;
+  if (Loc.isInvalid())
+    return;
+  SourceLocation ExpLoc = SourceMgr.getExpansionLoc(Loc);
+  auto [FID, Off] = SourceMgr.getDecomposedLoc(ExpLoc);
+  if (FID != ActiveMSWarningSuppressFID ||
+      SourceMgr.getLineNumber(FID, Off) != ActiveMSWarningSuppressLine) {
+    Diags->endLineSuppress(ExpLoc);
+    HasActiveMSWarningSuppress = false;
+    ActiveMSWarningSuppressFID = FileID();
+    ActiveMSWarningSuppressLine = 0;
+    HasMSWarningSuppressState = !PendingMSWarningSuppressGroups.empty();
+  }
+}
+
+void Preprocessor::handleMSWarningSuppressToken(const Token &Tok) {
+  if (Tok.isAnnotation())
+    return;
+  SourceLocation TokLoc = Tok.getLocation();
+  if (TokLoc.isInvalid())
+    return;
+  SourceLocation ExpLoc = SourceMgr.getExpansionLoc(TokLoc);
+  if (Tok.is(tok::eof)) {
+    if (HasActiveMSWarningSuppress) {
+      Diags->endLineSuppress(ExpLoc);
+      HasActiveMSWarningSuppress = false;
+      ActiveMSWarningSuppressFID = FileID();
+      ActiveMSWarningSuppressLine = 0;
+    }
+    PendingMSWarningSuppressGroups.clear();
+    HasMSWarningSuppressState = false;
+    return;
+  }
+
+  auto [FID, Off] = SourceMgr.getDecomposedLoc(ExpLoc);
+  unsigned Line = SourceMgr.getLineNumber(FID, Off);
+
+  if (HasActiveMSWarningSuppress &&
+      (FID != ActiveMSWarningSuppressFID ||
+       Line != ActiveMSWarningSuppressLine)) {
+    Diags->endLineSuppress(ExpLoc);
+    HasActiveMSWarningSuppress = false;
+    ActiveMSWarningSuppressFID = FileID();
+    ActiveMSWarningSuppressLine = 0;
+  }
+
+  if (!PendingMSWarningSuppressGroups.empty()) {
+    Diags->beginLineSuppress(PendingMSWarningSuppressGroups, ExpLoc);
+    PendingMSWarningSuppressGroups.clear();
+    HasActiveMSWarningSuppress = true;
+    ActiveMSWarningSuppressFID = FID;
+    ActiveMSWarningSuppressLine = Line;
+  }
+
+  HasMSWarningSuppressState =
+      HasActiveMSWarningSuppress || !PendingMSWarningSuppressGroups.empty();
+}
+
 void Preprocessor::Lex(Token &Result) {
   ++LexLevel;
+
+  bool FromCache = InCachingLexMode() && CachedLexPos < CachedTokens.size();
 
   // We loop here until a lex function returns a token; this avoids recursion.
   while (!CurLexerCallback(*this, Result))
     ;
+
+  if (LLVM_UNLIKELY(HasMSWarningSuppressState) && LexLevel == 1 && !FromCache &&
+      !Result.getFlag(Token::IsReinjected))
+    handleMSWarningSuppressToken(Result);
 
   if (Result.is(tok::unknown) && TheModuleLoader.HadFatalFailure)
     return;

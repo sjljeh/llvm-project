@@ -84,6 +84,12 @@ namespace llvm {
                                    const TargetLibraryInfo *TLI,
                                    StringRef Name);
 
+  /// Return true if synthesizing a call to \p LibFuncName inside \p CurFn
+  /// could introduce direct or mutual recursion with a definition of
+  /// \p LibFuncName in the same Module.
+  LLVM_ABI bool mayRecurseViaLibFunc(const Function *CurFn,
+                                     StringRef LibFuncName);
+
   /// Check whether the overloaded floating point function
   /// corresponding to \a Ty is available.
   LLVM_ABI bool hasFloatFn(const Module *M, const TargetLibraryInfo *TLI,

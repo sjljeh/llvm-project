@@ -20,6 +20,7 @@
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
+#include "llvm/CodeGen/TargetLowering.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/CodeGen/WinEHFuncInfo.h"
@@ -61,7 +62,9 @@ static bool finalizeFH4DirectCleanups(MachineFunction &MF) {
     MachineBasicBlock *Cleanup =
         dyn_cast_if_present<MachineBasicBlock *>(UME.Cleanup);
     bool ValidDirect =
-        !HasRealignment && MF.usesWindowsUnwindInfo() &&
+        !HasRealignment &&
+        (IsRISCV64 || !MF.getFrameInfo().hasVarSizedObjects()) &&
+        MF.usesWindowsUnwindInfo() &&
         UME.Object.FrameIndex != std::numeric_limits<int>::max() && Cleanup &&
         Cleanup->isEHFuncletEntry() &&
         llvm::any_of(Cleanup->terminators(),
@@ -74,12 +77,16 @@ static bool finalizeFH4DirectCleanups(MachineFunction &MF) {
                                               /*IgnoreSPUpdates=*/true)
               .getFixed() +
           UME.ObjectOffset;
+      Register ExpectedSP = MF.getSubtarget()
+                                .getTargetLowering()
+                                ->getStackPointerRegisterToSaveRestore();
       ValidDirect =
-          IsRISCV64
-              ? (ObjectOffset < 0 &&
-                 ObjectOffset >= std::numeric_limits<int32_t>::min())
-              : (ObjectOffset >= 0 &&
-                 ObjectOffset <= std::numeric_limits<uint32_t>::max());
+          UnusedReg == ExpectedSP &&
+          (IsRISCV64
+               ? (ObjectOffset < 0 &&
+                  ObjectOffset >= std::numeric_limits<int32_t>::min())
+               : (ObjectOffset >= 0 &&
+                  ObjectOffset <= std::numeric_limits<uint32_t>::max()));
     }
     if (!ValidDirect) {
       UME.Type = CxxUnwindMapEntry::ActionType::Cleanup;

@@ -14,7 +14,7 @@
 ; X86:       S_LOCAL {{.*}} `a`
 ; X86-NEXT:  type=0x0074 (int), flags = param
 ; X86-NEXT:  S_DEFRANGE_FRAMEPOINTER_REL
-; X86-NEXT:  offset = {{[-0-9]+}}, range = [0000:00[[SEH32_START]],
+; X86-NEXT:  offset = {{[-0-9]+}}, range = [0000:{{0*}}[[SEH32_START]],
 
 ; X86-LABEL: S_GPROC32_ID [size = {{[0-9]+}}] `cxx_no_alloca`
 ; X86:       debug start = {{[3-9][0-9]}}, debug end = {{[0-9]+}},
@@ -24,7 +24,7 @@
 ; X64:       S_LOCAL {{.*}} `a`
 ; X64-NEXT:  type=0x0074 (int), flags = param
 ; X64-NEXT:  S_DEFRANGE_FRAMEPOINTER_REL
-; X64-NEXT:  offset = {{[-0-9]+}}, range = [0000:00[[SEH64_START]],
+; X64-NEXT:  offset = {{[-0-9]+}}, range = [0000:{{0*}}[[SEH64_START]],
 
 ;--- x86.ll
 declare void @may_throw(i32)

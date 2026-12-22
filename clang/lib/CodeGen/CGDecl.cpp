@@ -2789,6 +2789,17 @@ void CodeGenFunction::EmitParmDecl(const VarDecl &D, ParamValue Arg,
   bool IsScalar = hasScalarEvaluationKind(Ty);
   bool UseIndirectDebugAddress = false;
 
+  auto SpillIndirectDebugAddress = [&](llvm::Value *V) {
+    auto PtrTy = getContext().getPointerType(Ty);
+    AllocaPtr = CreateMemTempWithoutCast(
+        PtrTy, getContext().getTypeAlignInChars(PtrTy),
+        D.getName() + ".indirect_addr");
+    EmitStoreOfScalar(V, AllocaPtr, /* Volatile */ false, PtrTy);
+  };
+  bool NeedsHomeDebugSpill = HomeAddr.isValid() && getDebugInfo() &&
+                             CGM.getCodeGenOpts().hasReducedDebugInfo() &&
+                             !CurFuncIsThunk && !NoDebugInfo;
+
   // If we already have a pointer to the argument, reuse the input pointer.
   if (Arg.isIndirect()) {
     DeclPtr = Arg.getIndirectAddress();
@@ -2801,17 +2812,10 @@ void CodeGenFunction::EmitParmDecl(const VarDecl &D, ParamValue Arg,
     ABIArgInfo ArgInfo = CurFnInfo->arguments()[ArgNo - 1].info;
     if (ArgInfo.isIndirect())
       UseIndirectDebugAddress = !ArgInfo.getIndirectByVal();
-    if (!UseIndirectDebugAddress && HomeAddr.isValid() && getDebugInfo() &&
-        CGM.getCodeGenOpts().hasReducedDebugInfo() && !CurFuncIsThunk &&
-        !NoDebugInfo)
+    if (!UseIndirectDebugAddress && NeedsHomeDebugSpill)
       UseIndirectDebugAddress = true;
-    if (UseIndirectDebugAddress) {
-      auto PtrTy = getContext().getPointerType(Ty);
-      AllocaPtr = CreateMemTempWithoutCast(
-          PtrTy, getContext().getTypeAlignInChars(PtrTy),
-          D.getName() + ".indirect_addr");
-      EmitStoreOfScalar(V, AllocaPtr, /* Volatile */ false, PtrTy);
-    }
+    if (UseIndirectDebugAddress)
+      SpillIndirectDebugAddress(V);
 
     LangAS DestLangAS = Ty.getAddressSpace();
     unsigned DestAS = getContext().getTargetAddressSpace(DestLangAS);
@@ -2850,14 +2854,9 @@ void CodeGenFunction::EmitParmDecl(const VarDecl &D, ParamValue Arg,
       auto *V = HomeAddr.emitRawPointer(*this);
       AllocaPtr = RawAddress(V, HomeAddr.getElementType(),
                              HomeAddr.getAlignment());
-      if (getDebugInfo() && CGM.getCodeGenOpts().hasReducedDebugInfo() &&
-          !CurFuncIsThunk && !NoDebugInfo) {
+      if (NeedsHomeDebugSpill) {
         UseIndirectDebugAddress = true;
-        auto PtrTy = getContext().getPointerType(Ty);
-        AllocaPtr = CreateMemTempWithoutCast(
-            PtrTy, getContext().getTypeAlignInChars(PtrTy),
-            D.getName() + ".va_home.dbg");
-        EmitStoreOfScalar(V, AllocaPtr, /* Volatile */ false, PtrTy);
+        SpillIndirectDebugAddress(V);
       }
     } else {
       // Otherwise, create a casted temporary to hold the value.

@@ -7419,13 +7419,28 @@ static void handleCFGuardAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   CFGuardAttr::GuardArg Arg;
   IdentifierInfo *II = AL.getArgAsIdent(0)->getIdentifierInfo();
   if (!CFGuardAttr::ConvertStrToGuardArg(II->getName(), Arg)) {
-    if (S.getLangOpts().MSVCCompat && II->isStr("suppress"))
-      return;
     S.Diag(AL.getLoc(), diag::warn_attribute_type_not_supported) << AL << II;
     return;
   }
 
   D->addAttr(::new (S.Context) CFGuardAttr(S.Context, AL, Arg));
+}
+
+static void handleMSSpectreAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
+  if (!AL.isArgIdent(0)) {
+    S.Diag(AL.getLoc(), diag::err_attribute_argument_type)
+        << AL << AANT_ArgumentIdentifier;
+    return;
+  }
+
+  MSSpectreAttr::SpectreArg Arg;
+  IdentifierInfo *II = AL.getArgAsIdent(0)->getIdentifierInfo();
+  if (!MSSpectreAttr::ConvertStrToSpectreArg(II->getName(), Arg)) {
+    S.Diag(AL.getLoc(), diag::warn_attribute_type_not_supported) << AL << II;
+    return;
+  }
+
+  D->addAttr(::new (S.Context) MSSpectreAttr(S.Context, AL, Arg));
 }
 
 
@@ -8477,6 +8492,9 @@ ProcessDeclAttribute(Sema &S, Decl *D, const ParsedAttr &AL,
     break;
   case ParsedAttr::AT_CFGuard:
     handleCFGuardAttr(S, D, AL);
+    break;
+  case ParsedAttr::AT_MSSpectre:
+    handleMSSpectreAttr(S, D, AL);
     break;
 
   // Thread safety attributes:

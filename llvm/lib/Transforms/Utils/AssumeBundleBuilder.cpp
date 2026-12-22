@@ -248,7 +248,7 @@ struct AssumeBuilderState {
                                 Pointer->getType()->getPointerAddressSpace()))
         addKnowledge({Attribute::NonNull, 0u, Pointer});
     }
-    if (MA.valueOrOne() > 1)
+    if (MA.valueOrOne() > 1 && !MemInst->getFunction()->hasRelaxedAlignment())
       addKnowledge({Attribute::Alignment, MA.valueOrOne().value(), Pointer});
   }
 

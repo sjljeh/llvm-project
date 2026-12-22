@@ -835,16 +835,21 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
           HasSSE = true;
         else
           HasAVX = HasAVX2 = false;
+      } else if (Name == "sse3" || Name == "ssse3" || Name == "sse4.1" ||
+                 Name == "sse4.2") {
+        if (Enable)
+          HasSSE = HasSSE2 = true;
       } else if (Name == "avx") {
         HasAVX = Enable;
         if (Enable)
           HasSSE = HasSSE2 = true;
         else
           HasAVX2 = false;
-      } else if (Name == "avx2") {
-        HasAVX2 = Enable;
+      } else if (Name == "avx2" || Name == "avx512f") {
         if (Enable)
-          HasSSE = HasSSE2 = HasAVX = true;
+          HasSSE = HasSSE2 = HasAVX = HasAVX2 = true;
+        else if (Name == "avx2")
+          HasAVX2 = false;
       }
     }
     if (Feature == "sse")
@@ -914,12 +919,19 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     llvm::Attribute TargetCPUAttr = CurFn->getFnAttribute("target-cpu");
     StringRef TargetCPU =
         TargetCPUAttr.isValid() ? TargetCPUAttr.getValueAsString() : "";
+    StringRef CallerSec = CurFn->hasSection() ? CurFn->getSection() : "";
+    llvm::UWTableKind UWKind =
+        ((!CurFuncDecl || !CurFuncDecl->hasAttr<NoUwtableAttr>()) &&
+         CGM.getCodeGenOpts().UnwindTables)
+            ? llvm::UWTableKind(CGM.getCodeGenOpts().UnwindTables)
+            : llvm::UWTableKind::None;
 
     std::string SigBuf;
     {
       llvm::raw_string_ostream OS(SigBuf);
       OS << getTarget().getTriple().getArchName() << '|' << TargetCPU << '|'
-         << ThunkFeatures << '|' << MinVecWidth << '|';
+         << ThunkFeatures << '|' << MinVecWidth << '|' << CallerSec << '|'
+         << static_cast<unsigned>(UWKind) << '|';
       ThunkFTy->print(OS);
     }
     uint64_t SigHash = llvm::xxh3_64bits(SigBuf);
@@ -962,6 +974,11 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
       StringRef FFeatStr = FFeat.isValid() ? FFeat.getValueAsString() : "";
       if (FFeatStr != ThunkFeatures)
         return false;
+      StringRef FSec = F->hasSection() ? F->getSection() : "";
+      if (FSec != CallerSec)
+        return false;
+      if (F->getUWTableKind() != UWKind)
+        return false;
       bool NeedStrict = IsFP && Builder.getIsFPConstrained();
       if (F->hasFnAttribute(llvm::Attribute::StrictFP) != NeedStrict)
         return false;
@@ -990,9 +1007,13 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
       Thunk->setVisibility(llvm::GlobalValue::HiddenVisibility);
     if (CGM.supportsCOMDAT())
       Thunk->setComdat(M.getOrInsertComdat(Thunk->getName()));
+    if (!CallerSec.empty())
+      Thunk->setSection(CallerSec);
     Thunk->setCallingConv(llvm::CallingConv::C);
     Thunk->addFnAttr(llvm::Attribute::NoInline);
     Thunk->addFnAttr(llvm::Attribute::NoUnwind);
+    if (UWKind != llvm::UWTableKind::None)
+      Thunk->setUWTableKind(UWKind);
     if (!TargetCPU.empty())
       Thunk->addFnAttr("target-cpu", TargetCPU);
     if (!ThunkFeatures.empty())
@@ -1823,6 +1844,10 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     return Builder.CreateBitCast(Sext, FPVecTy);
   };
 
+  bool AllowMSVCThunk =
+      getTarget().getTriple().isWindowsMSVCEnvironment() &&
+      getLangOpts().MSVCCompat;
+
   switch (BuiltinID) {
   default: return nullptr;
   case X86::BI_mm_prefetch: {
@@ -1832,20 +1857,8 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     Value *RW = ConstantInt::get(Int32Ty, (Hint >> 2) & 0x1);
     Value *Locality = ConstantInt::get(Int32Ty, Hint & 0x3);
     Value *Data = ConstantInt::get(Int32Ty, 1);
-    if (HasCurFnFeature("sse")) {
-      Function *F = CGM.getIntrinsic(Intrinsic::prefetch, Address->getType());
-      return Builder.CreateCall(F, {Address, RW, Locality, Data});
-    }
-    auto *FTy = llvm::FunctionType::get(VoidTy, {Address->getType()}, false);
-    llvm::Function *Thunk = GetOrCreateMSVCThunk(
-        "mm_prefetch_" + std::to_string(Hint), "sse", 0, FTy, /*IsFP=*/false,
-        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
-          Function *PF =
-              CGM.getIntrinsic(Intrinsic::prefetch, Address->getType());
-          TB.CreateCall(PF, {F->getArg(0), RW, Locality, Data});
-          TB.CreateRetVoid();
-        });
-    return CallMSVCThunk(Thunk, {Address});
+    Function *F = CGM.getIntrinsic(Intrinsic::prefetch, Address->getType());
+    return Builder.CreateCall(F, {Address, RW, Locality, Data});
   }
   case X86::BI_m_prefetch:
   case X86::BI_m_prefetchw: {
@@ -1859,7 +1872,7 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     return Builder.CreateCall(F, {Address, RW, Locality, Data});
   }
   case X86::BI_mm_clflush: {
-    if (HasCurFnFeature("sse2"))
+    if (!AllowMSVCThunk || HasCurFnFeature("sse2"))
       return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse2_clflush),
                                 Ops[0]);
     auto *FTy = llvm::FunctionType::get(VoidTy, {Ops[0]->getType()}, false);
@@ -1873,7 +1886,7 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     return CallMSVCThunk(Thunk, {Ops[0]});
   }
   case X86::BI_mm_lfence: {
-    if (HasCurFnFeature("sse2"))
+    if (!AllowMSVCThunk || HasCurFnFeature("sse2"))
       return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse2_lfence));
     auto *FTy = llvm::FunctionType::get(VoidTy, false);
     llvm::Function *Thunk = GetOrCreateMSVCThunk(
@@ -1885,7 +1898,7 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     return CallMSVCThunk(Thunk, {});
   }
   case X86::BI_mm_mfence: {
-    if (HasCurFnFeature("sse2"))
+    if (!AllowMSVCThunk || HasCurFnFeature("sse2"))
       return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse2_mfence));
     auto *FTy = llvm::FunctionType::get(VoidTy, false);
     llvm::Function *Thunk = GetOrCreateMSVCThunk(
@@ -1897,7 +1910,7 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     return CallMSVCThunk(Thunk, {});
   }
   case X86::BI_mm_sfence: {
-    if (HasCurFnFeature("sse"))
+    if (!AllowMSVCThunk || HasCurFnFeature("sse"))
       return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_sse_sfence));
     auto *FTy = llvm::FunctionType::get(VoidTy, false);
     llvm::Function *Thunk = GetOrCreateMSVCThunk(
@@ -2048,10 +2061,11 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
   }
   case X86::BI_mm_setcsr:
   case X86::BI__builtin_ia32_ldmxcsr: {
-    if (BuiltinID == X86::BI_mm_setcsr && !HasCurFnFeature("sse")) {
+    if (BuiltinID == X86::BI_mm_setcsr && AllowMSVCThunk &&
+        !HasCurFnFeature("sse")) {
       auto *FTy = llvm::FunctionType::get(VoidTy, {Int32Ty}, false);
       llvm::Function *Thunk = GetOrCreateMSVCThunk(
-          "mm_setcsr", "sse", 0, FTy, /*IsFP=*/false,
+          "mm_setcsr", "sse", 0, FTy, /*IsFP=*/true,
           [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
             llvm::AllocaInst *Slot = TB.CreateAlloca(Int32Ty);
             Slot->setAlignment(llvm::Align(4));
@@ -2068,10 +2082,11 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
   }
   case X86::BI_mm_getcsr:
   case X86::BI__builtin_ia32_stmxcsr: {
-    if (BuiltinID == X86::BI_mm_getcsr && !HasCurFnFeature("sse")) {
+    if (BuiltinID == X86::BI_mm_getcsr && AllowMSVCThunk &&
+        !HasCurFnFeature("sse")) {
       auto *FTy = llvm::FunctionType::get(Int32Ty, false);
       llvm::Function *Thunk = GetOrCreateMSVCThunk(
-          "mm_getcsr", "sse", 0, FTy, /*IsFP=*/false,
+          "mm_getcsr", "sse", 0, FTy, /*IsFP=*/true,
           [&](llvm::IRBuilder<> &TB, llvm::Function *) {
             llvm::AllocaInst *Slot = TB.CreateAlloca(Int32Ty);
             Slot->setAlignment(llvm::Align(4));

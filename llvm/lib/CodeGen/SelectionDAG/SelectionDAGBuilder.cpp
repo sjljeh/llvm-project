@@ -1908,29 +1908,33 @@ SDValue SelectionDAGBuilder::getInlineAsmIndirectOperand(const Value *V) {
   // of materializing a separate virtual register per operand at -O0.
   if (V->getType()->isPointerTy()) {
     const DataLayout &DL = DAG.getDataLayout();
-    APInt Offset(DL.getIndexTypeSizeInBits(V->getType()), 0);
-    const Value *Base =
-        V->stripAndAccumulateConstantOffsets(DL, Offset,
-                                             /*AllowNonInbounds=*/true);
-    if (Base != V && Base->getType() == V->getType()) {
-      const TargetLowering &TLI = DAG.getTargetLoweringInfo();
-      EVT PtrVT = TLI.getValueType(DL, V->getType());
-      SDLoc CurDL = getCurSDLoc();
-      SDValue BaseSD;
-      if (const auto *AI = dyn_cast<AllocaInst>(Base)) {
-        auto It = FuncInfo.StaticAllocaMap.find(AI);
-        if (It != FuncInfo.StaticAllocaMap.end())
-          BaseSD = DAG.getFrameIndex(It->second, PtrVT);
-      } else if (const auto *GV = dyn_cast<GlobalValue>(Base)) {
-        if (!GV->hasDLLImportStorageClass() && !GV->isThreadLocal())
-          BaseSD = getValue(GV);
-      }
-      if (BaseSD) {
-        if (Offset.isZero())
-          return BaseSD;
-        SDValue Off = DAG.getConstant(
-            Offset.sextOrTrunc(PtrVT.getSizeInBits()), CurDL, PtrVT);
-        return DAG.getNode(ISD::ADD, CurDL, PtrVT, BaseSD, Off);
+    if (!DL.isNonIntegralPointerType(V->getType())) {
+      APInt Offset(DL.getIndexTypeSizeInBits(V->getType()), 0);
+      const Value *Base =
+          V->stripAndAccumulateConstantOffsets(DL, Offset,
+                                               /*AllowNonInbounds=*/true);
+      if (Base != V && Base->getType() == V->getType()) {
+        const TargetLowering &TLI = DAG.getTargetLoweringInfo();
+        EVT PtrVT = TLI.getValueType(DL, V->getType());
+        if (PtrVT.isSimple() && PtrVT.isScalarInteger()) {
+          SDLoc CurDL = getCurSDLoc();
+          SDValue BaseSD;
+          if (const auto *AI = dyn_cast<AllocaInst>(Base)) {
+            auto It = FuncInfo.StaticAllocaMap.find(AI);
+            if (It != FuncInfo.StaticAllocaMap.end())
+              BaseSD = DAG.getFrameIndex(It->second, PtrVT);
+          } else if (const auto *GV = dyn_cast<GlobalValue>(Base)) {
+            if (!GV->hasDLLImportStorageClass() && !GV->isThreadLocal())
+              BaseSD = getValue(GV);
+          }
+          if (BaseSD) {
+            if (Offset.isZero())
+              return BaseSD;
+            SDValue Off = DAG.getConstant(
+                Offset.sextOrTrunc(PtrVT.getSizeInBits()), CurDL, PtrVT);
+            return DAG.getNode(ISD::ADD, CurDL, PtrVT, BaseSD, Off);
+          }
+        }
       }
     }
   }

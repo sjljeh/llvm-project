@@ -160,6 +160,9 @@ struct TokenCollector {
 /// HandlePragmaDirective - The "\#pragma" directive has been parsed.  Lex the
 /// rest of the pragma, passing it to the registered pragma handlers.
 void Preprocessor::HandlePragmaDirective(PragmaIntroducer Introducer) {
+  if (LLVM_UNLIKELY(HasActiveMSWarningSuppress))
+    flushMSWarningSuppressIfLineChanged(Introducer.Loc);
+
   if (Callbacks)
     Callbacks->PragmaDirective(Introducer.Loc, Introducer.Kind);
 
@@ -1566,94 +1569,9 @@ struct PragmaWarningHandler : public PragmaHandler {
             }
           }
         } else if (Specifier == PPCallbacks::PWS_Suppress && !Ids.empty()) {
-          const SourceManager &SM = PP.getSourceManager();
-          SourceLocation ExpLoc = SM.getExpansionLoc(DiagLoc);
-          auto [FID, Off] = SM.getDecomposedLoc(ExpLoc);
-          bool Invalid = false;
-          StringRef Buf = SM.getBufferData(FID, &Invalid);
-          if (!Invalid && Off < Buf.size()) {
-            size_t Pos = Off;
-            if (Introducer.Kind == PIK___pragma) {
-              // Advance past `__pragma(warning(...))` on the current line.
-              int Depth = 0;
-              bool SawParen = false;
-              while (Pos < Buf.size()) {
-                if (Buf[Pos] == '(') {
-                  ++Depth;
-                  SawParen = true;
-                } else if (Buf[Pos] == ')') {
-                  --Depth;
-                  if (SawParen && Depth == 0) {
-                    ++Pos;
-                    break;
-                  }
-                }
-                ++Pos;
-              }
-            } else {
-              // Advance past the `#pragma` line, handling line continuations.
-              while (Pos < Buf.size()) {
-                if (Buf[Pos] == '\\') {
-                  size_t Next = Pos + 1;
-                  if (Next < Buf.size() && Buf[Next] == '\r')
-                    ++Next;
-                  if (Next < Buf.size() && Buf[Next] == '\n') {
-                    Pos = Next + 1;
-                    continue;
-                  }
-                }
-                if (Buf[Pos] == '\n') {
-                  ++Pos;
-                  break;
-                }
-                ++Pos;
-              }
-            }
-            // Skip whitespace, blank lines, comments, and stacked #pragma lines.
-            while (Pos < Buf.size()) {
-              char C = Buf[Pos];
-              if (C == ' ' || C == '\t' || C == '\r' || C == '\n' ||
-                  C == '\f' || C == '\v') {
-                ++Pos;
-                continue;
-              }
-              if (Pos + 1 < Buf.size() && C == '/' && Buf[Pos + 1] == '/') {
-                Pos += 2;
-                while (Pos < Buf.size() && Buf[Pos] != '\n')
-                  ++Pos;
-                continue;
-              }
-              if (Pos + 1 < Buf.size() && C == '/' && Buf[Pos + 1] == '*') {
-                Pos += 2;
-                while (Pos + 1 < Buf.size() &&
-                       !(Buf[Pos] == '*' && Buf[Pos + 1] == '/'))
-                  ++Pos;
-                Pos = std::min(Pos + 2, Buf.size());
-                continue;
-              }
-              if (C == '#') {
-                size_t Scan = Pos + 1;
-                while (Scan < Buf.size() &&
-                       (Buf[Scan] == ' ' || Buf[Scan] == '\t'))
-                  ++Scan;
-                if (Buf.substr(Scan).starts_with("pragma") &&
-                    (Scan + 6 >= Buf.size() ||
-                     !isAlphanumeric(Buf[Scan + 6]))) {
-                  while (Pos < Buf.size() && Buf[Pos] != '\n')
-                    ++Pos;
-                  continue;
-                }
-              }
-              break;
-            }
-            if (Pos < Buf.size()) {
-              unsigned TargetLine = SM.getLineNumber(FID, Pos);
-              for (int Id : Ids)
-                for (diag::Group Group : diagGroupsFromCLWarningID(Id))
-                  PP.getDiagnostics().suppressGroupAtLine(Group, FID,
-                                                          TargetLine);
-            }
-          }
+          for (int Id : Ids)
+            for (diag::Group Group : diagGroupsFromCLWarningID(Id))
+              PP.queueMSWarningSuppress(Group);
         }
 
         if (Callbacks)

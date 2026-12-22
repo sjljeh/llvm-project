@@ -487,6 +487,9 @@ ArgType::matchesType(ASTContext &C, QualType argTy) const {
 
     if (const auto *BT = argTy->getAs<BuiltinType>()) {
       // The types are perfectly matched?
+      bool SameSizeIntLong =
+          C.getLangOpts().MSVCCompat &&
+          C.getTypeSize(C.IntTy) == C.getTypeSize(C.LongTy);
       switch (BT->getKind()) {
       default:
         break;
@@ -502,7 +505,10 @@ ArgType::matchesType(ASTContext &C, QualType argTy) const {
       }
       // "Partially matched" because of promotions?
       if (!Ptr) {
-        switch (BT->getKind()) {
+        bool SameSizeIntLong =
+          C.getLangOpts().MSVCCompat &&
+          C.getTypeSize(C.IntTy) == C.getTypeSize(C.LongTy);
+      switch (BT->getKind()) {
         default:
           break;
         case BuiltinType::Int:
@@ -544,6 +550,9 @@ ArgType::matchesType(ASTContext &C, QualType argTy) const {
     if (const auto *BT = argTy->getAs<BuiltinType>()) {
       // Check if the only difference between them is signed vs unsigned
       // if true, return match signedness.
+      bool SameSizeIntLong =
+          C.getLangOpts().MSVCCompat &&
+          C.getTypeSize(C.IntTy) == C.getTypeSize(C.LongTy);
       switch (BT->getKind()) {
       default:
         break;
@@ -580,8 +589,7 @@ ArgType::matchesType(ASTContext &C, QualType argTy) const {
       case BuiltinType::Int:
         if (T == C.UnsignedIntTy)
           return NoMatchSignedness;
-        if (C.getLangOpts().MSVCCompat &&
-            C.getTypeSize(C.IntTy) == C.getTypeSize(C.LongTy)) {
+        if (SameSizeIntLong) {
           if (T == C.LongTy)
             return Match;
           if (T == C.UnsignedLongTy)
@@ -591,8 +599,7 @@ ArgType::matchesType(ASTContext &C, QualType argTy) const {
       case BuiltinType::UInt:
         if (T == C.IntTy)
           return NoMatchSignedness;
-        if (C.getLangOpts().MSVCCompat &&
-            C.getTypeSize(C.IntTy) == C.getTypeSize(C.LongTy)) {
+        if (SameSizeIntLong) {
           if (T == C.UnsignedLongTy)
             return Match;
           if (T == C.LongTy)
@@ -602,8 +609,7 @@ ArgType::matchesType(ASTContext &C, QualType argTy) const {
       case BuiltinType::Long:
         if (T == C.UnsignedLongTy)
           return NoMatchSignedness;
-        if (C.getLangOpts().MSVCCompat &&
-            C.getTypeSize(C.IntTy) == C.getTypeSize(C.LongTy)) {
+        if (SameSizeIntLong) {
           if (T == C.IntTy)
             return Match;
           if (T == C.UnsignedIntTy)
@@ -613,8 +619,7 @@ ArgType::matchesType(ASTContext &C, QualType argTy) const {
       case BuiltinType::ULong:
         if (T == C.LongTy)
           return NoMatchSignedness;
-        if (C.getLangOpts().MSVCCompat &&
-            C.getTypeSize(C.IntTy) == C.getTypeSize(C.LongTy)) {
+        if (SameSizeIntLong) {
           if (T == C.UnsignedIntTy)
             return Match;
           if (T == C.IntTy)
@@ -632,7 +637,10 @@ ArgType::matchesType(ASTContext &C, QualType argTy) const {
       }
       // "Partially matched" because of promotions?
       if (!Ptr) {
-        switch (BT->getKind()) {
+        bool SameSizeIntLong =
+          C.getLangOpts().MSVCCompat &&
+          C.getTypeSize(C.IntTy) == C.getTypeSize(C.LongTy);
+      switch (BT->getKind()) {
         default:
           break;
         case BuiltinType::Bool:
@@ -647,8 +655,7 @@ ArgType::matchesType(ASTContext &C, QualType argTy) const {
           break;
         case BuiltinType::Long:
         case BuiltinType::ULong:
-          if (C.getLangOpts().MSVCCompat &&
-              C.getTypeSize(C.IntTy) == C.getTypeSize(C.LongTy) &&
+          if (SameSizeIntLong &&
               (T == C.SignedCharTy || T == C.UnsignedCharTy || T == C.ShortTy ||
                T == C.UnsignedShortTy || T == C.WCharTy || T == C.WideCharTy))
             return MatchPromotion;

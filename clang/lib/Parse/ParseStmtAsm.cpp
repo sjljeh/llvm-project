@@ -16,6 +16,7 @@
 #include "clang/Lex/LiteralSupport.h"
 #include "clang/Parse/Parser.h"
 #include "clang/Parse/RAIIObjectsForParser.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCContext.h"
@@ -92,9 +93,11 @@ void ClangAsmParserCallback::LookupInlineAsmIdentifier(
 
   unsigned NumConsumedToks;
   QualType TypeResult;
+  bool TypeIsField = false;
   ExprResult Result = TheParser.ParseMSAsmIdentifier(
       LineToks, NumConsumedToks, IsUnevaluatedContext,
-      IsUnevaluatedContext ? &TypeResult : nullptr);
+      IsUnevaluatedContext ? &TypeResult : nullptr,
+      IsUnevaluatedContext ? &TypeIsField : nullptr);
 
   // If we consumed the entire line, tell MC that.
   // Also do this if we consumed nothing as a way of reporting failure.
@@ -121,7 +124,7 @@ void ClangAsmParserCallback::LookupInlineAsmIdentifier(
 
   // Initialize Info with the lookup result.
   if (!TypeResult.isNull()) {
-    TheParser.getActions().FillInlineAsmTypeInfo(TypeResult, Info);
+    TheParser.getActions().FillInlineAsmTypeInfo(TypeResult, Info, TypeIsField);
     return;
   }
   if (!Result.isUsable())
@@ -204,7 +207,8 @@ void ClangAsmParserCallback::handleDiagnostic(const llvm::SMDiagnostic &D) {
 ExprResult Parser::ParseMSAsmIdentifier(llvm::SmallVectorImpl<Token> &LineToks,
                                         unsigned &NumLineToksConsumed,
                                         bool IsUnevaluatedContext,
-                                        QualType *TypeResult) {
+                                        QualType *TypeResult,
+                                        bool *TypeIsField) {
   // Push a fake token on the end so that we don't overrun the token
   // stream.  We use ';' because it expression-parsing should never
   // overrun it.
@@ -240,18 +244,24 @@ ExprResult Parser::ParseMSAsmIdentifier(llvm::SmallVectorImpl<Token> &LineToks,
   } else if (IsUnevaluatedContext && TypeResult && SS.isEmpty() &&
              Tok.isOneOf(tok::kw_char, tok::kw_short, tok::kw_int, tok::kw_long,
                          tok::kw_float, tok::kw_double, tok::kw_bool,
-                         tok::kw_wchar_t, tok::kw___int64)) {
+                         tok::kw__Bool, tok::kw_wchar_t, tok::kw_char8_t,
+                         tok::kw_char16_t, tok::kw_char32_t,
+                         tok::kw___int64)) {
     ASTContext &Ctx = Actions.Context;
     switch (Tok.getKind()) {
-    case tok::kw_char:    *TypeResult = Ctx.CharTy; break;
-    case tok::kw_short:   *TypeResult = Ctx.ShortTy; break;
-    case tok::kw_int:     *TypeResult = Ctx.IntTy; break;
-    case tok::kw_long:    *TypeResult = Ctx.LongTy; break;
-    case tok::kw_float:   *TypeResult = Ctx.FloatTy; break;
-    case tok::kw_double:  *TypeResult = Ctx.DoubleTy; break;
-    case tok::kw_bool:    *TypeResult = Ctx.BoolTy; break;
-    case tok::kw_wchar_t: *TypeResult = Ctx.WCharTy; break;
-    case tok::kw___int64: *TypeResult = Ctx.LongLongTy; break;
+    case tok::kw_char:     *TypeResult = Ctx.CharTy; break;
+    case tok::kw_short:    *TypeResult = Ctx.ShortTy; break;
+    case tok::kw_int:      *TypeResult = Ctx.IntTy; break;
+    case tok::kw_long:     *TypeResult = Ctx.LongTy; break;
+    case tok::kw_float:    *TypeResult = Ctx.FloatTy; break;
+    case tok::kw_double:   *TypeResult = Ctx.DoubleTy; break;
+    case tok::kw_bool:
+    case tok::kw__Bool:    *TypeResult = Ctx.BoolTy; break;
+    case tok::kw_wchar_t:  *TypeResult = Ctx.WCharTy; break;
+    case tok::kw_char8_t:  *TypeResult = Ctx.Char8Ty; break;
+    case tok::kw_char16_t: *TypeResult = Ctx.Char16Ty; break;
+    case tok::kw_char32_t: *TypeResult = Ctx.Char32Ty; break;
+    case tok::kw___int64:  *TypeResult = Ctx.LongLongTy; break;
     default: llvm_unreachable("unexpected builtin type token");
     }
     ConsumeToken();
@@ -281,6 +291,25 @@ ExprResult Parser::ParseMSAsmIdentifier(llvm::SmallVectorImpl<Token> &LineToks,
     ConsumeToken(); // Consume the identifier.
     Result = Actions.LookupInlineAsmVarDeclField(Result.get(), Id->getName(),
                                                  Tok.getLocation());
+  }
+  while (TypeResult && !TypeResult->isNull() && Tok.is(tok::period)) {
+    Token IdTok = PP.LookAhead(0);
+    if (IdTok.isNot(tok::identifier))
+      break;
+    ConsumeToken(); // Consume the period.
+    IdentifierInfo *FieldId = Tok.getIdentifierInfo();
+    SourceLocation FieldLoc = Tok.getLocation();
+    ConsumeToken(); // Consume the identifier.
+    QualType FieldTy = Actions.LookupInlineAsmTypeField(
+        *TypeResult, FieldId->getName(), FieldLoc);
+    if (FieldTy.isNull()) {
+      *TypeResult = QualType();
+      Invalid = true;
+      break;
+    }
+    *TypeResult = FieldTy;
+    if (TypeIsField)
+      *TypeIsField = true;
   }
 
   // Figure out how many tokens we are into LineToks.
@@ -359,7 +388,8 @@ static bool buildMSAsmString(Preprocessor &PP, SourceLocation AsmLoc,
 
     // Convert wide/Unicode character literals (e.g. L'\\') to their integer
     // values, since MC's assembler lexer only handles narrow char literals.
-    if (Tok.isOneOf(tok::wide_char_constant, tok::utf8_char_constant,
+    if (!Tok.hasUDSuffix() &&
+        Tok.isOneOf(tok::wide_char_constant, tok::utf8_char_constant,
                     tok::utf16_char_constant, tok::utf32_char_constant)) {
       SmallString<32> SpellingBuffer;
       bool SpellingInvalid = false;
@@ -400,7 +430,8 @@ bool Parser::isGNUAsmQualifier(const Token &TokAfterAsm) const {
   return getGNUAsmQualifier(TokAfterAsm) != GNUAsmQualifiers::AQ_unspecified;
 }
 
-StmtResult Parser::ParseMicrosoftAsmStatement(SourceLocation AsmLoc) {
+StmtResult Parser::ParseMicrosoftAsmStatement(SourceLocation AsmLoc,
+                                              bool AllowMergeMSAsm) {
   SourceManager &SrcMgr = PP.getSourceManager();
   SourceLocation EndLoc = AsmLoc;
   SmallVector<Token, 4> AsmToks;
@@ -461,17 +492,26 @@ StmtResult Parser::ParseMicrosoftAsmStatement(SourceLocation AsmLoc) {
       FileIDAndOffset ExpLoc = SrcMgr.getDecomposedExpansionLoc(TokLoc);
       if (ExpLoc.first != FID ||
           SrcMgr.getLineNumber(ExpLoc.first, ExpLoc.second) != LineNo) {
+        // In a non-compound substatement (e.g. 'if (cond) __asm ...'), a
+        // single-line __asm must not swallow subsequent lines or labels.
+        if (SingleLineMode && !AllowMergeMSAsm)
+          break;
+
         // If this is a single-line __asm, we're done, except if the next
-        // line is MS-style asm too (or one or more C labels followed by a
-        // single-line MS-style __asm), in which case we finish a comment
-        // if needed and keep processing in the same MSAsmStmt so jumps and
-        // register state across the label stay intact.
+        // line is MS-style asm too (or one or more asm-referenced labels
+        // followed by a single-line MS-style __asm), in which case we finish
+        // a comment if needed and keep processing in the same MSAsmStmt so
+        // jumps and register state across the label stay intact.
+        // Note: A label that is already a C goto label or not referenced by
+        // the surrounding single-line __asm run is left as a normal C label.
         auto isLabelBeforeSingleLineMSAsm = [&]() -> bool {
           if (!SingleLineMode || !Tok.is(tok::identifier))
             return false;
           unsigned Idx = 0;
           if (PP.LookAhead(Idx).isNot(tok::colon))
             return false;
+          SmallVector<std::pair<IdentifierInfo *, SourceLocation>, 4> Labels;
+          Labels.emplace_back(Tok.getIdentifierInfo(), Tok.getLocation());
           ++Idx;
           while (true) {
             while (PP.LookAhead(Idx).is(tok::semi))
@@ -479,16 +519,89 @@ StmtResult Parser::ParseMicrosoftAsmStatement(SourceLocation AsmLoc) {
             const Token &Next = PP.LookAhead(Idx);
             if (Next.is(tok::identifier) &&
                 PP.LookAhead(Idx + 1).is(tok::colon)) {
+              Labels.emplace_back(Next.getIdentifierInfo(), Next.getLocation());
               Idx += 2;
               continue;
             }
             if (Next.is(tok::kw_asm)) {
               const Token &AfterAsm = PP.LookAhead(Idx + 1);
-              return !isGCCAsmStatement(AfterAsm) &&
-                     AfterAsm.isNot(tok::l_brace);
+              if (isGCCAsmStatement(AfterAsm) || AfterAsm.is(tok::l_brace))
+                return false;
+              break;
             }
             return false;
           }
+
+          llvm::SmallPtrSet<const IdentifierInfo *, 4> NeededLabels;
+          for (const auto &[II, Loc] : Labels) {
+            if (!II)
+              return false;
+            if (LabelDecl *Existing = Actions.LookupExistingLabel(II, Loc))
+              if (!Existing->isMSAsmLabel())
+                return false;
+            NeededLabels.insert(II);
+          }
+
+          // Check already-accumulated tokens (skipping label definitions).
+          for (unsigned I = 0, E = AsmToks.size();
+               I != E && !NeededLabels.empty(); ++I) {
+            const Token &T = AsmToks[I];
+            if (T.is(tok::identifier) && T.getIdentifierInfo() &&
+                !(I + 1 < E && AsmToks[I + 1].is(tok::colon)))
+              NeededLabels.erase(T.getIdentifierInfo());
+          }
+          if (NeededLabels.empty())
+            return true;
+
+          // Scan forward across the immediately following consecutive
+          // single-line __asm statements for backward-branch label targets.
+          FileID ScanFID;
+          unsigned ScanLine = 0;
+          bool ScanInComment = false;
+          bool AtAsmLine = false;
+          for (unsigned Step = 0; Step < 4096 && !NeededLabels.empty();
+               ++Step) {
+            const Token &T = PP.LookAhead(Idx);
+            if (T.is(tok::eof) || T.isAnnotation())
+              break;
+            FileIDAndOffset ScanExp =
+                SrcMgr.getDecomposedExpansionLoc(T.getLocation());
+            unsigned TLine =
+                SrcMgr.getLineNumber(ScanExp.first, ScanExp.second);
+            if (!AtAsmLine || ScanExp.first != ScanFID || TLine != ScanLine) {
+              ScanInComment = false;
+              if (T.is(tok::kw_asm)) {
+                const Token &After = PP.LookAhead(Idx + 1);
+                if (isGCCAsmStatement(After) || After.is(tok::l_brace))
+                  break;
+                ScanFID = ScanExp.first;
+                ScanLine = TLine;
+                AtAsmLine = true;
+                ++Idx;
+                continue;
+              }
+              if (T.is(tok::identifier) &&
+                  PP.LookAhead(Idx + 1).is(tok::colon)) {
+                Idx += 2;
+                while (PP.LookAhead(Idx).is(tok::semi))
+                  ++Idx;
+                AtAsmLine = false;
+                continue;
+              }
+              break;
+            }
+            if (!ScanInComment && T.is(tok::semi)) {
+              ScanInComment = true;
+            } else if (!ScanInComment && T.is(tok::r_brace)) {
+              break;
+            } else if (!ScanInComment && T.is(tok::identifier) &&
+                       T.getIdentifierInfo() &&
+                       PP.LookAhead(Idx + 1).isNot(tok::colon)) {
+              NeededLabels.erase(T.getIdentifierInfo());
+            }
+            ++Idx;
+          }
+          return NeededLabels.empty();
         };
 
         if (isLabelBeforeSingleLineMSAsm()) {
@@ -765,13 +878,13 @@ bool Parser::parseGNUAsmQualifierListOpt(GNUAsmQualifiers &AQ) {
   return false;
 }
 
-StmtResult Parser::ParseAsmStatement(bool &msAsm) {
+StmtResult Parser::ParseAsmStatement(bool &msAsm, bool AllowMergeMSAsm) {
   assert(Tok.is(tok::kw_asm) && "Not an asm stmt");
   SourceLocation AsmLoc = ConsumeToken();
 
   if (getLangOpts().AsmBlocks && !isGCCAsmStatement(Tok)) {
     msAsm = true;
-    return ParseMicrosoftAsmStatement(AsmLoc);
+    return ParseMicrosoftAsmStatement(AsmLoc, AllowMergeMSAsm);
   }
 
   SourceLocation Loc = Tok.getLocation();

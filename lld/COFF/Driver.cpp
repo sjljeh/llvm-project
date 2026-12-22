@@ -783,10 +783,17 @@ void LinkerDriver::parseDirectives(InputFile *file) {
       }
       break;
     }
+    case OPT_guardsym: {
+      if (auto *obj = dyn_cast<ObjFile>(file)) {
+        auto [symName, mode] = StringRef(arg->getValue()).split(',');
+        if (!symName.empty() && mode.equals_insensitive("S"))
+          obj->guardSuppressedSyms.push_back(saver().save(symName));
+      }
+      break;
+    }
     // Only add flags here that link.exe accepts in
     // `#pragma comment(linker, "/flag")`-generated sections.
     case OPT_editandcontinue:
-    case OPT_guardsym:
     case OPT_throwingnew:
     case OPT_inferasanlibs:
     case OPT_inferasanlibs_no:

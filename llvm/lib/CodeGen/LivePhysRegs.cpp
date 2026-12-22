@@ -18,6 +18,7 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBundle.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
@@ -189,10 +190,15 @@ static void addCalleeSavedRegs(LivePhysRegs &LiveRegs,
     LiveRegs.addReg(*CSR);
 }
 
-void LivePhysRegs::addPristines(const MachineFunction &MF) {
+void LivePhysRegs::addPristines(const MachineFunction &MF,
+                                const MachineBasicBlock *MBB) {
   const MachineFrameInfo &MFI = MF.getFrameInfo();
   if (!MFI.isCalleeSavedInfoValid())
     return;
+  ArrayRef<CalleeSavedInfo> CSI =
+      MBB ? MF.getSubtarget().getFrameLowering()->getCalleeSavedInfoForBlock(
+                MF, *MBB)
+          : ArrayRef<CalleeSavedInfo>(MFI.getCalleeSavedInfo());
   /// This function will usually be called on an empty object, handle this
   /// as a special case.
   if (empty()) {
@@ -200,7 +206,7 @@ void LivePhysRegs::addPristines(const MachineFunction &MF) {
     /// restored.
     addCalleeSavedRegs(*this, MF);
     /// Remove the ones that are not saved/restored; they are pristine.
-    for (const CalleeSavedInfo &Info : MFI.getCalleeSavedInfo())
+    for (const CalleeSavedInfo &Info : CSI)
       removeReg(Info.getReg());
     return;
   }
@@ -211,7 +217,7 @@ void LivePhysRegs::addPristines(const MachineFunction &MF) {
   LivePhysRegs Pristine(*TRI);
   addCalleeSavedRegs(Pristine, MF);
   /// Remove the ones that are not saved/restored; they are pristine.
-  for (const CalleeSavedInfo &Info : MFI.getCalleeSavedInfo())
+  for (const CalleeSavedInfo &Info : CSI)
     Pristine.removeReg(Info.getReg());
   for (MCPhysReg R : Pristine)
     addReg(R);
@@ -231,7 +237,9 @@ void LivePhysRegs::addLiveOutsNoPristines(const MachineBasicBlock &MBB) {
     const MachineFunction &MF = *MBB.getParent();
     const MachineFrameInfo &MFI = MF.getFrameInfo();
     if (MFI.isCalleeSavedInfoValid()) {
-      for (const CalleeSavedInfo &Info : MFI.getCalleeSavedInfo())
+      for (const CalleeSavedInfo &Info :
+           MF.getSubtarget().getFrameLowering()->getCalleeSavedInfoForBlock(
+               MF, MBB))
         if (Info.isRestored())
           addReg(Info.getReg());
     }
@@ -240,13 +248,13 @@ void LivePhysRegs::addLiveOutsNoPristines(const MachineBasicBlock &MBB) {
 
 void LivePhysRegs::addLiveOuts(const MachineBasicBlock &MBB) {
   const MachineFunction &MF = *MBB.getParent();
-  addPristines(MF);
+  addPristines(MF, &MBB);
   addLiveOutsNoPristines(MBB);
 }
 
 void LivePhysRegs::addLiveIns(const MachineBasicBlock &MBB) {
   const MachineFunction &MF = *MBB.getParent();
-  addPristines(MF);
+  addPristines(MF, &MBB);
   addBlockLiveIns(MBB);
 }
 
@@ -309,7 +317,9 @@ void llvm::recomputeLivenessFlags(MachineBasicBlock &MBB) {
       // Special-case return instructions for cases when a return is not
       // the last instruction in the block.
       if (MI.isReturn() && MFI.isCalleeSavedInfoValid()) {
-        for (const CalleeSavedInfo &Info : MFI.getCalleeSavedInfo()) {
+        for (const CalleeSavedInfo &Info :
+             MF.getSubtarget().getFrameLowering()->getCalleeSavedInfoForBlock(
+                 MF, MBB)) {
           if (Info.getReg() == Reg.asMCReg()) {
             IsNotLive = !Info.isRestored();
             break;

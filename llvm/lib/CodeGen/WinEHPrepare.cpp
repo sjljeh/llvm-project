@@ -32,6 +32,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/IntrinsicsWebAssembly.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/InitializePasses.h"
@@ -1741,23 +1742,35 @@ void WinEHPrepareImpl::collectPHIStores(
   }
 }
 
+static BasicBlock::iterator getFirstSafePHIStorePt(BasicBlock *PredBlock) {
+  return PredBlock->isEntryBlock() ? PredBlock->getFirstNonPHIOrAlloca()
+                                   : PredBlock->getFirstInsertionPt();
+}
+
 static BasicBlock::iterator getPHIStoreInsertPt(BasicBlock *PredBlock,
                                                 Value *PredVal,
                                                 bool IsAsyncEH) {
   // Under asynchronous exceptions (/EHa), a potentially faulting instruction in
   // PredBlock may unwind to an EH handler before reaching the terminator. Place
   // the spill store as early as possible (immediately after PredVal if defined
-  // in PredBlock, or at the first insertion point of PredBlock) so the handler
-  // observes the updated value even if a later instruction in PredBlock faults.
+  // in PredBlock, or at the first safe insertion point of PredBlock — after
+  // static entry allocas in the entry block so we never store before SpillSlot)
+  // so the handler observes the updated value even if a later instruction in
+  // PredBlock faults.
   if (IsAsyncEH) {
+    BasicBlock::iterator FirstSafePt = getFirstSafePHIStorePt(PredBlock);
     if (auto *DefI = dyn_cast<Instruction>(PredVal);
         DefI && DefI->getParent() == PredBlock) {
       if (isa<PHINode>(DefI) || DefI->isEHPad())
-        return PredBlock->getFirstInsertionPt();
+        return FirstSafePt;
+      if (PredBlock->isEntryBlock()) {
+        if (auto *AI = dyn_cast<AllocaInst>(DefI); AI && AI->isStaticAlloca())
+          return FirstSafePt;
+      }
       if (!DefI->isTerminator())
         return std::next(DefI->getIterator());
     } else {
-      return PredBlock->getFirstInsertionPt();
+      return FirstSafePt;
     }
   }
   return PredBlock->getTerminator()->getIterator();
@@ -1779,6 +1792,8 @@ void WinEHPrepareImpl::insertPHIStores(
   };
   SmallDenseMap<BasicBlock *, StoreInfo, 8> StoreMap;
   SmallVector<BasicBlock *, 8> StoreOrder;
+  SmallPtrSet<Value *, 8> SeenVals;
+  bool HasDuplicateVal = false;
   bool HasConflict = false;
   for (const auto &[PredBlock, PredVal] : RawStores) {
     auto [It, Inserted] = StoreMap.try_emplace(PredBlock);
@@ -1786,9 +1801,11 @@ void WinEHPrepareImpl::insertPHIStores(
       BasicBlock::iterator InsertPt =
           getPHIStoreInsertPt(PredBlock, PredVal, IsAsyncEH);
       bool SafeOnUnwindEdge =
-          !IsAsyncEH || InsertPt == PredBlock->getFirstInsertionPt();
+          !IsAsyncEH || InsertPt == getFirstSafePHIStorePt(PredBlock);
       It->second = {PredVal, InsertPt, SafeOnUnwindEdge};
       StoreOrder.push_back(PredBlock);
+      if (!SeenVals.insert(PredVal).second)
+        HasDuplicateVal = true;
     } else if (It->second.Val != PredVal) {
       HasConflict = true;
       break;
@@ -1806,7 +1823,24 @@ void WinEHPrepareImpl::insertPHIStores(
 
   // Forward available-value dataflow for SpillSlot so blocks where SpillSlot
   // already holds PredVal on every incoming path omit the redundant store.
-  if (StoreOrder.size() > 1) {
+  // Skip the dataflow completely if every stored value is distinct (no store
+  // can possibly be redundant).
+  if (HasDuplicateVal && StoreOrder.size() > 1) {
+    // Restrict the forward dataflow to blocks that can reach at least one
+    // StoreBlock, pruning unrelated/post-try regions of the CFG.
+    SmallPtrSet<BasicBlock *, 16> CanReachStore;
+    SmallVector<BasicBlock *, 16> RevWorklist;
+    for (BasicBlock *SB : StoreOrder) {
+      if (CanReachStore.insert(SB).second)
+        RevWorklist.push_back(SB);
+    }
+    while (!RevWorklist.empty()) {
+      BasicBlock *Cur = RevWorklist.pop_back_val();
+      for (BasicBlock *Pred : predecessors(Cur))
+        if (CanReachStore.insert(Pred).second)
+          RevWorklist.push_back(Pred);
+    }
+
     struct AvailVal {
       enum Kind : uint8_t { Top, Known, Bottom } K = Top;
       Value *V = nullptr;
@@ -1829,14 +1863,17 @@ void WinEHPrepareImpl::insertPHIStores(
     DenseMap<BasicBlock *, AvailVal> InVal;
     SmallVector<BasicBlock *, 16> Worklist;
     SmallPtrSet<BasicBlock *, 16> InWorklist;
+    size_t Head = 0;
 
     BasicBlock *Entry = &F.getEntryBlock();
-    InVal[Entry] = AvailVal::bottom();
-    Worklist.push_back(Entry);
-    InWorklist.insert(Entry);
+    if (CanReachStore.contains(Entry)) {
+      InVal[Entry] = AvailVal::bottom();
+      Worklist.push_back(Entry);
+      InWorklist.insert(Entry);
+    }
 
-    while (!Worklist.empty()) {
-      BasicBlock *BB = Worklist.pop_back_val();
+    while (Head < Worklist.size()) {
+      BasicBlock *BB = Worklist[Head++];
       InWorklist.erase(BB);
 
       AvailVal Cur = InVal[BB];
@@ -1864,6 +1901,8 @@ void WinEHPrepareImpl::insertPHIStores(
         UnwindSucc = CRI->getUnwindDest();
 
       for (BasicBlock *Succ : successors(BB)) {
+        if (!CanReachStore.contains(Succ))
+          continue;
         AvailVal EdgeVal = (Succ == UnwindSucc) ? OutUnwind : OutNormal;
         auto [SIt, Inserted] = InVal.try_emplace(Succ, AvailVal::top());
         AvailVal NewIn = Meet(SIt->second, EdgeVal);
@@ -1894,6 +1933,20 @@ void WinEHPrepareImpl::insertPHIStores(
   }
 }
 
+static BasicBlock::iterator getFirstSafeEHReloadPt(BasicBlock *BB) {
+  BasicBlock::iterator It = BB->getFirstInsertionPt();
+  // On WebAssembly EH, wasm.get.exception / wasm.get.ehselector must stay
+  // immediately after catchpad before any inserted reload.
+  while (It != BB->end()) {
+    auto *II = dyn_cast<IntrinsicInst>(&*It);
+    if (!II || (II->getIntrinsicID() != Intrinsic::wasm_get_exception &&
+                II->getIntrinsicID() != Intrinsic::wasm_get_ehselector))
+      break;
+    ++It;
+  }
+  return It;
+}
+
 void WinEHPrepareImpl::replaceUseWithLoad(
     Value *V, Use &U, AllocaInst *&SpillSlot,
     DenseMap<BasicBlock *, Value *> &IncomingLoads,
@@ -1921,7 +1974,8 @@ void WinEHPrepareImpl::replaceUseWithLoad(
     if (!Load)
       Load = new LoadInst(V->getType(), SpillSlot,
                           Twine(V->getName(), ".wineh.reload"),
-                          /*isVolatile=*/false, ColorBB->getFirstInsertionPt());
+                          /*isVolatile=*/false,
+                          getFirstSafeEHReloadPt(ColorBB));
     return Load;
   };
 
@@ -1958,6 +2012,15 @@ void WinEHPrepareImpl::replaceUseWithLoad(
     } else if (Value *HandlerLoad = GetDominatingHandlerLoad(IncomingBlock)) {
       U.set(HandlerLoad);
       return;
+    } else if (!StoreBlocks.contains(IncomingBlock)) {
+      Value *&Load = BlockLoads[IncomingBlock];
+      if (!Load)
+        Load = new LoadInst(V->getType(), SpillSlot,
+                            Twine(V->getName(), ".wineh.reload"),
+                            /*isVolatile=*/false,
+                            getFirstSafeEHReloadPt(IncomingBlock));
+      U.set(Load);
+      return;
     }
     Value *&Load = IncomingLoads[IncomingBlock];
     // Insert the load into the predecessor block
@@ -1976,10 +2039,10 @@ void WinEHPrepareImpl::replaceUseWithLoad(
     if (!StoreBlocks.contains(UsingBB)) {
       Value *&Load = BlockLoads[UsingBB];
       if (!Load)
-        Load =
-            new LoadInst(V->getType(), SpillSlot,
-                         Twine(V->getName(), ".wineh.reload"),
-                         /*isVolatile=*/false, UsingBB->getFirstInsertionPt());
+        Load = new LoadInst(V->getType(), SpillSlot,
+                            Twine(V->getName(), ".wineh.reload"),
+                            /*isVolatile=*/false,
+                            getFirstSafeEHReloadPt(UsingBB));
       U.set(Load);
       return;
     }

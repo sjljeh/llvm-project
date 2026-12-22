@@ -87,8 +87,21 @@ __declspec(allocate("PAGE")) const int page_const = 4;
 #pragma code_seg("PAGE2")
 #pragma code_seg()
 __declspec(allocate("PAGE2")) int page2_var = 5;
+void page3_fn(void);
+#pragma alloc_text("PAGE3", page3_fn)
+__declspec(allocate("PAGE3")) const int page3_const = 6;
+void page3_fn(void) {}
 // CHECK-DAG: @page_const = dso_local constant i32 4, section "PAGE", align 4 #[[CODE_DATA:[0-9]+]]
 // CHECK-DAG: @page2_var = dso_local constant i32 5, section "PAGE2", align 4 #[[CODE_DATA]]
+// CHECK-DAG: @page3_const = dso_local constant i32 6, section "PAGE3", align 4 #[[CODE_DATA]]
+
+// Explicit #pragma section("INIT_EXP", read, execute, discard) emits
+// IMAGE_SCN_CNT_INITIALIZED_DATA for both functions and data, matching MSVC.
+#pragma section("INIT_EXP", read, execute, discard)
+__declspec(code_seg("INIT_EXP")) void init_exp_fn(void) {}
+__declspec(allocate("INIT_EXP")) const int init_exp_data = 7;
+// CHECK-DAG: @init_exp_data = dso_local constant i32 7, section "INIT_EXP", align 4 #[[DISC]]
+// CHECK-DAG: define dso_local void @init_exp_fn() #[[INIT_EXP_FN:[0-9]+]] section "INIT_EXP"
 
 // IMAGE_SCN_MEM_SHARED = 0x10000000 = 268435456
 // CHECK-DAG: attributes #[[SHR]] = { "coff-section-flags"="268435456" }
@@ -104,3 +117,5 @@ __declspec(allocate("PAGE2")) int page2_var = 5;
 // CHECK-DAG: attributes #[[BSS]] = { "coff-section-flags"="128" }
 // IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE = 0x20000020 = 536870944
 // CHECK-DAG: attributes #[[CODE_DATA]] = { "coff-section-flags"="536870944" }
+// IMAGE_SCN_MEM_DISCARDABLE | IMAGE_SCN_CNT_INITIALIZED_DATA = 0x02000040 = 33554496
+// CHECK-DAG: attributes #[[INIT_EXP_FN]] = { {{.*}}"coff-section-flags"="33554496"{{.*}} }

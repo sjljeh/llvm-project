@@ -297,18 +297,28 @@ static void rewriteInputConstraintReferences(unsigned FirstIn,
   AsmString = std::move(Buf);
 }
 
-static bool isX86_32X87FPResult(CodeGenFunction &CGF, QualType RetTy) {
+enum class X86_32MSAsmReturnKind {
+  GPR,    // EAX or EAX:EDX
+  X87St0, // x87 st(0), captured at fallthrough in emitMSAsmImplicitReturn
+  Xmm0,   // XMM0 (float/double under vectorcall/regcall with SSE/SSE2)
+};
+
+static X86_32MSAsmReturnKind classifyX86_32MSAsmReturn(CodeGenFunction &CGF,
+                                                       QualType RetTy) {
   if (!RetTy->isRealFloatingType())
-    return false;
-  if (CGF.getTarget().getTriple().isOSIAMCU() ||
-      !CGF.getTarget().hasFeature("x87"))
-    return false;
+    return X86_32MSAsmReturnKind::GPR;
+  llvm::Type *FPTy = CGF.ConvertTypeForMem(RetTy);
   unsigned CC = CGF.CurFnInfo->getCallingConvention();
   if (CC == llvm::CallingConv::X86_VectorCall ||
-      CC == llvm::CallingConv::X86_RegCall)
-    return false;
-  llvm::Type *FPTy = CGF.ConvertTypeForMem(RetTy);
-  return FPTy->isFloatTy() || FPTy->isDoubleTy() || FPTy->isX86_FP80Ty();
+      CC == llvm::CallingConv::X86_RegCall) {
+    if (FPTy->isFloatTy() || FPTy->isDoubleTy())
+      return X86_32MSAsmReturnKind::Xmm0;
+  }
+  if (!CGF.getTarget().getTriple().isOSIAMCU() &&
+      CGF.getTarget().hasFeature("x87") &&
+      (FPTy->isFloatTy() || FPTy->isDoubleTy() || FPTy->isX86_FP80Ty()))
+    return X86_32MSAsmReturnKind::X87St0;
+  return X86_32MSAsmReturnKind::GPR;
 }
 
 /// Add output constraints for return registers (EAX:EDX or XMM0).
@@ -322,26 +332,21 @@ void X86_32TargetCodeGenInfo::addReturnRegisterOutputs(
     std::vector<LValue> &ResultRegDests, std::string &AsmString,
     unsigned NumOutputs) const {
   QualType RetTy = ReturnSlot.getType();
-  if (isX86_32X87FPResult(CGF, RetTy))
+  X86_32MSAsmReturnKind RetKind = classifyX86_32MSAsmReturn(CGF, RetTy);
+  if (RetKind == X86_32MSAsmReturnKind::X87St0)
     return;
 
-  if (RetTy->isRealFloatingType()) {
-    unsigned CC = CGF.CurFnInfo->getCallingConvention();
-    if (CC == llvm::CallingConv::X86_VectorCall ||
-        CC == llvm::CallingConv::X86_RegCall) {
-      llvm::Type *FPTy = CGF.ConvertTypeForMem(RetTy);
-      if (FPTy->isFloatTy() || FPTy->isDoubleTy()) {
-        if (!Constraints.empty())
-          Constraints += ',';
-        Constraints += "={xmm0}";
-        ResultRegTypes.push_back(FPTy);
-        ResultTruncRegTypes.push_back(FPTy);
-        ReturnSlot.setAddress(ReturnSlot.getAddress().withElementType(FPTy));
-        ResultRegDests.push_back(ReturnSlot);
-        rewriteInputConstraintReferences(NumOutputs, 1, AsmString);
-        return;
-      }
-    }
+  if (RetKind == X86_32MSAsmReturnKind::Xmm0) {
+    llvm::Type *FPTy = CGF.ConvertTypeForMem(RetTy);
+    if (!Constraints.empty())
+      Constraints += ',';
+    Constraints += "={xmm0}";
+    ResultRegTypes.push_back(FPTy);
+    ResultTruncRegTypes.push_back(FPTy);
+    ReturnSlot.setAddress(ReturnSlot.getAddress().withElementType(FPTy));
+    ResultRegDests.push_back(ReturnSlot);
+    rewriteInputConstraintReferences(NumOutputs, 1, AsmString);
+    return;
   }
 
   uint64_t RetWidth = CGF.getContext().getTypeSize(RetTy);
@@ -372,10 +377,13 @@ void X86_32TargetCodeGenInfo::addReturnRegisterOutputs(
 
 void X86_32TargetCodeGenInfo::emitMSAsmImplicitReturn(
     CodeGenFunction &CGF) const {
+  if (!CGF.ReturnValue.isValid())
+    return;
   const ABIArgInfo &RetAI = CGF.CurFnInfo->getReturnInfo();
   if (!RetAI.isDirect() && !RetAI.isExtend())
     return;
-  if (!isX86_32X87FPResult(CGF, CGF.FnRetTy))
+  if (classifyX86_32MSAsmReturn(CGF, CGF.FnRetTy) !=
+      X86_32MSAsmReturnKind::X87St0)
     return;
 
   llvm::Type *FPTy = CGF.ConvertTypeForMem(CGF.FnRetTy);

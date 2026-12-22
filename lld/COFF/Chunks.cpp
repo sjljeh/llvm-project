@@ -1285,11 +1285,32 @@ void RVATableChunk::writeTo(uint8_t *buf) const {
          "RVA tables should be de-duplicated");
 }
 
+void RVAFlagTableChunk::getFixups(const COFFLinkerContext &ctx,
+                                  std::vector<pdb::FixupRecord> &out) const {
+  std::vector<uint32_t> targets;
+  targets.reserve(syms.size());
+  for (const ChunkAndOffset &co : syms) {
+    uint32_t rva = co.inputChunk->getRVA() + co.offset;
+    if (setThumbBit && isARMThumbChunk(co.inputChunk))
+      rva |= 1;
+    targets.push_back(rva);
+  }
+  llvm::sort(targets);
+  uint16_t type = getAddr32NBRelocType(ctx.config.machine);
+  uint32_t siteRVA = getRVA();
+  out.reserve(out.size() + targets.size());
+  for (uint32_t target : targets) {
+    out.push_back({type, pdb::FixupRecord::Function, siteRVA, target});
+    siteRVA += 5;
+  }
+}
+
 void RVAFlagTableChunk::writeTo(uint8_t *buf) const {
   struct RVAFlag {
     ulittle32_t rva;
     uint8_t flag;
   };
+  static_assert(sizeof(RVAFlag) == 5, "unexpected RVAFlag size");
   auto flags =
       MutableArrayRef(reinterpret_cast<RVAFlag *>(buf), syms.size());
   for (auto t : zip(syms, flags)) {
@@ -1299,7 +1320,7 @@ void RVAFlagTableChunk::writeTo(uint8_t *buf) const {
     if (setThumbBit && isARMThumbChunk(sym.inputChunk))
       rva |= 1;
     flag.rva = rva;
-    flag.flag = 0;
+    flag.flag = suppressedSyms.contains(sym) ? 1 : 0;
   }
   llvm::sort(flags,
              [](const RVAFlag &a, const RVAFlag &b) { return a.rva < b.rva; });

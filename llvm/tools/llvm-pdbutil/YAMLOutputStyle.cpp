@@ -319,21 +319,8 @@ Error YAMLOutputStyle::dumpDbiStream() {
   }
 
   if (opts::pdb2yaml::DumpSectionHeaders) {
-    for (const auto &Section : DS.getSectionHeaders()) {
-      yaml::CoffSectionHeader Hdr;
-      Hdr.Name =
-          StringRef(Section.Name, sizeof(Section.Name)).split('\0').first;
-      Hdr.VirtualSize = Section.VirtualSize;
-      Hdr.VirtualAddress = Section.VirtualAddress;
-      Hdr.SizeOfRawData = Section.SizeOfRawData;
-      Hdr.PointerToRawData = Section.PointerToRawData;
-      Hdr.PointerToRelocations = Section.PointerToRelocations;
-      Hdr.PointerToLinenumbers = Section.PointerToLinenumbers;
-      Hdr.NumberOfRelocations = Section.NumberOfRelocations;
-      Hdr.NumberOfLinenumbers = Section.NumberOfLinenumbers;
-      Hdr.Characteristics = Section.Characteristics;
-      Obj.DbiStream->SectionHeaders.emplace_back(Hdr);
-    }
+    for (const auto &Section : DS.getSectionHeaders())
+      Obj.DbiStream->SectionHeaders.emplace_back(Section);
   }
 
   if (opts::pdb2yaml::DumpSectionContribs) {

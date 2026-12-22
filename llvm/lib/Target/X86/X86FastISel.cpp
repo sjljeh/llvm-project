@@ -366,6 +366,9 @@ bool X86FastISel::X86FastEmitLoad(MVT VT, X86AddressMode &AM,
   bool HasAVX512 = Subtarget->hasAVX512();
   bool HasVLX = Subtarget->hasVLX();
   bool IsNonTemporal = MMO && MMO->isNonTemporal();
+  if (!IsNonTemporal && FuncInfo.MF->getFunction().hasRelaxedAlignment() &&
+      AM.BaseType != X86AddressMode::FrameIndexBase)
+    Alignment = 1;
 
   // Treat i1 loads the same as i8 loads. Masking will be done when storing.
   if (VT == MVT::i1)
@@ -527,6 +530,9 @@ bool X86FastISel::X86FastEmitStore(EVT VT, Register ValReg, X86AddressMode &AM,
   bool HasAVX512 = Subtarget->hasAVX512();
   bool HasVLX = Subtarget->hasVLX();
   bool IsNonTemporal = MMO && MMO->isNonTemporal();
+  if (!IsNonTemporal && FuncInfo.MF->getFunction().hasRelaxedAlignment() &&
+      AM.BaseType != X86AddressMode::FrameIndexBase)
+    Aligned = false;
 
   // Get opcode and regclass of the output for the given store instruction.
   unsigned Opc = 0;

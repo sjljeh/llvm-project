@@ -5455,25 +5455,24 @@ void ASTWriter::WriteMSSectionInfos(ASTContext &Context) {
 /// Write the state of '#pragma data_seg/bss_seg/const_seg/code_seg' at the end
 /// of a PCH.
 void ASTWriter::WriteMSSegPragmaOptions(Sema &SemaRef) {
-  if (WritingModule)
-    return;
-
   const Sema::PragmaStack<StringLiteral *> *Stacks[4] = {
       &SemaRef.DataSegStack,
       &SemaRef.BSSSegStack,
       &SemaRef.ConstSegStack,
       &SemaRef.CodeSegStack,
   };
-  bool AnyNonDefault = false;
-  for (const auto *Stack : Stacks) {
-    if (Stack->CurrentValue || Stack->CurrentPragmaLocation.isValid() ||
-        !Stack->Stack.empty()) {
-      AnyNonDefault = true;
-      break;
+  if (!Chain) {
+    bool AnyNonDefault = false;
+    for (const auto *Stack : Stacks) {
+      if (Stack->CurrentValue || Stack->CurrentPragmaLocation.isValid() ||
+          !Stack->Stack.empty()) {
+        AnyNonDefault = true;
+        break;
+      }
     }
+    if (!AnyNonDefault)
+      return;
   }
-  if (!AnyNonDefault)
-    return;
 
   RecordData Record;
   auto WriteOptStrLit = [&](StringLiteral *SL) {
@@ -5502,7 +5501,7 @@ void ASTWriter::WriteMSSegPragmaOptions(Sema &SemaRef) {
 
 /// Write the state of '#pragma alloc_text' at the end of a PCH.
 void ASTWriter::WriteMSAllocTextPragmaOptions(Sema &SemaRef) {
-  if (WritingModule || SemaRef.FunctionToSectionMap.empty())
+  if (SemaRef.FunctionToSectionMap.empty())
     return;
 
   SmallVector<std::tuple<StringRef, StringRef, SourceLocation>, 8> Entries;
@@ -5524,55 +5523,49 @@ void ASTWriter::WriteMSAllocTextPragmaOptions(Sema &SemaRef) {
   Stream.EmitRecord(MS_ALLOC_TEXT_PRAGMA_OPTIONS, Record);
 }
 
-/// Write the state of '#pragma vtordisp' at the end of a PCH.
-void ASTWriter::WriteMSVtorDispPragmaOptions(Sema &SemaRef) {
-  if (WritingModule)
-    return;
-  if (SemaRef.VtorDispStack.Stack.empty() &&
-      SemaRef.VtorDispStack.CurrentPragmaLocation.isInvalid())
+template <typename ValueT, typename EncodeFn>
+static void writeSimpleMSPragmaStack(ASTWriter &Writer,
+                                     llvm::BitstreamWriter &Stream,
+                                     bool HasChain, unsigned RecordCode,
+                                     const Sema::PragmaStack<ValueT> &Stack,
+                                     EncodeFn Encode) {
+  if (!HasChain && Stack.Stack.empty() &&
+      Stack.CurrentPragmaLocation.isInvalid())
     return;
 
-  RecordData Record;
-  Record.push_back(static_cast<uint64_t>(SemaRef.VtorDispStack.CurrentValue));
-  AddSourceLocation(SemaRef.VtorDispStack.CurrentPragmaLocation, Record);
-  Record.push_back(SemaRef.VtorDispStack.Stack.size());
-  for (const auto &Entry : SemaRef.VtorDispStack.Stack) {
-    Record.push_back(static_cast<uint64_t>(Entry.Value));
-    AddSourceLocation(Entry.PragmaLocation, Record);
-    AddSourceLocation(Entry.PragmaPushLocation, Record);
-    AddString(Entry.StackSlotLabel, Record);
+  ASTWriter::RecordData Record;
+  Record.push_back(Encode(Stack.CurrentValue));
+  Writer.AddSourceLocation(Stack.CurrentPragmaLocation, Record);
+  Record.push_back(Stack.Stack.size());
+  for (const auto &Entry : Stack.Stack) {
+    Record.push_back(Encode(Entry.Value));
+    Writer.AddSourceLocation(Entry.PragmaLocation, Record);
+    Writer.AddSourceLocation(Entry.PragmaPushLocation, Record);
+    Writer.AddString(Entry.StackSlotLabel, Record);
   }
-  Stream.EmitRecord(MS_VTORDISP_PRAGMA_OPTIONS, Record);
+  Stream.EmitRecord(RecordCode, Record);
+}
+
+/// Write the state of '#pragma vtordisp' at the end of a PCH.
+void ASTWriter::WriteMSVtorDispPragmaOptions(Sema &SemaRef) {
+  writeSimpleMSPragmaStack(
+      *this, Stream, Chain != nullptr, MS_VTORDISP_PRAGMA_OPTIONS,
+      SemaRef.VtorDispStack,
+      [](MSVtorDispMode M) { return static_cast<uint64_t>(M); });
 }
 
 /// Write the state of '#pragma strict_gs_check' at the end of a PCH.
 void ASTWriter::WriteMSStrictGSCheckPragmaOptions(Sema &SemaRef) {
-  if (WritingModule)
-    return;
-  if (SemaRef.StrictGuardStackCheckStack.Stack.empty() &&
-      SemaRef.StrictGuardStackCheckStack.CurrentPragmaLocation.isInvalid())
-    return;
-
-  RecordData Record;
-  Record.push_back(SemaRef.StrictGuardStackCheckStack.CurrentValue ? 1 : 0);
-  AddSourceLocation(SemaRef.StrictGuardStackCheckStack.CurrentPragmaLocation,
-                    Record);
-  Record.push_back(SemaRef.StrictGuardStackCheckStack.Stack.size());
-  for (const auto &Entry : SemaRef.StrictGuardStackCheckStack.Stack) {
-    Record.push_back(Entry.Value ? 1 : 0);
-    AddSourceLocation(Entry.PragmaLocation, Record);
-    AddSourceLocation(Entry.PragmaPushLocation, Record);
-    AddString(Entry.StackSlotLabel, Record);
-  }
-  Stream.EmitRecord(MS_STRICT_GS_CHECK_PRAGMA_OPTIONS, Record);
+  writeSimpleMSPragmaStack(
+      *this, Stream, Chain != nullptr, MS_STRICT_GS_CHECK_PRAGMA_OPTIONS,
+      SemaRef.StrictGuardStackCheckStack,
+      [](bool V) -> uint64_t { return V ? 1 : 0; });
 }
 
 /// Write the state of '#pragma init_seg' at the end of a PCH.
 void ASTWriter::WriteMSInitSegPragmaOptions(Sema &SemaRef) {
-  if (WritingModule)
-    return;
   const auto &Cur = SemaRef.CurInitSeg;
-  if (!Cur.Segment && Cur.PragmaLocation.isInvalid() && !Cur.Func)
+  if (!Chain && !Cur.Segment && Cur.PragmaLocation.isInvalid() && !Cur.Func)
     return;
 
   RecordData Record;

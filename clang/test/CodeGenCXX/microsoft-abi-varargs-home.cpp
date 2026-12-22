@@ -135,3 +135,51 @@ __attribute__((sysv_abi)) void *sysv_va(int x, ...) {
   return &x;
 }
 #endif
+
+// 9. AST walker completeness: member call, member operator, array decay,
+// aggregate ref init, lambda init-capture ref, and lvalue pre-inc/assign.
+struct WithMethods {
+  int v;
+  char buf[4];
+  const void *addr() const { return this; }
+  WithMethods &operator+=(int d) { v += d; return *this; }
+  const int *operator+(const int &rhs) const { return &rhs; }
+};
+struct RefWrap { const int &r; };
+
+// X64-LABEL: define dso_local noundef ptr @"?va_member_call@@YAPEBXUWithMethods@@ZZ"
+// X64: call void @llvm.va_start.p0
+// X86-LABEL: define dso_local noundef ptr @"?va_member_call@@YAPBXUWithMethods@@ZZ"
+// X86: call void @llvm.va_start.p0
+const void *va_member_call(WithMethods s, ...) { return s.addr(); }
+
+// X64-LABEL: define dso_local noundef ptr @"?va_member_op_rhs@@YAPEBHUWithMethods@@HZZ"
+// X64: call void @llvm.va_start.p0
+const int *va_member_op_rhs(WithMethods s, int a, ...) { return s + a; }
+
+// X64-LABEL: define dso_local noundef ptr @"?va_array_decay@@YAPEADUWithMethods@@ZZ"
+// X64: call void @llvm.va_start.p0
+char *va_array_decay(WithMethods s, ...) { return s.buf; }
+
+// X64-LABEL: define dso_local noundef ptr @"?va_agg_ref@@YAPEBHHZZ"
+// X64: call void @llvm.va_start.p0
+const int *va_agg_ref(int a, ...) { RefWrap w{a}; return &w.r; }
+
+// X64-LABEL: define dso_local noundef ptr @"?va_lambda_init_ref@@YAPEBHHZZ"
+// X64: call void @llvm.va_start.p0
+const int *va_lambda_init_ref(int a, ...) {
+  auto fn = [&r = a]() { return &r; };
+  return fn();
+}
+
+// X64-LABEL: define dso_local noundef ptr @"?va_lvalue_assign@@YAPEAHHZZ"
+// X64: call void @llvm.va_start.p0
+int *va_lvalue_assign(int a, ...) { return &(a = 5); }
+
+// 10. Binding a const ref to a converted temporary does NOT take param's address.
+// X64-LABEL: define dso_local noundef i64 @"?va_temp_ref@@YA_JHZZ"(i32 noundef %x, ...)
+// X64-NOT: llvm.va_start
+long long va_temp_ref(int x, ...) {
+  const long long &r = x;
+  return r;
+}

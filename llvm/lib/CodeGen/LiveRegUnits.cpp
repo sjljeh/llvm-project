@@ -16,6 +16,7 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineOperand.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/TargetFrameLowering.h"
 
 using namespace llvm;
 
@@ -126,10 +127,15 @@ static void addCalleeSavedRegs(LiveRegUnits &LiveUnits,
     LiveUnits.addReg(*CSR);
 }
 
-void LiveRegUnits::addPristines(const MachineFunction &MF) {
+void LiveRegUnits::addPristines(const MachineFunction &MF,
+                                const MachineBasicBlock *MBB) {
   const MachineFrameInfo &MFI = MF.getFrameInfo();
   if (!MFI.isCalleeSavedInfoValid())
     return;
+  ArrayRef<CalleeSavedInfo> CSI =
+      MBB ? MF.getSubtarget().getFrameLowering()->getCalleeSavedInfoForBlock(
+                MF, *MBB)
+          : ArrayRef<CalleeSavedInfo>(MFI.getCalleeSavedInfo());
   /// This function will usually be called on an empty object, handle this
   /// as a special case.
   if (empty()) {
@@ -137,7 +143,7 @@ void LiveRegUnits::addPristines(const MachineFunction &MF) {
     /// restored.
     addCalleeSavedRegs(*this, MF);
     /// Remove the ones that are not saved/restored; they are pristine.
-    for (const CalleeSavedInfo &Info : MFI.getCalleeSavedInfo())
+    for (const CalleeSavedInfo &Info : CSI)
       removeReg(Info.getReg());
     return;
   }
@@ -148,14 +154,14 @@ void LiveRegUnits::addPristines(const MachineFunction &MF) {
   LiveRegUnits Pristine(*TRI);
   addCalleeSavedRegs(Pristine, MF);
   /// Remove the ones that are not saved/restored; they are pristine.
-  for (const CalleeSavedInfo &Info : MFI.getCalleeSavedInfo())
+  for (const CalleeSavedInfo &Info : CSI)
     Pristine.removeReg(Info.getReg());
   addUnits(Pristine.getBitVector());
 }
 
 void LiveRegUnits::addLiveOuts(const MachineBasicBlock &MBB) {
   const MachineFunction &MF = *MBB.getParent();
-  addPristines(MF);
+  addPristines(MF, &MBB);
   addBlockLiveOuts(*this, MBB);
 
   // For the return block: Add all callee saved registers.
@@ -164,7 +170,9 @@ void LiveRegUnits::addLiveOuts(const MachineBasicBlock &MBB) {
     if (MFI.isCalleeSavedInfoValid()) {
       addCalleeSavedRegs(*this, MF);
       // We assume callee-saved registers without CalleeSavedInfo are liveout.
-      for (const CalleeSavedInfo &Info : MFI.getCalleeSavedInfo()) {
+      for (const CalleeSavedInfo &Info :
+           MF.getSubtarget().getFrameLowering()->getCalleeSavedInfoForBlock(
+               MF, MBB)) {
         if (!Info.isRestored())
           removeReg(Info.getReg());
       }
@@ -174,6 +182,6 @@ void LiveRegUnits::addLiveOuts(const MachineBasicBlock &MBB) {
 
 void LiveRegUnits::addLiveIns(const MachineBasicBlock &MBB) {
   const MachineFunction &MF = *MBB.getParent();
-  addPristines(MF);
+  addPristines(MF, &MBB);
   addBlockLiveIns(*this, MBB);
 }

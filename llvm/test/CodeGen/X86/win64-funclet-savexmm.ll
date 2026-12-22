@@ -84,12 +84,12 @@ try.cont:                                         ; preds = %catchret.dest, %inv
 ; CHECK: subq    $64, %rsp
 ; CHECK: .seh_stackalloc 64
 ; CHECK: leaq    112(%rdx), %rbp
-; CHECK: vmovaps %xmm8, 32(%rsp)
-; CHECK: .seh_savexmm %xmm8, 32
+; CHECK: vmovaps %xmm8, 48(%rsp)
+; CHECK: .seh_savexmm %xmm8, 48
 ; CHECK-NOT: .seh_savexmm
 ; CHECK: .seh_endprologue
 ; CHECK: movl   -{{[0-9]+}}(%rbp), %ecx
-; CHECK: vmovaps 32(%rsp), %xmm8
+; CHECK: vmovaps 48(%rsp), %xmm8
 ; CHECK: leaq    .LBB0_1(%rip), %rax
 ; CHECK: .seh_startepilogue
 ; CHECK: addq    $64, %rsp

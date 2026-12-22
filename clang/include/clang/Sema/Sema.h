@@ -11646,7 +11646,8 @@ public:
 
   void FillInlineAsmIdentifierInfo(Expr *Res,
                                    llvm::InlineAsmIdentifierInfo &Info);
-  void FillInlineAsmTypeInfo(QualType T, llvm::InlineAsmIdentifierInfo &Info);
+  void FillInlineAsmTypeInfo(QualType T, llvm::InlineAsmIdentifierInfo &Info,
+                             bool IsField = false);
   ExprResult LookupInlineAsmIdentifier(CXXScopeSpec &SS,
                                        SourceLocation TemplateKWLoc,
                                        UnqualifiedId &Id,
@@ -11654,6 +11655,8 @@ public:
                                        QualType *TypeResult = nullptr);
   bool LookupInlineAsmField(StringRef Base, StringRef Member, unsigned &Offset,
                             SourceLocation AsmLoc);
+  QualType LookupInlineAsmTypeField(QualType BaseTy, StringRef Member,
+                                    SourceLocation AsmLoc);
   ExprResult LookupInlineAsmVarDeclField(Expr *RefExpr, StringRef Member,
                                          SourceLocation AsmLoc);
   StmtResult ActOnMSAsmStmt(SourceLocation AsmLoc, SourceLocation LBraceLoc,

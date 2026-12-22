@@ -98,6 +98,10 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
   } else if (getMachine() == COFF::IMAGE_FILE_MACHINE_I386) {
     switch (FixupKind) {
     case FK_Data_2:
+      if (Spec != 0) {
+        Ctx.reportError(Fixup.getLoc(), "unsupported relocation type");
+        return COFF::IMAGE_REL_I386_DIR16;
+      }
       return PCRel ? COFF::IMAGE_REL_I386_REL16 : COFF::IMAGE_REL_I386_DIR16;
     case X86::reloc_riprel_4byte:
     case X86::reloc_riprel_4byte_movq_load:

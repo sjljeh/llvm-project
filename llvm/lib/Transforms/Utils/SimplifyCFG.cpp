@@ -1556,14 +1556,23 @@ static bool shouldHoistCommonInstructions(Instruction *I1, Instruction *I2,
   if (!TTI.isProfitableToHoist(I1) || !TTI.isProfitableToHoist(I2))
     return false;
 
-  // If any of the two call sites has nomerge or convergent attribute, stop
-  // hoisting.
-  if (const auto *CB1 = dyn_cast<CallBase>(I1))
-    if (CB1->cannotMerge() || CB1->isConvergent())
+  // If any of the two call sites has nomerge, convergent, or a non-movable
+  // threadlocal.address attribute, stop hoisting.
+  auto IsNonMovableCall = [](const Instruction *I) {
+    const auto *CB = dyn_cast<CallBase>(I);
+    if (!CB)
       return false;
-  if (const auto *CB2 = dyn_cast<CallBase>(I2))
-    if (CB2->cannotMerge() || CB2->isConvergent())
-      return false;
+    if (CB->cannotMerge() || CB->isConvergent())
+      return true;
+    if (const auto *II = dyn_cast<IntrinsicInst>(CB);
+        II && II->getIntrinsicID() == Intrinsic::threadlocal_address &&
+        (II->getFunction()->isPresplitCoroutine() ||
+         II->getFunction()->hasFnAttribute("fiber-safe-tls")))
+      return true;
+    return false;
+  };
+  if (IsNonMovableCall(I1) || IsNonMovableCall(I2))
+    return false;
 
   return true;
 }
@@ -2189,10 +2198,17 @@ static bool canSinkInstructions(
     // Conservatively return false if I is an inline-asm instruction. Sinking
     // and merging inline-asm instructions can potentially create arguments
     // that cannot satisfy the inline-asm constraints.
-    // If the instruction has nomerge or convergent attribute, return false.
-    if (const auto *C = dyn_cast<CallBase>(I))
+    // If the instruction has nomerge or convergent attribute, or is a
+    // fiber-safe / presplit-coroutine threadlocal.address, return false.
+    if (const auto *C = dyn_cast<CallBase>(I)) {
       if (C->isInlineAsm() || C->cannotMerge() || C->isConvergent())
         return false;
+      if (const auto *II = dyn_cast<IntrinsicInst>(C);
+          II && II->getIntrinsicID() == Intrinsic::threadlocal_address &&
+          (II->getFunction()->isPresplitCoroutine() ||
+           II->getFunction()->hasFnAttribute("fiber-safe-tls")))
+        return false;
+    }
 
     if (!NumUses)
       NumUses = I->getNumUses();

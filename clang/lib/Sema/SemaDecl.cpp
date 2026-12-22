@@ -29,6 +29,7 @@
 #include "clang/AST/Randstruct.h"
 #include "clang/AST/StmtCXX.h"
 #include "clang/AST/Type.h"
+#include "clang/Analysis/Analyses/UninitializedValues.h"
 #include "clang/Basic/Builtins.h"
 #include "clang/Basic/HLSLRuntime.h"
 #include "clang/Basic/PartialDiagnostic.h"
@@ -2236,7 +2237,10 @@ void Sema::DiagnoseUnusedDecl(const NamedDecl *D, DiagReceiverTy DiagReceiver) {
         const Expr *Inner = Init->IgnoreImpCasts();
         if (const auto *CE = dyn_cast<CXXConstructExpr>(Inner))
           HasExplicitInit =
-              CE->getNumArgs() > 0 || CE->getParenOrBraceRange().isValid();
+              CE->getParenOrBraceRange().isValid() ||
+              llvm::any_of(CE->arguments(), [](const Expr *A) {
+                return !isa<CXXDefaultArgExpr>(A);
+              });
         else
           HasExplicitInit = true;
       }
@@ -2244,7 +2248,7 @@ void Sema::DiagnoseUnusedDecl(const NamedDecl *D, DiagReceiverTy DiagReceiver) {
         // MSVC 19.29 (VS 2019) does not diagnose C4189 for unused local
         // constexpr variables, whereas VS 2022+ (19.30+) does.
         if (getLangOpts().MSVCCompat && VD->isConstexpr() &&
-            !getLangOpts().isCompatibleWithMSVC(LangOptions::MSVC2022_3))
+            !getLangOpts().isCompatibleWithMSVC(LangOptions::MSVC2022))
           return;
         DiagID = diag::warn_unused_initialized_local_variable;
       } else {
@@ -3119,7 +3123,13 @@ static bool mergeDeclAttribute(Sema &S, NamedDecl *D,
     NewAttr = nullptr;
   else if (const auto *RD = dyn_cast<OpenACCRoutineDeclAttr>(Attr))
     NewAttr = S.OpenACC().mergeRoutineDeclAttr(*RD);
-  else if (Attr->shouldInheritEvenIfAlreadyPresent() || !DeclHasAttr(D, Attr))
+  else if (const auto *CFGA = dyn_cast<CFGuardAttr>(Attr)) {
+    if (llvm::none_of(D->specific_attrs<CFGuardAttr>(),
+                      [CFGA](const CFGuardAttr *Existing) {
+                        return Existing->getGuard() == CFGA->getGuard();
+                      }))
+      NewAttr = CFGA->clone(S.Context);
+  } else if (Attr->shouldInheritEvenIfAlreadyPresent() || !DeclHasAttr(D, Attr))
     NewAttr = cast<InheritableAttr>(Attr->clone(S.Context));
   else if (const auto *PA = dyn_cast<PersonalityAttr>(Attr))
     NewAttr = S.mergePersonalityAttr(D, PA->getRoutine(), *PA);
@@ -10362,7 +10372,7 @@ static DeclContext *getTagInjectionContext(DeclContext *DC) {
 /// nothing.
 static Scope *getTagInjectionScope(Scope *S, const LangOptions &LangOpts) {
   while (S->isClassScope() ||
-         (LangOpts.CPlusPlus &&
+         ((LangOpts.CPlusPlus || LangOpts.MSVCCompat) &&
           S->isFunctionPrototypeScope()) ||
          ((S->getFlags() & Scope::DeclScope) == 0) ||
          (S->getEntity() && S->getEntity()->isTransparentContext()))
@@ -11485,6 +11495,7 @@ Sema::ActOnFunctionDeclarator(Scope *S, Declarator &D, DeclContext *DC,
 
   if (!D.isFunctionDefinition() && getLangOpts().MSVCCompat &&
       Context.getTargetInfo().getTriple().isAArch64() &&
+      Context.getTargetInfo().getTriple().isWindowsMSVCEnvironment() &&
       NewFD->getDeclContext()->getRedeclContext()->isFileContext() &&
       NewFD->getStorageClass() != SC_Static &&
       NewFD->getCanonicalDecl()->getStorageClass() != SC_Static &&
@@ -13646,18 +13657,12 @@ namespace {
         return;
       }
 
-      if (S.getLangOpts().MSVCCompat && E->getNumArgs() == 2) {
-        if (const FunctionDecl *FD = E->getDirectCallee()) {
-          if (const IdentifierInfo *II = FD->getIdentifier()) {
-            StringRef Name = II->getName();
-            if (Name == "_mm_cvtss_sd" || Name == "_mm_cvtsd_ss" ||
-                Name == "_mm_cvtsi32_sd" || Name == "_mm_cvtsi32_ss" ||
-                Name == "_mm_move_ss") {
-              Visit(E->getCallee());
-              Visit(E->getArg(1));
-              return;
-            }
-          }
+      if (S.getLangOpts().MSVCCompat) {
+        if (const auto *DRE = getMSVCScalarLaneMergeArg0Ref(E);
+            DRE && DRE->getDecl() == OrigDecl) {
+          Visit(E->getCallee());
+          Visit(E->getArg(1));
+          return;
         }
       }
 
@@ -19594,19 +19599,6 @@ CreateNewDecl:
         PushOnScopeChains(New, EnclosingScope, /* AddToContext = */ false);
   } else if (Name) {
     S = getNonFieldDeclScope(S);
-    // In C under MSVC compatibility, forward tag references in function
-    // prototype scope (e.g. `void f(struct S *);`) are promoted to the
-    // enclosing scope so subsequent declarations/definitions of `struct S`
-    // refer to the same tag type, matching MSVC (C4115).
-    if (!getLangOpts().CPlusPlus && getLangOpts().MSVCCompat &&
-        TUK == TagUseKind::Reference && !PrevDecl &&
-        S->isFunctionPrototypeScope()) {
-      Scope *TargetScope = S;
-      while (TargetScope && TargetScope->isFunctionPrototypeScope())
-        TargetScope = getNonFieldDeclScope(TargetScope->getParent());
-      if (TargetScope)
-        S = TargetScope;
-    }
     PushOnScopeChains(New, S, true);
   } else {
     CurContext->addDecl(New);

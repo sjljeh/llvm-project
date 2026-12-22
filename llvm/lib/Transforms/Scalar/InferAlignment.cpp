@@ -35,7 +35,8 @@ using namespace llvm::PatternMatch;
 
 static bool tryToImproveAlign(
     const DataLayout &DL, Instruction *I,
-    function_ref<Align(Value *PtrOp, Align OldAlign, Align PrefAlign)> Fn) {
+    function_ref<Align(Value *PtrOp, Align OldAlign, Align PrefAlign)> Fn,
+    bool FoldPtrInt = true) {
 
   if (auto *PtrOp = getLoadStorePointerOperand(I)) {
     Align OldAlign = getLoadStoreAlignment(I);
@@ -48,25 +49,27 @@ static bool tryToImproveAlign(
     }
   }
 
-  Value *PtrOp;
-  const APInt *Const;
-  if (match(I, m_And(m_PtrToIntOrAddr(m_Value(PtrOp)), m_APInt(Const)))) {
-    Align ActualAlign = Fn(PtrOp, Align(1), Align(1));
-    if (Const->ult(ActualAlign.value())) {
-      I->replaceAllUsesWith(Constant::getNullValue(I->getType()));
-      return true;
+  if (FoldPtrInt) {
+    Value *PtrOp;
+    const APInt *Const;
+    if (match(I, m_And(m_PtrToIntOrAddr(m_Value(PtrOp)), m_APInt(Const)))) {
+      Align ActualAlign = Fn(PtrOp, Align(1), Align(1));
+      if (Const->ult(ActualAlign.value())) {
+        I->replaceAllUsesWith(Constant::getNullValue(I->getType()));
+        return true;
+      }
+      if (Const->uge(
+              APInt::getBitsSetFrom(Const->getBitWidth(), Log2(ActualAlign)))) {
+        I->replaceAllUsesWith(I->getOperand(0));
+        return true;
+      }
     }
-    if (Const->uge(
-            APInt::getBitsSetFrom(Const->getBitWidth(), Log2(ActualAlign)))) {
-      I->replaceAllUsesWith(I->getOperand(0));
-      return true;
-    }
-  }
-  if (match(I, m_Trunc(m_PtrToIntOrAddr(m_Value(PtrOp))))) {
-    Align ActualAlign = Fn(PtrOp, Align(1), Align(1));
-    if (Log2(ActualAlign) >= I->getType()->getScalarSizeInBits()) {
-      I->replaceAllUsesWith(Constant::getNullValue(I->getType()));
-      return true;
+    if (match(I, m_Trunc(m_PtrToIntOrAddr(m_Value(PtrOp))))) {
+      Align ActualAlign = Fn(PtrOp, Align(1), Align(1));
+      if (Log2(ActualAlign) >= I->getType()->getScalarSizeInBits()) {
+        I->replaceAllUsesWith(Constant::getNullValue(I->getType()));
+        return true;
+      }
     }
   }
 
@@ -116,6 +119,7 @@ struct AlignmentScope {
 
 bool inferAlignment(Function &F, AssumptionCache &AC, DominatorTree &DT) {
   const DataLayout &DL = F.getDataLayout();
+  const bool RelaxedAlign = F.hasRelaxedAlignment();
   bool Changed = false;
 
   DomConditionCache DC;
@@ -130,12 +134,14 @@ bool inferAlignment(Function &F, AssumptionCache &AC, DominatorTree &DT) {
   for (BasicBlock &BB : F) {
     for (Instruction &I : BB) {
       Changed |= tryToImproveAlign(
-          DL, &I, [&](Value *PtrOp, Align OldAlign, Align PrefAlign) {
+          DL, &I,
+          [&](Value *PtrOp, Align OldAlign, Align PrefAlign) {
             if (PrefAlign > OldAlign)
               return std::max(OldAlign,
                               tryEnforceAlignment(PtrOp, PrefAlign, DL));
             return OldAlign;
-          });
+          },
+          /*FoldPtrInt=*/!RelaxedAlign);
     }
   }
 
@@ -186,10 +192,15 @@ bool inferAlignment(Function &F, AssumptionCache &AC, DominatorTree &DT) {
     if (Top.BB) {
       for (Instruction &I : *Top.BB) {
         Changed |= tryToImproveAlign(
-            DL, &I, [&](Value *PtrOp, Align OldAlign, Align PrefAlign) {
-              return std::max(InferFromKnownBits(I, PtrOp),
+            DL, &I,
+            [&](Value *PtrOp, Align OldAlign, Align PrefAlign) {
+              Align KnownAlign = InferFromKnownBits(I, PtrOp);
+              if (RelaxedAlign)
+                return std::max(OldAlign, KnownAlign);
+              return std::max(KnownAlign,
                               InferFromBasePointer(PtrOp, OldAlign));
-            });
+            },
+            /*FoldPtrInt=*/!RelaxedAlign);
       }
       Top.BB = nullptr;
     }

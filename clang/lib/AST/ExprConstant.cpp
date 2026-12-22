@@ -9589,6 +9589,15 @@ public:
     case CK_UncheckedDerivedToBase:
       if (!this->Visit(E->getSubExpr()))
         return false;
+      if (!Result.Base && Result.Offset.isZero() &&
+          this->Info.getLangOpts().MSVCCompat &&
+          E->getCastKind() == CK_UncheckedDerivedToBase &&
+          llvm::any_of(E->path(), [](const CXXBaseSpecifier *B) {
+            return B->isVirtual();
+          })) {
+        this->Info.FFDiag(E, diag::note_constexpr_null_subobject) << CSK_Base;
+        return false;
+      }
 
       // Now figure out the necessary offset to add to the base LV to get from
       // the derived class to the base class.
@@ -20622,7 +20631,7 @@ bool IntExprEvaluator::VisitCastExpr(const CastExpr *E) {
       if (DestSize == SrcSize)
         return true;
       return Info.Ctx.getLangOpts().MSVCCompat && Result.isLValue() &&
-             DestSize > SrcSize;
+             DestSize > SrcSize && !DestType->isBitIntType();
     }
 
     if (Info.Ctx.getLangOpts().CPlusPlus && DestType->isEnumeralType()) {
@@ -20679,7 +20688,8 @@ bool IntExprEvaluator::VisitCastExpr(const CastExpr *E) {
       uint64_t DestSize = Info.Ctx.getTypeSize(DestType);
       uint64_t SrcSize = Info.Ctx.getTypeSize(SrcType);
       if (DestSize != SrcSize &&
-          !(Info.Ctx.getLangOpts().MSVCCompat && DestSize > SrcSize))
+          !(Info.Ctx.getLangOpts().MSVCCompat && DestSize > SrcSize &&
+            !DestType->isBitIntType()))
         return Error(E);
 
       LV.Designator.setInvalid();
@@ -23185,7 +23195,8 @@ static ICEDiag CheckMSRelaxedPointerBinaryOpInICE(const BinaryOperator *BO,
   return CheckMSRelaxedEvalInICE(BO, Ctx);
 }
 
-static ICEDiag CheckICE(const Expr* E, const ASTContext &Ctx) {
+static ICEDiag CheckICE(const Expr* E, const ASTContext &Ctx,
+                        bool AllowMSRelaxed = true) {
   assert(!E->isValueDependent() && "Should not see value dependent exprs!");
   if (!E->getType()->isIntegralOrEnumerationType())
     return ICEDiag(IK_NotICE, E->getBeginLoc());
@@ -23308,7 +23319,8 @@ static ICEDiag CheckICE(const Expr* E, const ASTContext &Ctx) {
     // of integral or enumeration type.
     if (E->isPRValue())
       if (cast<InitListExpr>(E)->getNumInits() == 1)
-        return CheckICE(cast<InitListExpr>(E)->getInit(0), Ctx);
+        return CheckICE(cast<InitListExpr>(E)->getInit(0), Ctx,
+                        AllowMSRelaxed);
     return ICEDiag(IK_NotICE, E->getBeginLoc());
   }
 
@@ -23320,24 +23332,27 @@ static ICEDiag CheckICE(const Expr* E, const ASTContext &Ctx) {
     return NoDiag();
 
   case Expr::PackIndexingExprClass:
-    return CheckICE(cast<PackIndexingExpr>(E)->getSelectedExpr(), Ctx);
+    return CheckICE(cast<PackIndexingExpr>(E)->getSelectedExpr(), Ctx,
+                    AllowMSRelaxed);
 
   case Expr::SubstNonTypeTemplateParmExprClass:
-    return
-      CheckICE(cast<SubstNonTypeTemplateParmExpr>(E)->getReplacement(), Ctx);
+    return CheckICE(cast<SubstNonTypeTemplateParmExpr>(E)->getReplacement(),
+                    Ctx, AllowMSRelaxed);
 
   case Expr::ConstantExprClass:
-    return CheckICE(cast<ConstantExpr>(E)->getSubExpr(), Ctx);
+    return CheckICE(cast<ConstantExpr>(E)->getSubExpr(), Ctx, AllowMSRelaxed);
 
   case Expr::ExprWithCleanupsClass:
     // Temporaries the operand evaluates are rejected by the operand itself;
     // the wrapper alone, e.g. around an array bound, does not break an ICE.
-    return CheckICE(cast<ExprWithCleanups>(E)->getSubExpr(), Ctx);
+    return CheckICE(cast<ExprWithCleanups>(E)->getSubExpr(), Ctx,
+                    AllowMSRelaxed);
 
   case Expr::ParenExprClass:
-    return CheckICE(cast<ParenExpr>(E)->getSubExpr(), Ctx);
+    return CheckICE(cast<ParenExpr>(E)->getSubExpr(), Ctx, AllowMSRelaxed);
   case Expr::GenericSelectionExprClass:
-    return CheckICE(cast<GenericSelectionExpr>(E)->getResultExpr(), Ctx);
+    return CheckICE(cast<GenericSelectionExpr>(E)->getResultExpr(), Ctx,
+                    AllowMSRelaxed);
   case Expr::IntegerLiteralClass:
   case Expr::FixedPointLiteralClass:
   case Expr::CharacterLiteralClass:
@@ -23364,7 +23379,7 @@ static ICEDiag CheckICE(const Expr* E, const ASTContext &Ctx) {
   }
   case Expr::CXXRewrittenBinaryOperatorClass:
     return CheckICE(cast<CXXRewrittenBinaryOperator>(E)->getSemanticForm(),
-                    Ctx);
+                    Ctx, AllowMSRelaxed);
   case Expr::DeclRefExprClass: {
     const NamedDecl *D = cast<DeclRefExpr>(E)->getDecl();
     if (isa<EnumConstantDecl>(D))
@@ -23407,7 +23422,7 @@ static ICEDiag CheckICE(const Expr* E, const ASTContext &Ctx) {
     case UO_Not:
     case UO_Real:
     case UO_Imag:
-      return CheckICE(Exp->getSubExpr(), Ctx);
+      return CheckICE(Exp->getSubExpr(), Ctx, AllowMSRelaxed);
     }
     llvm_unreachable("invalid unary operator class");
   }
@@ -23435,8 +23450,9 @@ static ICEDiag CheckICE(const Expr* E, const ASTContext &Ctx) {
         if (VAT->getElementType()->isArrayType())
           // Variable array size expression could be missing (e.g. int a[*][10])
           // In that case, it can't be a constant expression.
-          return VAT->getSizeExpr() ? CheckICE(VAT->getSizeExpr(), Ctx)
-                                    : ICEDiag(IK_NotICE, E->getBeginLoc());
+          return VAT->getSizeExpr()
+                     ? CheckICE(VAT->getSizeExpr(), Ctx, AllowMSRelaxed)
+                     : ICEDiag(IK_NotICE, E->getBeginLoc());
 
         // Otherwise, this is a regular VLA, which is definitely not an ICE.
         return ICEDiag(IK_NotICE, E->getBeginLoc());
@@ -23472,7 +23488,7 @@ static ICEDiag CheckICE(const Expr* E, const ASTContext &Ctx) {
     case BO_GE:
     case BO_EQ:
     case BO_NE:
-      if (Ctx.getLangOpts().MSVCCompat &&
+      if (AllowMSRelaxed && Ctx.getLangOpts().MSVCCompat &&
           Exp->getLHS()->getType()->isPointerType() &&
           Exp->getRHS()->getType()->isPointerType())
         return CheckMSRelaxedPointerBinaryOpInICE(Exp, Ctx);
@@ -23488,8 +23504,8 @@ static ICEDiag CheckICE(const Expr* E, const ASTContext &Ctx) {
     case BO_Or:
     case BO_Comma:
     case BO_Cmp: {
-      ICEDiag LHSResult = CheckICE(Exp->getLHS(), Ctx);
-      ICEDiag RHSResult = CheckICE(Exp->getRHS(), Ctx);
+      ICEDiag LHSResult = CheckICE(Exp->getLHS(), Ctx, AllowMSRelaxed);
+      ICEDiag RHSResult = CheckICE(Exp->getRHS(), Ctx, AllowMSRelaxed);
       if (Exp->getOpcode() == BO_Div ||
           Exp->getOpcode() == BO_Rem) {
         // EvaluateAsRValue gives an error for undefined Div/Rem, so make sure
@@ -23520,8 +23536,8 @@ static ICEDiag CheckICE(const Expr* E, const ASTContext &Ctx) {
     }
     case BO_LAnd:
     case BO_LOr: {
-      ICEDiag LHSResult = CheckICE(Exp->getLHS(), Ctx);
-      ICEDiag RHSResult = CheckICE(Exp->getRHS(), Ctx);
+      ICEDiag LHSResult = CheckICE(Exp->getLHS(), Ctx, AllowMSRelaxed);
+      ICEDiag RHSResult = CheckICE(Exp->getRHS(), Ctx, AllowMSRelaxed);
       if (LHSResult.Kind == IK_ICE && RHSResult.Kind == IK_ICEIfUnevaluated) {
         // Rare case where the RHS has a comma "side-effect"; we need
         // to actually check the condition to see whether the side
@@ -23569,9 +23585,9 @@ static ICEDiag CheckICE(const Expr* E, const ASTContext &Ctx) {
     case CK_NoOp:
     case CK_IntegralToBoolean:
     case CK_IntegralCast:
-      return CheckICE(SubExpr, Ctx);
+      return CheckICE(SubExpr, Ctx, AllowMSRelaxed);
     case CK_PointerToIntegral:
-      if (Ctx.getLangOpts().MSVCCompat)
+      if (AllowMSRelaxed && Ctx.getLangOpts().MSVCCompat)
         return CheckMSRelaxedEvalInICE(E, Ctx);
       return ICEDiag(IK_NotICE, E->getBeginLoc());
     default:
@@ -23580,9 +23596,9 @@ static ICEDiag CheckICE(const Expr* E, const ASTContext &Ctx) {
   }
   case Expr::BinaryConditionalOperatorClass: {
     const BinaryConditionalOperator *Exp = cast<BinaryConditionalOperator>(E);
-    ICEDiag CommonResult = CheckICE(Exp->getCommon(), Ctx);
+    ICEDiag CommonResult = CheckICE(Exp->getCommon(), Ctx, AllowMSRelaxed);
     if (CommonResult.Kind == IK_NotICE) return CommonResult;
-    ICEDiag FalseResult = CheckICE(Exp->getFalseExpr(), Ctx);
+    ICEDiag FalseResult = CheckICE(Exp->getFalseExpr(), Ctx, AllowMSRelaxed);
     if (FalseResult.Kind == IK_NotICE) return FalseResult;
     if (CommonResult.Kind == IK_ICEIfUnevaluated) return CommonResult;
     if (FalseResult.Kind == IK_ICEIfUnevaluated &&
@@ -23599,13 +23615,12 @@ static ICEDiag CheckICE(const Expr* E, const ASTContext &Ctx) {
         = dyn_cast<CallExpr>(Exp->getCond()->IgnoreParenCasts()))
       if (CallCE->getBuiltinCallee() == Builtin::BI__builtin_constant_p)
         return CheckEvalInICE(E, Ctx);
-    ICEDiag CondResult = CheckICE(Exp->getCond(), Ctx);
+    ICEDiag CondResult = CheckICE(Exp->getCond(), Ctx, AllowMSRelaxed);
     if (CondResult.Kind == IK_NotICE)
       return CondResult;
 
-    ICEDiag TrueResult = CheckICE(Exp->getTrueExpr(), Ctx);
-    ICEDiag FalseResult = CheckICE(Exp->getFalseExpr(), Ctx);
-
+    ICEDiag TrueResult = CheckICE(Exp->getTrueExpr(), Ctx, AllowMSRelaxed);
+    ICEDiag FalseResult = CheckICE(Exp->getFalseExpr(), Ctx, AllowMSRelaxed);
     if (TrueResult.Kind == IK_NotICE)
       return TrueResult;
     if (FalseResult.Kind == IK_NotICE)
@@ -23622,16 +23637,18 @@ static ICEDiag CheckICE(const Expr* E, const ASTContext &Ctx) {
     return TrueResult;
   }
   case Expr::CXXDefaultArgExprClass:
-    return CheckICE(cast<CXXDefaultArgExpr>(E)->getExpr(), Ctx);
+    return CheckICE(cast<CXXDefaultArgExpr>(E)->getExpr(), Ctx, AllowMSRelaxed);
   case Expr::CXXDefaultInitExprClass:
-    return CheckICE(cast<CXXDefaultInitExpr>(E)->getExpr(), Ctx);
+    return CheckICE(cast<CXXDefaultInitExpr>(E)->getExpr(), Ctx,
+                    AllowMSRelaxed);
   case Expr::ChooseExprClass: {
-    return CheckICE(cast<ChooseExpr>(E)->getChosenSubExpr(), Ctx);
+    return CheckICE(cast<ChooseExpr>(E)->getChosenSubExpr(), Ctx,
+                    AllowMSRelaxed);
   }
   case Expr::BuiltinBitCastExprClass: {
     if (!checkBitCastConstexprEligibility(nullptr, Ctx, cast<CastExpr>(E)))
       return ICEDiag(IK_NotICE, E->getBeginLoc());
-    return CheckICE(cast<CastExpr>(E)->getSubExpr(), Ctx);
+    return CheckICE(cast<CastExpr>(E)->getSubExpr(), Ctx, AllowMSRelaxed);
   }
   }
 
@@ -23722,7 +23739,12 @@ bool Expr::isCXX98IntegralConstantExpr(const ASTContext &Ctx) const {
   assert(!isValueDependent() &&
          "Expression evaluator can't be called on a dependent expression.");
 
-  return CheckICE(this, Ctx).Kind == IK_ICE;
+  // In C++11+ under MSVC /permissive- (and C++20 default), do not treat
+  // relaxed pointer-to-integer / FIELD_OFFSET expressions as C++98 ICEs for
+  // null pointer constant conversion (matching MSVC C2440).
+  return CheckICE(this, Ctx,
+                  /*AllowMSRelaxed=*/Ctx.getLangOpts().DelayedTemplateParsing)
+             .Kind == IK_ICE;
 }
 
 bool Expr::isCXX11ConstantExpr(const ASTContext &Ctx, APValue &Result,

@@ -21,7 +21,9 @@ namespace clang {
 
 class AnalysisDeclContext;
 class CFG;
+class CallExpr;
 class DeclContext;
+class DeclRefExpr;
 class Expr;
 class Stmt;
 class VarDecl;
@@ -132,6 +134,12 @@ struct UninitVariablesAnalysisStats {
   unsigned NumVariablesAnalyzed;
   unsigned NumBlockVisits;
 };
+
+/// If \p CE is one of the MSVC two-operand SSE scalar lane-merge intrinsics
+/// and its first argument directly references a variable (possibly via an
+/// implicit copy/move constructor in C++), returns that DeclRefExpr; otherwise
+/// returns nullptr.
+const DeclRefExpr *getMSVCScalarLaneMergeArg0Ref(const CallExpr *CE);
 
 void runUninitializedVariablesAnalysis(const DeclContext &dc, const CFG &cfg,
                                        AnalysisDeclContext &ac,

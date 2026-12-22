@@ -1634,6 +1634,9 @@ void Sema::ActOnEndOfTranslationUnit() {
 
         bool shouldVisitTemplateInstantiations() const { return true; }
         bool shouldVisitImplicitCode() const { return true; }
+        // Do not walk function bodies or initializer expressions while finding
+        // TU-level emission roots; RefCollector traverses reachable bodies.
+        bool TraverseStmt(Stmt *) { return true; }
 
         bool VisitFunctionDecl(FunctionDecl *FD) {
           if (!FD->isThisDeclarationADefinition() || FD->isDependentContext())
@@ -1730,6 +1733,31 @@ void Sema::ActOnEndOfTranslationUnit() {
 
         bool VisitCXXDeleteExpr(CXXDeleteExpr *E) {
           MarkFn(E->getOperatorDelete());
+          return true;
+        }
+
+        bool VisitCXXBindTemporaryExpr(CXXBindTemporaryExpr *E) {
+          if (const CXXTemporary *Temp = E->getTemporary())
+            MarkFn(Temp->getDestructor());
+          return true;
+        }
+
+        bool VisitVarDecl(VarDecl *VD) {
+          if (const auto *RD = VD->getType()->getBaseElementTypeUnsafe()->getAsCXXRecordDecl())
+            if (const CXXDestructorDecl *Dtor = RD->getDestructor())
+              MarkFn(Dtor);
+          return true;
+        }
+
+        bool VisitCXXDefaultArgExpr(CXXDefaultArgExpr *E) {
+          if (Expr *Default = E->getExpr())
+            ExprWorklist.push_back(Default);
+          return true;
+        }
+
+        bool VisitCXXDefaultInitExpr(CXXDefaultInitExpr *E) {
+          if (Expr *Default = E->getExpr())
+            ExprWorklist.push_back(Default);
           return true;
         }
       };

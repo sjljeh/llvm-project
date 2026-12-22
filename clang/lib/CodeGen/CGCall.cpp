@@ -29,6 +29,8 @@
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclObjC.h"
 #include "clang/AST/RecordLayout.h"
+#include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/StmtCXX.h"
 #include "clang/Basic/CodeGenOptions.h"
 #include "clang/Basic/DiagnosticFrontend.h"
 #include "clang/Basic/TargetInfo.h"
@@ -2520,6 +2522,8 @@ static void getTrivialDefaultFunctionAttributes(
 
     if (CodeGenOpts.NullPointerIsValid || LangOpts.EHAsynch)
       FuncAttrs.addAttribute(llvm::Attribute::NullPointerIsValid);
+    if (CodeGenOpts.RelaxedAlignment)
+      FuncAttrs.addAttribute("relaxed-alignment");
     if (LangOpts.EHAsynch)
       FuncAttrs.addAttribute("async-exceptions");
 
@@ -3016,7 +3020,10 @@ void CodeGenModule::ConstructAttributeList(StringRef Name,
   // Override some default IR attributes based on declaration-specific
   // information.
   if (TargetDecl) {
-    if (TargetDecl->hasAttr<NoSpeculativeLoadHardeningAttr>())
+    if (TargetDecl->hasAttr<NoSpeculativeLoadHardeningAttr>() ||
+        (TargetDecl->hasAttr<MSSpectreAttr>() &&
+         TargetDecl->getAttr<MSSpectreAttr>()->getSpectre() ==
+             MSSpectreAttr::SpectreArg::nomitigation))
       FuncAttrs.removeAttribute(llvm::Attribute::SpeculativeLoadHardening);
     if (TargetDecl->hasAttr<SpeculativeLoadHardeningAttr>())
       FuncAttrs.addAttribute(llvm::Attribute::SpeculativeLoadHardening);
@@ -3191,7 +3198,7 @@ void CodeGenModule::ConstructAttributeList(StringRef Name,
             !CodeGenOpts.NullPointerIsValid)
           RetAttrs.addAttribute(llvm::Attribute::NonNull);
       }
-      if (PTy->isObjectType()) {
+      if (PTy->isObjectType() && !CodeGenOpts.RelaxedAlignment) {
         llvm::Align Alignment =
             getNaturalPointeeTypeAlignment(RetTy).getAsAlign();
         RetAttrs.addAlignmentAttr(Alignment);
@@ -3252,11 +3259,13 @@ void CodeGenModule::ConstructAttributeList(StringRef Name,
       }
     }
 
-    llvm::Align Alignment =
-        getNaturalTypeAlignment(ThisTy, /*BaseInfo=*/nullptr,
-                                /*TBAAInfo=*/nullptr, /*forPointeeType=*/true)
-            .getAsAlign();
-    Attrs.addAlignmentAttr(Alignment);
+    if (!CodeGenOpts.RelaxedAlignment) {
+      llvm::Align Alignment =
+          getNaturalTypeAlignment(ThisTy, /*BaseInfo=*/nullptr,
+                                  /*TBAAInfo=*/nullptr, /*forPointeeType=*/true)
+              .getAsAlign();
+      Attrs.addAlignmentAttr(Alignment);
+    }
 
     const auto *DD = dyn_cast_if_present<CXXDestructorDecl>(
         CalleeInfo.getCalleeDecl().getDecl());
@@ -3456,7 +3465,7 @@ void CodeGenModule::ConstructAttributeList(StringRef Name,
             !CodeGenOpts.NullPointerIsValid)
           Attrs.addAttribute(llvm::Attribute::NonNull);
       }
-      if (PTy->isObjectType()) {
+      if (PTy->isObjectType() && !CodeGenOpts.RelaxedAlignment) {
         llvm::Align Alignment =
             getNaturalPointeeTypeAlignment(ParamType).getAsAlign();
         Attrs.addAlignmentAttr(Alignment);
@@ -3644,6 +3653,18 @@ static void collectUnderlyingParmVarDecls(
     const Expr *Cur = Worklist.pop_back_val();
     while (Cur) {
       Cur = Cur->IgnoreParens();
+      if (const auto *FE = dyn_cast<FullExpr>(Cur)) {
+        Cur = FE->getSubExpr();
+        continue;
+      }
+      if (const auto *SNTTPE = dyn_cast<SubstNonTypeTemplateParmExpr>(Cur)) {
+        Cur = SNTTPE->getReplacement();
+        continue;
+      }
+      if (const auto *OVE = dyn_cast<OpaqueValueExpr>(Cur)) {
+        Cur = OVE->getSourceExpr();
+        continue;
+      }
       if (const auto *DRE = dyn_cast<DeclRefExpr>(Cur)) {
         if (const auto *PVD = dyn_cast<ParmVarDecl>(DRE->getDecl()))
           if (Params.contains(PVD))
@@ -3666,17 +3687,22 @@ static void collectUnderlyingParmVarDecls(
         Cur = ASE->getBase();
         continue;
       }
-      if (const auto *MTE = dyn_cast<MaterializeTemporaryExpr>(Cur)) {
-        Cur = MTE->getSubExpr();
-        continue;
-      }
-      if (const auto *ECE = dyn_cast<ExprWithCleanups>(Cur)) {
-        Cur = ECE->getSubExpr();
-        continue;
+      if (const auto *UO = dyn_cast<UnaryOperator>(Cur)) {
+        if (UO->getOpcode() == UO_PreInc || UO->getOpcode() == UO_PreDec ||
+            UO->getOpcode() == UO_Extension || UO->getOpcode() == UO_Real ||
+            UO->getOpcode() == UO_Imag) {
+          Cur = UO->getSubExpr();
+          continue;
+        }
+        break;
       }
       if (const auto *BO = dyn_cast<BinaryOperator>(Cur)) {
         if (BO->getOpcode() == BO_Comma) {
           Cur = BO->getRHS();
+          continue;
+        }
+        if (BO->isAssignmentOp() || BO->getOpcode() == BO_PtrMemD) {
+          Cur = BO->getLHS();
           continue;
         }
         break;
@@ -3692,6 +3718,204 @@ static void collectUnderlyingParmVarDecls(
     }
   }
 }
+
+class VarArgParamAddrFinder
+    : public RecursiveASTVisitor<VarArgParamAddrFinder> {
+  const llvm::SmallPtrSetImpl<const ParmVarDecl *> &Params;
+  llvm::SmallPtrSetImpl<const ParmVarDecl *> &AddrTaken;
+
+  void collect(const Expr *E) {
+    collectUnderlyingParmVarDecls(E, Params, AddrTaken);
+  }
+
+  void checkRecordFieldInits(const RecordDecl *RD, ArrayRef<const Expr *> Inits,
+                             const FieldDecl *UnionField = nullptr) {
+    if (!RD)
+      return;
+    if (RD->isUnion()) {
+      if (UnionField && UnionField->getType()->isReferenceType() &&
+          !Inits.empty())
+        collect(Inits[0]);
+      return;
+    }
+    unsigned Idx = 0;
+    if (const auto *CXXRD = dyn_cast<CXXRecordDecl>(RD))
+      Idx = CXXRD->getNumBases();
+    for (const FieldDecl *FD : RD->fields()) {
+      if (FD->isUnnamedBitField())
+        continue;
+      if (Idx >= Inits.size())
+        break;
+      if (FD->getType()->isReferenceType())
+        collect(Inits[Idx]);
+      ++Idx;
+    }
+  }
+
+public:
+  VarArgParamAddrFinder(
+      const llvm::SmallPtrSetImpl<const ParmVarDecl *> &Params,
+      llvm::SmallPtrSetImpl<const ParmVarDecl *> &AddrTaken)
+      : Params(Params), AddrTaken(AddrTaken) {}
+
+  bool shouldVisitImplicitCode() const { return true; }
+
+  bool TraverseCXXRecordDecl(CXXRecordDecl *) { return true; }
+  bool TraverseFunctionDecl(FunctionDecl *) { return true; }
+
+  bool TraverseLambdaExpr(LambdaExpr *LE) {
+    for (const LambdaCapture &Cap : LE->captures()) {
+      if (!Cap.capturesVariable())
+        continue;
+      const ValueDecl *Captured = Cap.getCapturedVar();
+      if (const auto *VD = dyn_cast_or_null<VarDecl>(Captured);
+          VD && VD->isInitCapture()) {
+        if (VD->getType()->isReferenceType() && VD->hasInit())
+          collect(VD->getInit());
+      } else if (Cap.getCaptureKind() == LCK_ByRef) {
+        if (const auto *PVD = dyn_cast_or_null<ParmVarDecl>(Captured);
+            PVD && Params.contains(PVD))
+          AddrTaken.insert(PVD);
+      }
+    }
+    for (Expr *Init : LE->capture_inits())
+      if (Init)
+        TraverseStmt(Init);
+    return true;
+  }
+
+  bool TraverseBlockExpr(BlockExpr *BE) {
+    for (const BlockDecl::Capture &Cap : BE->getBlockDecl()->captures()) {
+      if (Cap.isByRef())
+        if (const auto *PVD = dyn_cast_or_null<ParmVarDecl>(Cap.getVariable());
+            PVD && Params.contains(PVD))
+          AddrTaken.insert(PVD);
+    }
+    return true;
+  }
+
+  bool TraverseCapturedStmt(CapturedStmt *CS) {
+    for (const CapturedStmt::Capture &Cap : CS->captures()) {
+      if (Cap.capturesVariable())
+        if (const auto *PVD = dyn_cast_or_null<ParmVarDecl>(Cap.getCapturedVar());
+            PVD && Params.contains(PVD))
+          AddrTaken.insert(PVD);
+    }
+    return true;
+  }
+
+  bool VisitUnaryOperator(UnaryOperator *UO) {
+    if (UO->getOpcode() == UO_AddrOf)
+      collect(UO->getSubExpr());
+    return true;
+  }
+
+  bool VisitCastExpr(CastExpr *CE) {
+    if (CE->getCastKind() == CK_ArrayToPointerDecay)
+      collect(CE->getSubExpr());
+    return true;
+  }
+
+  bool VisitCallExpr(CallExpr *CE) {
+    if (CE->getBuiltinCallee() == Builtin::BI__builtin_addressof &&
+        CE->getNumArgs() >= 1)
+      collect(CE->getArg(0));
+
+    if (const auto *MCE = dyn_cast<CXXMemberCallExpr>(CE)) {
+      if (const Expr *Obj = MCE->getImplicitObjectArgument())
+        collect(Obj);
+    }
+
+    const FunctionDecl *Callee = CE->getDirectCallee();
+    if (isa<CXXOperatorCallExpr>(CE)) {
+      if (const auto *MD = dyn_cast_or_null<CXXMethodDecl>(Callee);
+          MD && !MD->isStatic()) {
+        if (CE->getNumArgs() >= 1)
+          collect(CE->getArg(0));
+        unsigned N = std::min(CE->getNumArgs() - 1, MD->getNumParams());
+        for (unsigned I = 0; I < N; ++I)
+          if (MD->getParamDecl(I)->getType()->isReferenceType())
+            collect(CE->getArg(I + 1));
+        return true;
+      }
+    }
+
+    if (Callee) {
+      unsigned N = std::min(CE->getNumArgs(), Callee->getNumParams());
+      for (unsigned I = 0; I < N; ++I)
+        if (Callee->getParamDecl(I)->getType()->isReferenceType())
+          collect(CE->getArg(I));
+    } else if (const Expr *CalleeExpr = CE->getCallee()) {
+      QualType CTy = CalleeExpr->getType();
+      if (CTy->isSpecificPlaceholderType(BuiltinType::BoundMember))
+        CTy = Expr::findBoundMemberType(CalleeExpr);
+      if (CTy->isPointerType() || CTy->isReferenceType())
+        CTy = CTy->getPointeeType();
+      if (const auto *MPT = CTy->getAs<MemberPointerType>())
+        CTy = MPT->getPointeeType();
+      if (const auto *FPT = CTy->getAs<FunctionProtoType>()) {
+        unsigned N = std::min(CE->getNumArgs(), FPT->getNumParams());
+        for (unsigned I = 0; I < N; ++I)
+          if (FPT->getParamType(I)->isReferenceType())
+            collect(CE->getArg(I));
+      }
+    }
+    return true;
+  }
+
+  bool VisitCXXConstructExpr(CXXConstructExpr *CCE) {
+    const CXXConstructorDecl *Ctor = CCE->getConstructor();
+    unsigned N = std::min(CCE->getNumArgs(), Ctor->getNumParams());
+    for (unsigned I = 0; I < N; ++I)
+      if (Ctor->getParamDecl(I)->getType()->isReferenceType())
+        collect(CCE->getArg(I));
+    return true;
+  }
+
+  bool VisitInitListExpr(InitListExpr *ILE) {
+    const InitListExpr *Sem = ILE->isSemanticForm() ? ILE : ILE->getSemanticForm();
+    if (!Sem)
+      return true;
+    SmallVector<const Expr *, 8> Inits(Sem->inits().begin(), Sem->inits().end());
+    checkRecordFieldInits(Sem->getType()->getAsRecordDecl(), Inits,
+                          Sem->getInitializedFieldInUnion());
+    return true;
+  }
+
+  bool VisitCXXParenListInitExpr(CXXParenListInitExpr *PLE) {
+    SmallVector<const Expr *, 8> Inits(PLE->getInitExprs().begin(),
+                                       PLE->getInitExprs().end());
+    checkRecordFieldInits(PLE->getType()->getAsRecordDecl(), Inits,
+                          PLE->getInitializedFieldInUnion());
+    return true;
+  }
+
+  bool VisitVarDecl(VarDecl *VD) {
+    if (VD->getType()->isReferenceType() && VD->hasInit())
+      collect(VD->getInit());
+    return true;
+  }
+
+  bool VisitMSAsmStmt(MSAsmStmt *S) {
+    for (unsigned I = 0, E = S->getNumOutputs(); I != E; ++I)
+      collect(S->getOutputExpr(I));
+    for (unsigned I = 0, E = S->getNumInputs(); I != E; ++I)
+      collect(S->getInputExpr(I));
+    return true;
+  }
+
+  bool VisitGCCAsmStmt(GCCAsmStmt *S) {
+    for (unsigned I = 0, E = S->getNumOutputs(); I != E; ++I)
+      collect(S->getOutputExpr(I));
+    for (unsigned I = 0, E = S->getNumInputs(); I != E; ++I) {
+      std::string C = S->getInputConstraint(I);
+      if (StringRef(C).contains('m') || StringRef(C).contains('p') ||
+          StringRef(C).contains('*'))
+        collect(S->getInputExpr(I));
+    }
+    return true;
+  }
+};
 
 /// Find the earliest index in \p Args of a fixed ParmVarDecl whose address is
 /// taken (or bound to a reference) in \p D. Returns Args.size() if none.
@@ -3709,77 +3933,12 @@ static unsigned findFirstAddressTakenParam(const Decl *D,
     return Args.size();
 
   llvm::SmallPtrSet<const ParmVarDecl *, 8> AddrTaken;
-  SmallVector<const Stmt *, 32> Worklist;
-  Worklist.push_back(Body);
+  VarArgParamAddrFinder Finder(ParamSet, AddrTaken);
+  Finder.TraverseStmt(const_cast<Stmt *>(Body));
   if (const auto *CD = dyn_cast<CXXConstructorDecl>(D)) {
     for (const CXXCtorInitializer *Init : CD->inits())
       if (const Expr *E = Init->getInit())
-        Worklist.push_back(E);
-  }
-
-  while (!Worklist.empty()) {
-    const Stmt *S = Worklist.pop_back_val();
-    if (!S)
-      continue;
-
-    if (const auto *UO = dyn_cast<UnaryOperator>(S)) {
-      if (UO->getOpcode() == UO_AddrOf)
-        collectUnderlyingParmVarDecls(UO->getSubExpr(), ParamSet, AddrTaken);
-    } else if (const auto *CE = dyn_cast<CallExpr>(S)) {
-      if (CE->getBuiltinCallee() == Builtin::BI__builtin_addressof &&
-          CE->getNumArgs() >= 1) {
-        collectUnderlyingParmVarDecls(CE->getArg(0), ParamSet, AddrTaken);
-      }
-      if (const FunctionDecl *Callee = CE->getDirectCallee()) {
-        unsigned N = std::min(CE->getNumArgs(), Callee->getNumParams());
-        for (unsigned I = 0; I < N; ++I) {
-          if (Callee->getParamDecl(I)->getType()->isReferenceType())
-            collectUnderlyingParmVarDecls(CE->getArg(I), ParamSet, AddrTaken);
-        }
-      } else if (const Expr *CalleeExpr = CE->getCallee()) {
-        QualType CTy = CalleeExpr->getType();
-        if (CTy->isPointerType())
-          CTy = CTy->getPointeeType();
-        if (const auto *FPT = CTy->getAs<FunctionProtoType>()) {
-          unsigned N = std::min(CE->getNumArgs(), FPT->getNumParams());
-          for (unsigned I = 0; I < N; ++I) {
-            if (FPT->getParamType(I)->isReferenceType())
-              collectUnderlyingParmVarDecls(CE->getArg(I), ParamSet, AddrTaken);
-          }
-        }
-      }
-    } else if (const auto *CCE = dyn_cast<CXXConstructExpr>(S)) {
-      const CXXConstructorDecl *Ctor = CCE->getConstructor();
-      unsigned N = std::min(CCE->getNumArgs(), Ctor->getNumParams());
-      for (unsigned I = 0; I < N; ++I) {
-        if (Ctor->getParamDecl(I)->getType()->isReferenceType())
-          collectUnderlyingParmVarDecls(CCE->getArg(I), ParamSet, AddrTaken);
-      }
-    } else if (const auto *DS = dyn_cast<DeclStmt>(S)) {
-      for (const Decl *SubD : DS->decls()) {
-        if (const auto *VD = dyn_cast<VarDecl>(SubD)) {
-          if (VD->getType()->isReferenceType() && VD->hasInit())
-            collectUnderlyingParmVarDecls(VD->getInit(), ParamSet, AddrTaken);
-        }
-      }
-    } else if (const auto *LE = dyn_cast<LambdaExpr>(S)) {
-      for (const LambdaCapture &Cap : LE->captures()) {
-        if (Cap.capturesVariable() && Cap.getCaptureKind() == LCK_ByRef) {
-          if (const auto *PVD = dyn_cast<ParmVarDecl>(Cap.getCapturedVar()))
-            if (ParamSet.contains(PVD))
-              AddrTaken.insert(PVD);
-        }
-      }
-      // Don't descend into the lambda body (its captures are handled above).
-      for (const Expr *Init : LE->capture_inits())
-        if (Init)
-          Worklist.push_back(Init);
-      continue;
-    }
-
-    for (const Stmt *Child : S->children())
-      if (Child)
-        Worklist.push_back(Child);
+        Finder.TraverseStmt(const_cast<Expr *>(E));
   }
 
   if (AddrTaken.empty())
@@ -3850,7 +4009,8 @@ void CodeGenFunction::EmitFunctionProlog(const CGFunctionInfo &FI,
                       (Triple.getArch() == llvm::Triple::x86 ||
                        Triple.getArch() == llvm::Triple::x86_64);
   if (IsWinMSVCX86 && FI.isVariadic() && !CurFuncIsThunk &&
-      !IRFunctionArgs.hasInallocaArg() && !Args.empty()) {
+      !IRFunctionArgs.hasInallocaArg() && !Args.empty() &&
+      (!CurCodeDecl || !isa_and_nonnull<CoroutineBodyStmt>(CurCodeDecl->getBody()))) {
     bool Is64Bit = Triple.getArch() == llvm::Triple::x86_64;
     unsigned CC = FI.getCallingConvention();
     bool EligibleCC =
@@ -4122,10 +4282,12 @@ void CodeGenFunction::EmitFunctionProlog(const CGFunctionInfo &FI,
             // bytes).
             if (ArrTy->getSizeModifier() == ArraySizeModifier::Static) {
               QualType ETy = ArrTy->getElementType();
-              llvm::Align Alignment =
-                  CGM.getNaturalTypeAlignment(ETy).getAsAlign();
-              AI->addAttrs(llvm::AttrBuilder(getLLVMContext())
-                               .addAlignmentAttr(Alignment));
+              if (!CGM.getCodeGenOpts().RelaxedAlignment) {
+                llvm::Align Alignment =
+                    CGM.getNaturalTypeAlignment(ETy).getAsAlign();
+                AI->addAttrs(llvm::AttrBuilder(getLLVMContext())
+                                 .addAlignmentAttr(Alignment));
+              }
               if (!getLangOpts().EHAsynch) {
                 uint64_t ArrSize = ArrTy->getZExtSize();
                 if (!ETy->isIncompleteType() && ETy->isConstantSizeType() &&
@@ -4149,10 +4311,12 @@ void CodeGenFunction::EmitFunctionProlog(const CGFunctionInfo &FI,
             // we know that it must be nonnull.
             if (ArrTy->getSizeModifier() == ArraySizeModifier::Static) {
               QualType ETy = ArrTy->getElementType();
-              llvm::Align Alignment =
-                  CGM.getNaturalTypeAlignment(ETy).getAsAlign();
-              AI->addAttrs(llvm::AttrBuilder(getLLVMContext())
-                               .addAlignmentAttr(Alignment));
+              if (!CGM.getCodeGenOpts().RelaxedAlignment) {
+                llvm::Align Alignment =
+                    CGM.getNaturalTypeAlignment(ETy).getAsAlign();
+                AI->addAttrs(llvm::AttrBuilder(getLLVMContext())
+                                 .addAlignmentAttr(Alignment));
+              }
               if (!getTypes().getTargetAddressSpace(ETy) &&
                   !CGM.getCodeGenOpts().NullPointerIsValid &&
                   !getLangOpts().EHAsynch)
@@ -7078,10 +7242,13 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
   // indirect call, add the "guard_nocf" attribute to this call to indicate that
   // Control Flow Guard checks should not be added, even if the call is inlined.
   if (const auto *FD = dyn_cast_or_null<FunctionDecl>(CurFuncDecl)) {
-    if (const auto *A = FD->getAttr<CFGuardAttr>()) {
-      if (A->getGuard() == CFGuardAttr::GuardArg::nocf &&
-          !CI->getCalledFunction())
-        Attrs = Attrs.addFnAttribute(getLLVMContext(), "guard_nocf");
+    if (!CI->getCalledFunction()) {
+      for (const auto *A : FD->specific_attrs<CFGuardAttr>()) {
+        if (A->getGuard() == CFGuardAttr::GuardArg::nocf) {
+          Attrs = Attrs.addFnAttribute(getLLVMContext(), "guard_nocf");
+          break;
+        }
+      }
     }
   }
 

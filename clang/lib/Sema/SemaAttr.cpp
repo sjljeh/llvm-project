@@ -929,13 +929,28 @@ bool Sema::UnifySection(StringRef SectionName, int SectionFlags,
   // non-executable sections (matching MSVC C2985). MSVC also permits data
   // variables with __declspec(allocate) / section attributes in an existing
   // executable section.
-  const auto &Section = SectionIt->second;
-  if (Section.SectionFlags == SectionFlags ||
-      ((SectionFlags & ASTContext::PSF_Implicit) &&
-       (!(SectionFlags & ASTContext::PSF_Execute) ||
-        (Section.SectionFlags & ASTContext::PSF_Execute)) &&
-       (!(Section.SectionFlags & ASTContext::PSF_Implicit) ||
-        (Section.SectionFlags & ASTContext::PSF_Execute))))
+  auto &Section = SectionIt->second;
+  if (Section.SectionFlags == SectionFlags) {
+    if (!Section.Decl && (Section.SectionFlags & ASTContext::PSF_Implicit))
+      Section.Decl = Decl;
+    return false;
+  }
+  if (getLangOpts().MSVCCompat && !Section.Decl &&
+      (SectionFlags & ASTContext::PSF_Implicit) &&
+      (Section.SectionFlags & ASTContext::PSF_Implicit) &&
+      !(SectionFlags & ASTContext::PSF_Execute) &&
+      !(Section.SectionFlags & ASTContext::PSF_Execute)) {
+    Section.SectionFlags |= (SectionFlags & ASTContext::PSF_Write);
+    if (!(SectionFlags & ASTContext::PSF_ZeroInit))
+      Section.SectionFlags &= ~ASTContext::PSF_ZeroInit;
+    Section.Decl = Decl;
+    return false;
+  }
+  if ((SectionFlags & ASTContext::PSF_Implicit) &&
+      (!(SectionFlags & ASTContext::PSF_Execute) ||
+       (Section.SectionFlags & ASTContext::PSF_Execute)) &&
+      (!(Section.SectionFlags & ASTContext::PSF_Implicit) ||
+       (Section.SectionFlags & ASTContext::PSF_Execute)))
     return false;
   Diag(Decl->getLocation(), diag::err_section_conflict) << Decl << Section;
   if (Section.Decl)
@@ -1009,15 +1024,21 @@ void Sema::ActOnPragmaMSSeg(SourceLocation PragmaLocation,
           if (It->second.PragmaSectionLocation.isValid())
             Diag(It->second.PragmaSectionLocation,
                  diag::note_pragma_entered_here);
+          return;
         }
-      } else if (PragmaName == "code_seg") {
-        // Record implicit code section so subsequent __declspec(allocate)
-        // variables inherit execute + CNT_CODE flags even if no function is
-        // defined while this code_seg is active.
-        UnifySection(SegmentName->getString(),
-                     ASTContext::PSF_Implicit | ASTContext::PSF_Execute |
-                         ASTContext::PSF_Read,
-                     PragmaLocation);
+      } else {
+        // Record implicit section kind on pragma entry so subsequent
+        // __declspec(allocate) variables inherit code section flags and
+        // subsequent __declspec(code_seg) / #pragma code_seg diagnoses
+        // conflicts against prior data/bss/const_seg directives (MSVC C2985).
+        int Flags = ASTContext::PSF_Implicit | ASTContext::PSF_Read;
+        if (PragmaName == "code_seg")
+          Flags |= ASTContext::PSF_Execute;
+        else if (PragmaName == "data_seg")
+          Flags |= ASTContext::PSF_Write;
+        else if (PragmaName == "bss_seg")
+          Flags |= ASTContext::PSF_Write | ASTContext::PSF_ZeroInit;
+        UnifySection(SegmentName->getString(), Flags, PragmaLocation);
       }
     }
   }
@@ -1125,6 +1146,26 @@ void Sema::ActOnPragmaMSAllocText(
     }
 
     FunctionToSectionMap[II->getName()] = std::make_tuple(Section, Loc);
+  }
+
+  if (getLangOpts().MSVCCompat && !Functions.empty()) {
+    auto It = Context.SectionInfos.find(Section);
+    if (It != Context.SectionInfos.end()) {
+      if (!(It->second.SectionFlags & ASTContext::PSF_Execute)) {
+        Diag(PragmaLocation, diag::err_section_conflict)
+            << "this" << It->second;
+        if (It->second.Decl)
+          Diag(It->second.Decl->getLocation(), diag::note_declared_at);
+        if (It->second.PragmaSectionLocation.isValid())
+          Diag(It->second.PragmaSectionLocation,
+               diag::note_pragma_entered_here);
+      }
+    } else {
+      UnifySection(Section,
+                   ASTContext::PSF_Implicit | ASTContext::PSF_Execute |
+                       ASTContext::PSF_Read,
+                   PragmaLocation);
+    }
   }
 }
 

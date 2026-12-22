@@ -1,7 +1,7 @@
 ; RUN: llvm-armasm -nologo %s %t.obj
 ; RUN: llvm-objdump -s -j .text %t.obj | FileCheck %s
 ; RUN: not llvm-armasm -nologo %S/Inputs/win-trap-arm-only-err.asm %t.err.obj 2>&1 | FileCheck %s --check-prefix=ERR-ARM
-; RUN: not llvm-armasm -nologo %S/Inputs/indented-eq-err.asm %t.err2.obj 2>&1 | FileCheck %s --check-prefix=ERR-EQ
+; RUN: not llvm-armasm -nologo %S/Inputs/win-trap-operand-err.asm %t.err2.obj 2>&1 | FileCheck %s --check-prefix=ERR-OP
 
     AREA |.text|, CODE, READONLY
     THUMB
@@ -30,4 +30,4 @@ lbl_a2 __assertfail
 ; CHECK-NEXT: 0030 04000000 04000000 04000000
 
 ; ERR-ARM: error A2502: __fastfail is only supported in Thumb mode
-; ERR-EQ: error A2034:
+; ERR-OP: error A2075: unexpected operand for __debugbreak

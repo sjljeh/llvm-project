@@ -2886,10 +2886,18 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
       }
       if (CGDebugInfo *DI = getDebugInfo();
           DI && CGM.getCodeGenOpts().hasReducedDebugInfo()) {
-        DI->EmitDbgValue(VD, CXXABIThisValue, PostBuilder);
+        // Spill the recovered (and possibly virtual/MI-adjusted) 'this' pointer
+        // to a helper-local static alloca so #dbg_declare is anchored to a
+        // frame slot across calls at -O0 and promoted cleanly by SROA at -O2.
+        Address ThisSlot = CreateTempAlloca(
+            CXXABIThisValue->getType(), CXXABIThisAlignment, "seh.this.addr");
+        PostBuilder.CreateStore(CXXABIThisValue, ThisSlot);
+        DI->EmitDeclareOfAutoVariable(VD, ThisSlot.emitRawPointer(*this),
+                                      PostBuilder);
       }
     } else if (CGDebugInfo *DI = getDebugInfo();
-               DI && CGM.getCodeGenOpts().hasReducedDebugInfo()) {
+               DI && CGM.getCodeGenOpts().hasReducedDebugInfo() &&
+               !VD->getType()->isVariablyModifiedType()) {
       DI->EmitDeclareOfAutoVariable(VD, Recovered.emitRawPointer(*this),
                                     PostBuilder);
     }
@@ -3254,11 +3262,13 @@ void CodeGenFunction::startOutlinedSEHHelper(CodeGenFunction &ParentCGF,
   llvm::Function *Fn = llvm::Function::Create(
       FnTy, llvm::GlobalValue::InternalLinkage, Name.str(), &CGM.getModule());
 
-  // Compute a human-readable display name for debug info matching MSVC's
-  // convention ("<parent>$filt$<N>" for unmangled C/extern "C"/main functions,
-  // "`<parent>'::`1'::filt$<N>" for mangled C++ functions) so CodeView/PDB
-  // consumers like dbghelp.dll can enumerate and resolve SEH funclets.
-  if (CGM.getTarget().getCXXABI().isMicrosoft() && getDebugInfo()) {
+  // Compute a human-readable display name for CodeView debug info matching
+  // MSVC's convention ("<parent>$filt$<N>" for unmangled C/extern "C"/main
+  // functions, "`<parent>'::`1'::filt$<N>" for mangled C++ functions) so
+  // CodeView/PDB consumers like dbghelp.dll can enumerate and resolve SEH
+  // funclets without leaking MSVC syntax into DWARF.
+  if (CGM.getTarget().getCXXABI().isMicrosoft() &&
+      CGM.getCodeGenOpts().EmitCodeView && getDebugInfo()) {
     StringRef RawSuffix = Name.str();
     StringRef KindAndNum;
     if (RawSuffix.consume_front("?"))
@@ -3267,40 +3277,43 @@ void CodeGenFunction::startOutlinedSEHHelper(CodeGenFunction &ParentCGF,
       const CodeGenFunction *Root = &ParentCGF;
       while (Root->ParentCGF)
         Root = Root->ParentCGF;
+      const auto *ParentND =
+          dyn_cast_or_null<NamedDecl>(ParentCGF.CurSEHParent.getDecl());
+      MangleContext &Mangler = CGM.getCXXABI().getMangleContext();
+      bool IsMangledCXX = getLangOpts().CPlusPlus && ParentND &&
+                          Mangler.shouldMangleCXXName(ParentND);
       std::string ParentName;
       if (Root->CurFn) {
         if (const llvm::DISubprogram *RootSP = Root->CurFn->getSubprogram()) {
-          SmallVector<StringRef, 4> Scopes;
-          for (const llvm::DIScope *S = RootSP->getScope(); S;
-               S = S->getScope()) {
-            if (isa<llvm::DIFile>(S) || isa<llvm::DICompileUnit>(S))
-              break;
-            StringRef SN = S->getName();
-            if (!SN.empty())
-              Scopes.push_back(SN);
-            else if (S->getTag() == llvm::dwarf::DW_TAG_namespace)
-              Scopes.push_back("`anonymous namespace'");
-            else if (S->getTag() == llvm::dwarf::DW_TAG_class_type ||
-                     S->getTag() == llvm::dwarf::DW_TAG_structure_type ||
-                     S->getTag() == llvm::dwarf::DW_TAG_union_type ||
-                     S->getTag() == llvm::dwarf::DW_TAG_enumeration_type)
-              Scopes.push_back("<unnamed-tag>");
-          }
-          for (StringRef Comp : llvm::reverse(Scopes)) {
-            ParentName += Comp;
-            ParentName += "::";
+          if (IsMangledCXX) {
+            SmallVector<StringRef, 4> Scopes;
+            for (const llvm::DIScope *S = RootSP->getScope(); S;
+                 S = S->getScope()) {
+              if (isa<llvm::DIFile>(S) || isa<llvm::DICompileUnit>(S))
+                break;
+              StringRef SN = S->getName();
+              if (!SN.empty())
+                Scopes.push_back(SN);
+              else if (S->getTag() == llvm::dwarf::DW_TAG_namespace)
+                Scopes.push_back("`anonymous namespace'");
+              else if (S->getTag() == llvm::dwarf::DW_TAG_class_type ||
+                       S->getTag() == llvm::dwarf::DW_TAG_structure_type ||
+                       S->getTag() == llvm::dwarf::DW_TAG_union_type ||
+                       S->getTag() == llvm::dwarf::DW_TAG_enumeration_type)
+                Scopes.push_back("<unnamed-tag>");
+            }
+            for (StringRef Comp : llvm::reverse(Scopes)) {
+              ParentName += Comp;
+              ParentName += "::";
+            }
           }
           ParentName += RootSP->getName();
         }
       }
-      const auto *ParentND =
-          dyn_cast_or_null<NamedDecl>(ParentCGF.CurSEHParent.getDecl());
       if (ParentName.empty() && ParentND)
-        ParentName = ParentND->getQualifiedNameAsString();
+        ParentName = IsMangledCXX ? ParentND->getQualifiedNameAsString()
+                                  : ParentND->getNameAsString();
       if (!ParentName.empty()) {
-        MangleContext &Mangler = CGM.getCXXABI().getMangleContext();
-        bool IsMangledCXX = getLangOpts().CPlusPlus && ParentND &&
-                            Mangler.shouldMangleDeclName(ParentND);
         if (IsMangledCXX)
           SEHHelper->DisplayName =
               ("`" + ParentName + "'::`1'::" + KindAndNum).str();
@@ -3333,28 +3346,27 @@ void CodeGenFunction::startOutlinedSEHHelper(CodeGenFunction &ParentCGF,
 
   CGM.SetInternalFunctionAttributes(GlobalDecl(), CurFn, FnInfo);
   StringRef ParentSec;
-  if (ParentCGF.CurFn && ParentCGF.CurFn->hasSection()) {
+  // Check the parent declaration's section attributes before ParentCGF.CurFn's
+  // section: EmitGlobalFunctionDefinition runs GenerateCode before
+  // setNonAliasAttributes/setSectionAndTargetAttributes, so when a forward
+  // declaration was referenced earlier with a different (or missing) section,
+  // CurFn still carries the stale forward-declaration section during outlining.
+  if (const Decl *ParentD = ParentCGF.CurGD.getDecl()
+                                ? ParentCGF.CurGD.getDecl()
+                                : ParentCGF.CurFuncDecl)
+    ParentSec = CGM.getFunctionSection(ParentD);
+  if (ParentSec.empty() && ParentCGF.CurFn && ParentCGF.CurFn->hasSection())
     ParentSec = ParentCGF.CurFn->getSection();
-  } else if (const Decl *ParentD = ParentCGF.CurGD.getDecl()
-                                       ? ParentCGF.CurGD.getDecl()
-                                       : ParentCGF.CurFuncDecl) {
-    // EmitGlobalFunctionDefinition runs GenerateCode before
-    // setNonAliasAttributes/setSectionAndTargetAttributes; when a function was
-    // first created via an earlier call to a forward declaration lacking the
-    // section attribute (e.g. #pragma alloc_text or #pragma code_seg on the
-    // definition), CurFn does not yet have its section set during outlining.
-    if (const auto *CSA = ParentD->getAttr<CodeSegAttr>())
-      ParentSec = CSA->getName();
-    else if (const auto *SA = ParentD->getAttr<SectionAttr>())
-      ParentSec = SA->getName();
-    else if (const auto *TSA = ParentD->getAttr<PragmaClangTextSectionAttr>())
-      ParentSec = TSA->getName();
-  }
   if (!ParentSec.empty()) {
     if (Triple.isOSBinFormatCOFF()) {
-      SmallString<64> HelperSec(ParentSec.split('$').first);
-      HelperSec += "$x";
-      CurFn->setSection(HelperSec);
+      StringRef BaseSec = ParentSec.split('$').first;
+      if (!BaseSec.empty()) {
+        SmallString<64> HelperSec(BaseSec);
+        HelperSec += "$x";
+        CurFn->setSection(HelperSec);
+      } else {
+        CurFn->setSection(ParentSec);
+      }
     } else {
       CurFn->setSection(ParentSec);
     }

@@ -17,4 +17,5 @@ void test(__n64 a, __n128 q, int rt) {
   (void)neon_ushri8(a, 0); // expected-error {{argument value 0 is outside the valid range [1, 8]}}
   (void)neon_extq32(q, q, 4); // expected-error {{argument value 4 is outside the valid range [0, 3]}}
   (void)neon_insr16(a, rt, 0); // expected-error {{argument to 'neon_insr16' must be a constant integer}}
+  __builtin_msvc_arm64_neon(); // expected-error {{builtin is not supported on this target}}
 }

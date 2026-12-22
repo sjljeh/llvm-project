@@ -588,6 +588,8 @@ bool Compiler<Emitter>::VisitCastExpr(const CastExpr *E) {
 
     // FIXME: We can express a series of non-virtual casts as a single
     // GetPtrBasePop op.
+    bool HasVirtualBase = llvm::any_of(
+        E->path(), [](const CXXBaseSpecifier *B) { return B->isVirtual(); });
     bool NullOK = E->getType()->isPointerType() &&
                   !(Ctx.getLangOpts().MSVCCompat &&
                     E->getCastKind() == CK_UncheckedDerivedToBase);
@@ -599,7 +601,8 @@ bool Compiler<Emitter>::VisitCastExpr(const CastExpr *E) {
         CurType = B->getType();
       } else {
         unsigned DerivedOffset = collectBaseOffset(B->getType(), CurType);
-        if (!this->emitGetPtrBasePop(DerivedOffset, NullOK, E))
+        if (!this->emitGetPtrBasePop(DerivedOffset, NullOK || HasVirtualBase,
+                                     E))
           return false;
         CurType = B->getType();
       }
@@ -1115,7 +1118,8 @@ bool Compiler<Emitter>::VisitCastExpr(const CastExpr *E) {
         classify(E) == PT_Ptr) {
       if (!this->visit(SubExpr))
         return false;
-      if (!this->emitCheckLValueBitCast(CastKind::ReinterpretLike, E))
+      if (!this->emitCheckLValueBitCast(CastKind::ReinterpretLike,
+                                        E->getType().getTypePtr(), E))
         return false;
       if (DiscardResult)
         return this->emitPopPtr(E);
@@ -3870,7 +3874,8 @@ bool Compiler<Emitter>::VisitCXXReinterpretCastExpr(
       if (E->getCastKind() == CK_LValueBitCast && E->isGLValue()) {
         if (!this->visit(SubExpr))
           return false;
-        if (!this->emitCheckLValueBitCast(CastKind::Reinterpret, E))
+        if (!this->emitCheckLValueBitCast(CastKind::Reinterpret,
+                                          E->getType().getTypePtr(), E))
           return false;
         if (DiscardResult)
           return this->emitPopPtr(E);

@@ -1065,27 +1065,22 @@ private:
   };
   SmallVector<PendingMSAllocTextEntry, 4> PendingMSAllocText;
 
-  /// Pending #pragma vtordisp stack.
-  struct PendingVtorDispEntry {
-    MSVtorDispMode Value;
+  /// Pending #pragma vtordisp and #pragma strict_gs_check stacks.
+  template <typename T> struct PendingMSPragmaStackEntry {
+    T Value;
     SourceLocation Location;
     SourceLocation PushLocation;
     std::string SlotLabel;
   };
-  std::optional<MSVtorDispMode> PendingVtorDispCurrentValue;
-  SourceLocation PendingVtorDispCurrentLocation;
-  SmallVector<PendingVtorDispEntry, 2> PendingVtorDispStack;
+  template <typename T> struct PendingMSPragmaStack {
+    T CurrentValue{};
+    SourceLocation CurrentLocation;
+    SmallVector<PendingMSPragmaStackEntry<T>, 2> Stack;
+  };
+  std::optional<PendingMSPragmaStack<MSVtorDispMode>> PendingVtorDisp;
+  std::optional<PendingMSPragmaStack<bool>> PendingStrictGSCheck;
 
-  /// Pending #pragma strict_gs_check stack.
-  struct PendingStrictGSCheckEntry {
-    bool Value;
-    SourceLocation Location;
-    SourceLocation PushLocation;
-    std::string SlotLabel;
-  };
-  std::optional<bool> PendingStrictGSCheckCurrentValue;
-  SourceLocation PendingStrictGSCheckCurrentLocation;
-  SmallVector<PendingStrictGSCheckEntry, 2> PendingStrictGSCheckStack;
+  void applyPendingSectionInfos();
 
   /// Pending #pragma init_seg state.
   struct PendingMSInitSegState {

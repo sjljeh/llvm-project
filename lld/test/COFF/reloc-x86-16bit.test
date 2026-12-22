@@ -1,10 +1,42 @@
 # REQUIRES: x86
-# RUN: llvm-ml -m32 /c /Fo %t1.obj %S/Inputs/reloc-x86-16bit-a.asm
-# RUN: llvm-ml -m32 /c /Fo %t2.obj %S/Inputs/reloc-x86-16bit-b.asm
+# RUN: split-file %s %t.dir
+# RUN: llvm-mc -triple=i386-pc-windows-msvc -filetype=obj %t.dir/a.s -o %t1.obj
+# RUN: llvm-mc -triple=i386-pc-windows-msvc -filetype=obj %t.dir/b.s -o %t2.obj
 # RUN: lld-link /machine:x86 /safeseh:no /entry:start16 /subsystem:native /nodefaultlib /base:0x10000 /out:%t.exe %t1.obj %t2.obj
 # RUN: llvm-objdump -s -j .text %t.exe | FileCheck %s
 
+# Verify out-of-range IMAGE_REL_I386_REL16 reports a relocation overflow error.
+# RUN: llvm-mc -triple=i386-pc-windows-msvc -filetype=obj %t.dir/overflow.s -o %t3.obj
+# RUN: not lld-link /machine:x86 /safeseh:no /entry:start16 /subsystem:native /nodefaultlib /base:0x10000 /out:%t.err.exe %t1.obj %t3.obj 2>&1 | FileCheck %s --check-prefix=ERR
+
 # Verify IMAGE_REL_I386_REL16 (call _target16 at +0x10 from end of call at +0x3 -> disp16 0x000d)
-# and IMAGE_REL_I386_DIR16 (mov ax, OFFSET _target16 -> low 16 bits of 0x10000 + 0x1000 + 0x10 = 0x1010).
+# and IMAGE_REL_I386_DIR16 (mov ax, $_target16 -> low 16 bits of 0x10000 + 0x1000 + 0x10 = 0x1010).
 # CHECK: Contents of section .text:
 # CHECK: 11000 e80d00b8 1010c3
+
+# ERR: out of range for IMAGE_REL_I386_REL16
+
+#--- a.s
+.code16
+.text
+.globl _start16
+_start16:
+  call _target16
+  movw $_target16, %ax
+  ret
+
+#--- b.s
+.code16
+.text
+.p2align 4
+.globl _target16
+_target16:
+  ret
+
+#--- overflow.s
+.code16
+.text
+.space 40000
+.globl _target16
+_target16:
+  ret

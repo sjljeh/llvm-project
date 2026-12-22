@@ -22,3 +22,37 @@ void test_ambiguous_unqualified_field(void *p) {
     mov eax, [ebx].DupField // expected-error {{Unable to lookup field reference!}}
   }
 }
+
+void helper_with_local_struct(void) {
+  struct HiddenLocal {
+    int OnlyInOtherFunc;
+  };
+  HiddenLocal h = {0};
+  (void)h;
+}
+
+struct WithBitfield {
+  unsigned bf : 3;
+};
+
+struct TypeFieldHost {
+  int pad[10];
+  int arr[3];
+};
+
+void test_negative_lookups(void) {
+  int Size = 4;
+  (void)Size;
+  __asm {
+    mov eax, [ebx].OnlyInOtherFunc // expected-error {{Unable to lookup field reference!}}
+  }
+  __asm {
+    mov eax, [ebx]WithBitfield.bf // expected-error {{Unable to lookup field reference!}}
+  }
+  __asm {
+    mov eax, size TypeFieldHost.nonexistent_field_xyz // expected-error {{unable to lookup expression}} expected-error {{use of undeclared label 'TypeFieldHost.nonexistent_field_xyz'}}
+  }
+  __asm {
+    mov eax, Size // expected-error {{expected identifier after operator}}
+  }
+}

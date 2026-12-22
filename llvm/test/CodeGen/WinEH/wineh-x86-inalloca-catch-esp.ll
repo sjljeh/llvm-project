@@ -288,3 +288,102 @@ loop.cont:
 exit:
   ret void
 }
+
+; 6. Escaped dynamic/inlined-inalloca in a catch funclet with a subsequent
+;    memory access after an inner catchret: SavedESP MUST be updated after the
+;    dynamic alloca (not reset at the inner catchret target), and EntrySP MUST
+;    still be restored before the outer catch funclet's CATCHRET.
+@g_escaped_ptr = external global ptr
+
+define void @test_escaped_dynamic_alloca_in_catch() personality ptr @__CxxFrameHandler3 {
+; CHECK-LABEL: _test_escaped_dynamic_alloca_in_catch:
+; CHECK:       LBB5_{{[0-9]+}}: # %catch1
+; CHECK:         addl $12, %ebp
+; CHECK-NEXT:    movl %esp, -28(%ebp)
+; EntrySP saved, dynamic alloca updates SavedESP:
+; CHECK:         movl %esp, -{{[0-9]+}}(%ebp)
+; CHECK:         subl $8, %esp
+; CHECK:         movl %esp, -28(%ebp)
+; After inner catchret, memory access runs without resetting ESP prematurely,
+; then EntrySP is restored right before catch1's CATCHRET:
+; CHECK:       LBB5_{{[0-9]+}}: # %after.inner
+; CHECK:         calll _use_ptr
+; CHECK:         movl -{{[0-9]+}}(%ebp), %esp
+; CHECK:         retl # CATCHRET
+entry:
+  invoke void @may_throw()
+          to label %exit unwind label %catch1.dispatch
+
+catch1.dispatch:
+  %cs1 = catchswitch within none [label %catch1] unwind to caller
+
+catch1:
+  %cp1 = catchpad within %cs1 [ptr null, i32 64, ptr null]
+  %buf = alloca inalloca <{ %struct.Arg }>, align 4
+  store i32 42, ptr %buf, align 4
+  store ptr %buf, ptr @g_escaped_ptr, align 4
+  invoke void @may_throw() [ "funclet"(token %cp1) ]
+          to label %after.inner unwind label %inner.dispatch
+
+inner.dispatch:
+  %cs2 = catchswitch within %cp1 [label %inner.catch] unwind to caller
+
+inner.catch:
+  %cp2 = catchpad within %cs2 [ptr null, i32 64, ptr null]
+  catchret from %cp2 to label %after.inner
+
+after.inner:
+  %p = load ptr, ptr @g_escaped_ptr, align 4
+  call void @use_ptr(ptr %p) [ "funclet"(token %cp1) ]
+  catchret from %cp1 to label %exit
+
+exit:
+  ret void
+}
+
+; 7. Dynamic/inlined-inalloca in a catch funclet used directly inside a nested
+;    cleanuppad after an inner catchret: cross-color use must keep SavedESP
+;    updated across the inner catchret.
+define void @test_dynamic_alloca_nested_cleanuppad() personality ptr @__CxxFrameHandler3 {
+; CHECK-LABEL: _test_dynamic_alloca_nested_cleanuppad:
+; CHECK:       LBB6_{{[0-9]+}}: # %catch1
+; CHECK:         addl $12, %ebp
+; CHECK-NEXT:    movl %esp, -28(%ebp)
+; CHECK:         subl $8, %esp
+; CHECK:         movl %esp, -28(%ebp)
+entry:
+  invoke void @may_throw()
+          to label %exit unwind label %catch1.dispatch
+
+catch1.dispatch:
+  %cs1 = catchswitch within none [label %catch1] unwind to caller
+
+catch1:
+  %cp1 = catchpad within %cs1 [ptr null, i32 64, ptr null]
+  %buf = alloca inalloca <{ %struct.Arg }>, align 4
+  store i32 99, ptr %buf, align 4
+  invoke void @may_throw() [ "funclet"(token %cp1) ]
+          to label %after.inner unwind label %inner.dispatch
+
+inner.dispatch:
+  %cs2 = catchswitch within %cp1 [label %inner.catch] unwind label %dtor
+
+inner.catch:
+  %cp2 = catchpad within %cs2 [ptr null, i32 64, ptr null]
+  catchret from %cp2 to label %after.inner
+
+after.inner:
+  invoke void @may_throw() [ "funclet"(token %cp1) ]
+          to label %done.catch1 unwind label %dtor
+
+dtor:
+  %cl = cleanuppad within %cp1 []
+  call void @use_ptr(ptr %buf) [ "funclet"(token %cl) ]
+  cleanupret from %cl unwind to caller
+
+done.catch1:
+  catchret from %cp1 to label %exit
+
+exit:
+  ret void
+}

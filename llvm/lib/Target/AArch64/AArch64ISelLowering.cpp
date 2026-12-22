@@ -12039,28 +12039,40 @@ AArch64TargetLowering::LowerELFGlobalTLSAddress(SDValue Op,
   return DAG.getNode(ISD::ADD, DL, PtrVT, ThreadBase, TPOff);
 }
 
-SDValue
-AArch64TargetLowering::LowerWindowsGlobalTLSAddress(SDValue Op,
-                                                    SelectionDAG &DAG) const {
+std::pair<SDValue, SDValue> AArch64TargetLowering::LowerWindowsGlobalTLSAddress(
+    SDValue Chain, const GlobalValue *GV, SDLoc DL, SelectionDAG &DAG,
+    bool IsVolatile) const {
   assert(Subtarget->isTargetWindows() && "Windows specific TLS lowering");
 
-  SDValue Chain = DAG.getEntryNode();
   EVT PtrVT = getPointerTy(DAG.getDataLayout());
-  SDLoc DL(Op);
+  Align PtrAlign(DAG.getDataLayout().getPointerSize());
+  MachineMemOperand::Flags MMOFlags =
+      IsVolatile ? MachineMemOperand::MOVolatile : MachineMemOperand::MONone;
 
-  SDValue TEB = DAG.getRegister(AArch64::X18, MVT::i64);
+  SDValue TEB;
+  if (IsVolatile) {
+    // Chain the read of X18 (TEB) so MachineLICM/MachineCSE cannot hoist an
+    // unfolded ADD(X18, 0x58) across a fiber-switching call.
+    SDValue Copy = DAG.getCopyFromReg(Chain, DL, AArch64::X18, MVT::i64);
+    TEB = Copy.getValue(0);
+    Chain = Copy.getValue(1);
+  } else {
+    TEB = DAG.getRegister(AArch64::X18, MVT::i64);
+  }
 
   // Load the ThreadLocalStoragePointer from the TEB
   // A pointer to the TLS array is located at offset 0x58 from the TEB.
   SDValue TLSArray =
       DAG.getNode(ISD::ADD, DL, PtrVT, TEB, DAG.getIntPtrConstant(0x58, DL));
-  TLSArray = DAG.getLoad(PtrVT, DL, Chain, TLSArray, MachinePointerInfo());
+  TLSArray = DAG.getLoad(PtrVT, DL, Chain, TLSArray, MachinePointerInfo(),
+                         PtrAlign, MMOFlags);
   Chain = TLSArray.getValue(1);
 
   // Load the TLS index from the C runtime;
   // This does the same as getAddr(), but without having a GlobalAddressSDNode.
   // This also does the same as LOADgot, but using a generic i32 load,
   // while LOADgot only loads i64.
+  SDValue IdxChain = IsVolatile ? DAG.getEntryNode() : Chain;
   SDValue TLSIndexHi =
       DAG.getTargetExternalSymbol("_tls_index", PtrVT, AArch64II::MO_PAGE);
   SDValue TLSIndexLo = DAG.getTargetExternalSymbol(
@@ -12068,8 +12080,9 @@ AArch64TargetLowering::LowerWindowsGlobalTLSAddress(SDValue Op,
   SDValue ADRP = DAG.getNode(AArch64ISD::ADRP, DL, PtrVT, TLSIndexHi);
   SDValue TLSIndex =
       DAG.getNode(AArch64ISD::ADDlow, DL, PtrVT, ADRP, TLSIndexLo);
-  TLSIndex = DAG.getLoad(MVT::i32, DL, Chain, TLSIndex, MachinePointerInfo());
-  Chain = TLSIndex.getValue(1);
+  TLSIndex = DAG.getLoad(MVT::i32, DL, IdxChain, TLSIndex, MachinePointerInfo());
+  if (!IsVolatile)
+    Chain = TLSIndex.getValue(1);
 
   // The pointer to the thread's TLS data area is at the TLS Index scaled by 8
   // offset into the TLSArray.
@@ -12078,11 +12091,9 @@ AArch64TargetLowering::LowerWindowsGlobalTLSAddress(SDValue Op,
                              DAG.getConstant(3, DL, PtrVT));
   SDValue TLS = DAG.getLoad(PtrVT, DL, Chain,
                             DAG.getNode(ISD::ADD, DL, PtrVT, TLSArray, Slot),
-                            MachinePointerInfo());
+                            MachinePointerInfo(), PtrAlign, MMOFlags);
   Chain = TLS.getValue(1);
 
-  const GlobalAddressSDNode *GA = cast<GlobalAddressSDNode>(Op);
-  const GlobalValue *GV = GA->getGlobal();
   SDValue TGAHi = DAG.getTargetGlobalAddress(
       GV, DL, PtrVT, 0, AArch64II::MO_TLS | AArch64II::MO_HI12);
   SDValue TGALo = DAG.getTargetGlobalAddress(
@@ -12095,55 +12106,14 @@ AArch64TargetLowering::LowerWindowsGlobalTLSAddress(SDValue Op,
                                  DAG.getTargetConstant(0, DL, MVT::i32)),
               0);
   Addr = DAG.getNode(AArch64ISD::ADDlow, DL, PtrVT, Addr, TGALo);
-  return Addr;
+  return {Addr, Chain};
 }
 
 std::pair<SDValue, SDValue> AArch64TargetLowering::LowerFiberSafeTLSAddress(
     SDValue Chain, const GlobalValue *GV, SDLoc DL, SelectionDAG &DAG) const {
   if (!Subtarget->isTargetWindows() || DAG.getTarget().useEmulatedTLS())
     return {SDValue(), Chain};
-
-  EVT PtrVT = getPointerTy(DAG.getDataLayout());
-  Align PtrAlign(DAG.getDataLayout().getPointerSize());
-  SDValue TEB = DAG.getRegister(AArch64::X18, MVT::i64);
-
-  SDValue TLSArray =
-      DAG.getNode(ISD::ADD, DL, PtrVT, TEB, DAG.getIntPtrConstant(0x58, DL));
-  TLSArray = DAG.getLoad(PtrVT, DL, Chain, TLSArray, MachinePointerInfo(),
-                         PtrAlign, MachineMemOperand::MOVolatile);
-  Chain = TLSArray.getValue(1);
-
-  SDValue EntryChain = DAG.getEntryNode();
-  SDValue TLSIndexHi =
-      DAG.getTargetExternalSymbol("_tls_index", PtrVT, AArch64II::MO_PAGE);
-  SDValue TLSIndexLo = DAG.getTargetExternalSymbol(
-      "_tls_index", PtrVT, AArch64II::MO_PAGEOFF | AArch64II::MO_NC);
-  SDValue ADRP = DAG.getNode(AArch64ISD::ADRP, DL, PtrVT, TLSIndexHi);
-  SDValue TLSIndex =
-      DAG.getNode(AArch64ISD::ADDlow, DL, PtrVT, ADRP, TLSIndexLo);
-  TLSIndex =
-      DAG.getLoad(MVT::i32, DL, EntryChain, TLSIndex, MachinePointerInfo());
-
-  TLSIndex = DAG.getNode(ISD::ZERO_EXTEND, DL, PtrVT, TLSIndex);
-  SDValue Slot =
-      DAG.getNode(ISD::SHL, DL, PtrVT, TLSIndex, DAG.getConstant(3, DL, PtrVT));
-  SDValue TLS = DAG.getLoad(PtrVT, DL, Chain,
-                            DAG.getNode(ISD::ADD, DL, PtrVT, TLSArray, Slot),
-                            MachinePointerInfo(), PtrAlign,
-                            MachineMemOperand::MOVolatile);
-  Chain = TLS.getValue(1);
-
-  SDValue TGAHi = DAG.getTargetGlobalAddress(
-      GV, DL, PtrVT, 0, AArch64II::MO_TLS | AArch64II::MO_HI12);
-  SDValue TGALo = DAG.getTargetGlobalAddress(
-      GV, DL, PtrVT, 0,
-      AArch64II::MO_TLS | AArch64II::MO_PAGEOFF | AArch64II::MO_NC);
-  SDValue Addr =
-      SDValue(DAG.getMachineNode(AArch64::ADDXri, DL, PtrVT, TLS, TGAHi,
-                                 DAG.getTargetConstant(0, DL, MVT::i32)),
-              0);
-  Addr = DAG.getNode(AArch64ISD::ADDlow, DL, PtrVT, Addr, TGALo);
-  return {Addr, Chain};
+  return LowerWindowsGlobalTLSAddress(Chain, GV, DL, DAG, /*IsVolatile=*/true);
 }
 
 SDValue AArch64TargetLowering::LowerGlobalTLSAddress(SDValue Op,
@@ -12157,7 +12127,9 @@ SDValue AArch64TargetLowering::LowerGlobalTLSAddress(SDValue Op,
   if (Subtarget->isTargetELF())
     return LowerELFGlobalTLSAddress(Op, DAG);
   if (Subtarget->isTargetWindows())
-    return LowerWindowsGlobalTLSAddress(Op, DAG);
+    return LowerWindowsGlobalTLSAddress(DAG.getEntryNode(), GA->getGlobal(),
+                                        SDLoc(Op), DAG, /*IsVolatile=*/false)
+        .first;
 
   llvm_unreachable("Unexpected platform trying to use TLS");
 }

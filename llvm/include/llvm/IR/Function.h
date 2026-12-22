@@ -1073,6 +1073,10 @@ public:
   /// Return value: true =>  null pointer dereference is not undefined.
   bool nullPointerIsDefined() const;
 
+  /// Check if pointer alignment assumptions are relaxed for this function
+  /// (MSVC-compatible semantics: misaligned accesses do not imply UB).
+  bool hasRelaxedAlignment() const;
+
   /// Returns the alignment of the given function.
   ///
   /// Note that this is the alignment of the code, not the alignment of a

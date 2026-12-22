@@ -256,6 +256,19 @@ void llvm::emitLinkerFlagsForGlobalCOFF(raw_ostream &OS, const GlobalValue *GV,
         OS << ",data";
     }
   }
+  if (const auto *F = dyn_cast<Function>(GV);
+      F && !F->isDeclarationForLinker() &&
+      F->hasFnAttribute("guard_suppress") &&
+      (TT.isWindowsMSVCEnvironment() || TT.isUEFI())) {
+    OS << " /GUARDSYM:";
+    bool NeedQuotes = F->hasName() && !canBeUnquotedInDirective(F->getName());
+    if (NeedQuotes)
+      OS << "\"";
+    Mangler.getNameWithPrefix(OS, F, false);
+    if (NeedQuotes)
+      OS << "\"";
+    OS << ",S";
+  }
   if (GV->hasHiddenVisibility() && !GV->isDeclaration() && TT.isOSCygMing()) {
 
     OS << " -exclude-symbols:";

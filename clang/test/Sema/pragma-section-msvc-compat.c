@@ -34,3 +34,21 @@ __declspec(code_seg("CODE_DATA")) void code_data_fn(void) {} // expected-note {{
 // Two explicit #pragma sections with differing flags: error (matches cl.exe C3415).
 #pragma section("DUP_SEC", read, execute) // expected-note {{#pragma entered here}}
 #pragma section("DUP_SEC", read, execute, discard) // expected-error {{this causes a section type conflict with a prior #pragma section}}
+
+// #pragma data_seg/bss_seg/const_seg before __declspec(code_seg): error (matches cl.exe C2985).
+#pragma data_seg("DATA_BEFORE_CODE") // expected-note {{#pragma entered here}}
+__declspec(code_seg("DATA_BEFORE_CODE")) void data_before_code_fn(void) {} // expected-error {{'data_before_code_fn' causes a section type conflict with a prior #pragma section}}
+#pragma data_seg()
+
+// #pragma alloc_text registers an implicit code section before allocate/code_seg.
+void alloc_text_page_fn(void);
+#pragma alloc_text("PAGE3", alloc_text_page_fn)
+__declspec(allocate("PAGE3")) const int page3_const = 4;
+__declspec(code_seg("PAGE3")) void page3_other_fn(void) {}
+void alloc_text_page_fn(void) {}
+
+// #pragma data_seg before #pragma alloc_text: error.
+#pragma data_seg("DATA_BEFORE_ALLOC") // expected-note {{#pragma entered here}}
+void data_before_alloc_fn(void);
+#pragma alloc_text("DATA_BEFORE_ALLOC", data_before_alloc_fn) // expected-error {{this causes a section type conflict with a prior #pragma section}}
+#pragma data_seg()

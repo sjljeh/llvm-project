@@ -5535,7 +5535,11 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
 
   case Builtin::BIbzero:
   case Builtin::BI__builtin_bzero: {
-    Address Dest = EmitPointerWithAlignment(E->getArg(0));
+    LValueBaseInfo DestBaseInfo;
+    Address Dest = EmitPointerWithAlignment(E->getArg(0), &DestBaseInfo);
+    if (CGM.getCodeGenOpts().RelaxedAlignment &&
+        DestBaseInfo.getAlignmentSource() != AlignmentSource::Decl)
+      Dest = Dest.withAlignment(CharUnits::One());
     Value *SizeVal = EmitScalarExpr(E->getArg(1));
     EmitNonNullArgCheck(Dest, E->getArg(0)->getType(),
                         E->getArg(0)->getExprLoc(), FD, 0);
@@ -5546,8 +5550,15 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
 
   case Builtin::BIbcopy:
   case Builtin::BI__builtin_bcopy: {
-    Address Src = EmitPointerWithAlignment(E->getArg(0));
-    Address Dest = EmitPointerWithAlignment(E->getArg(1));
+    LValueBaseInfo SrcBaseInfo, DestBaseInfo;
+    Address Src = EmitPointerWithAlignment(E->getArg(0), &SrcBaseInfo);
+    Address Dest = EmitPointerWithAlignment(E->getArg(1), &DestBaseInfo);
+    if (CGM.getCodeGenOpts().RelaxedAlignment) {
+      if (SrcBaseInfo.getAlignmentSource() != AlignmentSource::Decl)
+        Src = Src.withAlignment(CharUnits::One());
+      if (DestBaseInfo.getAlignmentSource() != AlignmentSource::Decl)
+        Dest = Dest.withAlignment(CharUnits::One());
+    }
     Value *SizeVal = EmitScalarExpr(E->getArg(2));
     EmitNonNullArgCheck(RValue::get(Src.emitRawPointer(*this)),
                         E->getArg(0)->getType(), E->getArg(0)->getExprLoc(), FD,
@@ -5564,8 +5575,15 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
   case Builtin::BI__builtin_memcpy:
   case Builtin::BImempcpy:
   case Builtin::BI__builtin_mempcpy: {
-    Address Dest = EmitPointerWithAlignment(E->getArg(0));
-    Address Src = EmitPointerWithAlignment(E->getArg(1));
+    LValueBaseInfo DestBaseInfo, SrcBaseInfo;
+    Address Dest = EmitPointerWithAlignment(E->getArg(0), &DestBaseInfo);
+    Address Src = EmitPointerWithAlignment(E->getArg(1), &SrcBaseInfo);
+    if (CGM.getCodeGenOpts().RelaxedAlignment) {
+      if (DestBaseInfo.getAlignmentSource() != AlignmentSource::Decl)
+        Dest = Dest.withAlignment(CharUnits::One());
+      if (SrcBaseInfo.getAlignmentSource() != AlignmentSource::Decl)
+        Src = Src.withAlignment(CharUnits::One());
+    }
     Value *SizeVal = EmitScalarExpr(E->getArg(2));
     EmitArgCheck(TCK_Store, Dest, E->getArg(0), 0);
     EmitArgCheck(TCK_Load, Src, E->getArg(1), 1);
@@ -5580,8 +5598,15 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
   }
 
   case Builtin::BI__builtin_memcpy_inline: {
-    Address Dest = EmitPointerWithAlignment(E->getArg(0));
-    Address Src = EmitPointerWithAlignment(E->getArg(1));
+    LValueBaseInfo DestBaseInfo, SrcBaseInfo;
+    Address Dest = EmitPointerWithAlignment(E->getArg(0), &DestBaseInfo);
+    Address Src = EmitPointerWithAlignment(E->getArg(1), &SrcBaseInfo);
+    if (CGM.getCodeGenOpts().RelaxedAlignment) {
+      if (DestBaseInfo.getAlignmentSource() != AlignmentSource::Decl)
+        Dest = Dest.withAlignment(CharUnits::One());
+      if (SrcBaseInfo.getAlignmentSource() != AlignmentSource::Decl)
+        Src = Src.withAlignment(CharUnits::One());
+    }
     uint64_t Size =
         E->getArg(2)->EvaluateKnownConstInt(getContext()).getZExtValue();
     EmitArgCheck(TCK_Store, Dest, E->getArg(0), 0);
@@ -5605,8 +5630,15 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
     llvm::APSInt DstSize = DstSizeResult.Val.getInt();
     if (Size.ugt(DstSize))
       break;
-    Address Dest = EmitPointerWithAlignment(E->getArg(0));
-    Address Src = EmitPointerWithAlignment(E->getArg(1));
+    LValueBaseInfo DestBaseInfo, SrcBaseInfo;
+    Address Dest = EmitPointerWithAlignment(E->getArg(0), &DestBaseInfo);
+    Address Src = EmitPointerWithAlignment(E->getArg(1), &SrcBaseInfo);
+    if (CGM.getCodeGenOpts().RelaxedAlignment) {
+      if (DestBaseInfo.getAlignmentSource() != AlignmentSource::Decl)
+        Dest = Dest.withAlignment(CharUnits::One());
+      if (SrcBaseInfo.getAlignmentSource() != AlignmentSource::Decl)
+        Src = Src.withAlignment(CharUnits::One());
+    }
     Value *SizeVal = llvm::ConstantInt::get(Builder.getContext(), Size);
     auto *I = Builder.CreateMemCpy(Dest, Src, SizeVal, false);
     addInstToNewSourceAtom(I, nullptr);
@@ -5632,8 +5664,15 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
     llvm::APSInt DstSize = DstSizeResult.Val.getInt();
     if (Size.ugt(DstSize))
       break;
-    Address Dest = EmitPointerWithAlignment(E->getArg(0));
-    Address Src = EmitPointerWithAlignment(E->getArg(1));
+    LValueBaseInfo DestBaseInfo, SrcBaseInfo;
+    Address Dest = EmitPointerWithAlignment(E->getArg(0), &DestBaseInfo);
+    Address Src = EmitPointerWithAlignment(E->getArg(1), &SrcBaseInfo);
+    if (CGM.getCodeGenOpts().RelaxedAlignment) {
+      if (DestBaseInfo.getAlignmentSource() != AlignmentSource::Decl)
+        Dest = Dest.withAlignment(CharUnits::One());
+      if (SrcBaseInfo.getAlignmentSource() != AlignmentSource::Decl)
+        Src = Src.withAlignment(CharUnits::One());
+    }
     Value *SizeVal = llvm::ConstantInt::get(Builder.getContext(), Size);
     auto *I = Builder.CreateMemMove(Dest, Src, SizeVal, false);
     addInstToNewSourceAtom(I, nullptr);
@@ -5643,8 +5682,15 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
   case Builtin::BI__builtin_trivially_relocate:
   case Builtin::BImemmove:
   case Builtin::BI__builtin_memmove: {
-    Address Dest = EmitPointerWithAlignment(E->getArg(0));
-    Address Src = EmitPointerWithAlignment(E->getArg(1));
+    LValueBaseInfo DestBaseInfo, SrcBaseInfo;
+    Address Dest = EmitPointerWithAlignment(E->getArg(0), &DestBaseInfo);
+    Address Src = EmitPointerWithAlignment(E->getArg(1), &SrcBaseInfo);
+    if (CGM.getCodeGenOpts().RelaxedAlignment) {
+      if (DestBaseInfo.getAlignmentSource() != AlignmentSource::Decl)
+        Dest = Dest.withAlignment(CharUnits::One());
+      if (SrcBaseInfo.getAlignmentSource() != AlignmentSource::Decl)
+        Src = Src.withAlignment(CharUnits::One());
+    }
     Value *SizeVal = EmitScalarExpr(E->getArg(2));
     if (BuiltinIDIfNoAsmLabel == Builtin::BI__builtin_trivially_relocate)
       SizeVal = Builder.CreateMul(
@@ -5662,7 +5708,11 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
   }
   case Builtin::BImemset:
   case Builtin::BI__builtin_memset: {
-    Address Dest = EmitPointerWithAlignment(E->getArg(0));
+    LValueBaseInfo DestBaseInfo;
+    Address Dest = EmitPointerWithAlignment(E->getArg(0), &DestBaseInfo);
+    if (CGM.getCodeGenOpts().RelaxedAlignment &&
+        DestBaseInfo.getAlignmentSource() != AlignmentSource::Decl)
+      Dest = Dest.withAlignment(CharUnits::One());
     Value *ByteVal = Builder.CreateTrunc(EmitScalarExpr(E->getArg(1)),
                                          Builder.getInt8Ty());
     Value *SizeVal = EmitScalarExpr(E->getArg(2));
@@ -5673,7 +5723,11 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
     return RValue::get(Dest, *this);
   }
   case Builtin::BI__builtin_memset_inline: {
-    Address Dest = EmitPointerWithAlignment(E->getArg(0));
+    LValueBaseInfo DestBaseInfo;
+    Address Dest = EmitPointerWithAlignment(E->getArg(0), &DestBaseInfo);
+    if (CGM.getCodeGenOpts().RelaxedAlignment &&
+        DestBaseInfo.getAlignmentSource() != AlignmentSource::Decl)
+      Dest = Dest.withAlignment(CharUnits::One());
     Value *ByteVal =
         Builder.CreateTrunc(EmitScalarExpr(E->getArg(1)), Builder.getInt8Ty());
     uint64_t Size =
@@ -5695,7 +5749,11 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
     llvm::APSInt DstSize = DstSizeResult.Val.getInt();
     if (Size.ugt(DstSize))
       break;
-    Address Dest = EmitPointerWithAlignment(E->getArg(0));
+    LValueBaseInfo DestBaseInfo;
+    Address Dest = EmitPointerWithAlignment(E->getArg(0), &DestBaseInfo);
+    if (CGM.getCodeGenOpts().RelaxedAlignment &&
+        DestBaseInfo.getAlignmentSource() != AlignmentSource::Decl)
+      Dest = Dest.withAlignment(CharUnits::One());
     Value *ByteVal = Builder.CreateTrunc(EmitScalarExpr(E->getArg(1)),
                                          Builder.getInt8Ty());
     Value *SizeVal = llvm::ConstantInt::get(Builder.getContext(), Size);

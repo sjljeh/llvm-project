@@ -1187,6 +1187,10 @@ bool Function::nullPointerIsDefined() const {
   return hasFnAttribute(Attribute::NullPointerIsValid);
 }
 
+bool Function::hasRelaxedAlignment() const {
+  return hasFnAttribute("relaxed-alignment");
+}
+
 unsigned Function::getVScaleValue() const {
   Attribute Attr = getFnAttribute(Attribute::VScaleRange);
   if (!Attr.isValid())

@@ -8272,8 +8272,21 @@ can compromise the security of CFG, the programmer must be very careful using
 the directive. Typically, this usage is limited to very small functions that
 only call one function.
 
+The `__declspec(guard(suppress))` attribute marks a function definition as a
+suppressed Control Flow Guard indirect call target by emitting a
+``/GUARDSYM:<symbol>,S`` linker directive on Windows COFF targets.
+
 Control Flow Guard documentation is available here:
 <https://docs.microsoft.com/en-us/windows/win32/secbp/pe-metadata>
+}];
+}
+
+def MSSpectreDocs : Documentation {
+  let Category = DocCatFunction;
+  let Content = [{
+The `__declspec(spectre(nomitigation))` attribute directs the compiler to
+disable Spectre v1 mitigations (such as speculative load hardening) for the
+annotated function.
 }];
 }
 

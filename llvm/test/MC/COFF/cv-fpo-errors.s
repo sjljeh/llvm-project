@@ -10,6 +10,10 @@ _foo:
 	# CHECK: :[[#@LINE-1]]:{{[0-9]+}}: error: expected parameter byte count
 	.cv_fpo_proc _foo 4 extra
 	# CHECK: :[[#@LINE-1]]:22: error: expected newline
+	.cv_fpo_proc _foo 4 4
+	# CHECK: :[[#@LINE-1]]:{{[0-9]+}}: error: flags out of range
+	.cv_fpo_proc _foo 4 -1
+	# CHECK: :[[#@LINE-1]]:{{[0-9]+}}: error: expected flags
 	.cv_fpo_proc _foo 4
 
 	pushl	%ebp

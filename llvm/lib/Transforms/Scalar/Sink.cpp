@@ -69,6 +69,11 @@ static bool isSafeToMove(Instruction *Inst, AliasAnalysis &AA,
     // values.
     if (Call->isConvergent())
       return false;
+    if (const auto *II = dyn_cast<IntrinsicInst>(Call);
+        II && II->getIntrinsicID() == Intrinsic::threadlocal_address &&
+        (II->getFunction()->isPresplitCoroutine() ||
+         II->getFunction()->hasFnAttribute("fiber-safe-tls")))
+      return false;
 
     for (Instruction *S : Stores)
       if (isModSet(AA.getModRefInfo(S, Call)))
